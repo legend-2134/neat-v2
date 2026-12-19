@@ -1,0 +1,11 @@
+{
+  "int_64_values": {
+    "MemolessTxnCost": 0,
+    "MemolessTxnCostSlopeBPS": 0,
+    "MemolessTxnMaxUse": 1,
+    "MemolessTxnRefCount": 99999,
+    "MemolessTxnReuseDelay": 43200,
+    "MemolessTxnTTL": 3600
+  },
+  "block_time_ms": 6000
+}

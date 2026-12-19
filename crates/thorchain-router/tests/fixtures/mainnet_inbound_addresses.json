@@ -1,0 +1,63 @@
+[
+  {
+    "chain": "BTC",
+    "pub_key": "thorpub1addwnpepq09ffgjfl0uwkmazrjh89pnq02hfjtppyuluyzuaune7hguk6cjp2r7ngyk",
+    "address": "bc1q94d269y7agguvnt0vsh58equln7ra3wmdvjmr7",
+    "halted": false,
+    "global_trading_paused": false,
+    "chain_trading_paused": false,
+    "chain_lp_actions_paused": false,
+    "observed_fee_rate": "2",
+    "gas_rate": "3",
+    "gas_rate_units": "satsperbyte",
+    "outbound_tx_size": "1000",
+    "outbound_fee": "973",
+    "dust_threshold": "1000"
+  },
+  {
+    "chain": "ETH",
+    "pub_key": "thorpub1addwnpepq09ffgjfl0uwkmazrjh89pnq02hfjtppyuluyzuaune7hguk6cjp2r7ngyk",
+    "address": "0xefe6e355bb28a53668fd3a835f82a7b4ce3bc205",
+    "router": "0xD37BbE5744D730a1d98d8DC97c42F0Ca46aD7146",
+    "halted": true,
+    "global_trading_paused": false,
+    "chain_trading_paused": true,
+    "chain_lp_actions_paused": false,
+    "observed_fee_rate": "10",
+    "gas_rate": "15",
+    "gas_rate_units": "gwei",
+    "outbound_tx_size": "100000",
+    "outbound_fee": "16238",
+    "dust_threshold": "1000"
+  },
+  {
+    "chain": "GAIA",
+    "pub_key": "thorpub1addwnpepq09ffgjfl0uwkmazrjh89pnq02hfjtppyuluyzuaune7hguk6cjp2r7ngyk",
+    "address": "cosmos194d269y7agguvnt0vsh58equln7ra3wmmkvs8n",
+    "halted": true,
+    "global_trading_paused": false,
+    "chain_trading_paused": true,
+    "chain_lp_actions_paused": false,
+    "observed_fee_rate": "3000",
+    "gas_rate": "4500",
+    "gas_rate_units": "uatom",
+    "outbound_tx_size": "1",
+    "outbound_fee": "25709700",
+    "dust_threshold": "1000000"
+  },
+  {
+    "chain": "SOL",
+    "pub_key": "thorpub1zcjduepqhm5axrk632x2mawsxyesfkkr68vgvpuwk7c2zflvck5pnx80ky4sagw9ad",
+    "address": "DrFFyFJt6v2t3HYkejrXGXQjeZZSpUG2wPCogmQonHrA",
+    "halted": false,
+    "global_trading_paused": false,
+    "chain_trading_paused": false,
+    "chain_lp_actions_paused": false,
+    "observed_fee_rate": "5000",
+    "gas_rate": "7500",
+    "gas_rate_units": "lamport",
+    "outbound_tx_size": "1",
+    "outbound_fee": "418304",
+    "dust_threshold": "100000"
+  }
+]

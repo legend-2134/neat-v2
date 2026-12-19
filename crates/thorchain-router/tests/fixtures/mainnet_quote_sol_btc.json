@@ -1,0 +1,25 @@
+{
+  "inbound_address": "DrFFyFJt6v2t3HYkejrXGXQjeZZSpUG2wPCogmQonHrA",
+  "outbound_delay_blocks": 0,
+  "outbound_delay_seconds": 0,
+  "fees": {
+    "asset": "BTC.BTC",
+    "affiliate": "0",
+    "outbound": "973",
+    "liquidity": "254",
+    "total": "1227",
+    "slippage_bps": 19,
+    "total_bps": 95
+  },
+  "expiry": 1797654630,
+  "warning": "Do not cache this response. Do not send funds after the expiry.",
+  "notes": "",
+  "dust_threshold": "100000",
+  "recommended_min_amount_in": "4646085",
+  "recommended_gas_rate": "7500",
+  "gas_rate_units": "lamport",
+  "memo": "=:b:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh:0/1/0",
+  "expected_amount_out": "126122",
+  "max_streaming_quantity": 1,
+  "streaming_swap_blocks": 0
+}

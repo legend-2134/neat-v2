@@ -310,3 +310,59 @@ disagree with each other; the verbatim truncated example must be rejected). No r
 Not sourced (honest): mnemonic (25-word) → spend key decoding not implemented; testnet/stagenet keys are not derived from official
 keys (only address strings exist upstream). Key images match today's mainnet (`biased_hash_to_ec`); the planned FCMP++/Carrot
 key-image generator is not implemented.
+
+## Phase 7 — `crates/thorchain-router` (THORChain SOL↔XMR affiliate router + hybrid xmr-ptlc fallback) — GATE 7 GREEN
+
+Commands: `cargo test -p thorchain-router` → **65 passed** + 3 `#[ignore]` live probes (they pass with `-- --ignored`);
+`cargo clippy -p thorchain-router --all-targets` 0 warnings; core wasm check
+`cargo check -p thorchain-router --target wasm32-unknown-unknown --no-default-features` (no ureq/getrandom in the wasm tree).
+Upstream ground truth: thornode `develop` @ `c9c38916e841629154d282f49089aab8d7b932c4` (tag v3.22.0, live node 3.22.3),
+recorded in `crates/thorchain-router/SOURCES.md`. Fixtures in `tests/fixtures/` are trimmed **real** mainnet responses.
+
+### Live read-only probe (2026-12-19), the facts that shape launch
+* **`XMR.XMR` does not exist on THORChain mainnet**: no pool, no `XMR` inbound entry; Mimir `HALTXMRCHAIN=1`, `HALTSCANNERXMR=1`;
+  a SOL→XMR quote returns HTTP 400 "pool does not exist". The router therefore routes everything to the **xmr-ptlc P2P fallback** today.
+* `SOL.SOL` pool is `Available`, chain not halted, dust 100,000 (1e8 units).
+* Memoless constants live: `HALTMEMOLESS=0`, `MemolessTxnTTL` 3600 blocks, ref count 99,999 (5-digit references), MaxUse 1.
+* **`thornode.ninerealms.com` and `stagenet-thornode.ninerealms.com` no longer resolve (NXDOMAIN).** Mainnet works via the built-in
+  fallback `gateway.liquify.com/chain/thorchain_api`. No public stagenet THORNode was reachable, so stagenet is **unprobed**.
+* The SOL inbound vault changed between two probes minutes apart, which confirms `fresh_inbound` must never cache (it doesn't).
+
+### What was built
+* `ThorClient<T: Transport, C: Clock>`: base-URL fallback on transport error / 429 / 5xx, ≤ 1 req/s limiter on `/quote/swap`,
+  typed `pools`, `pool`, `inbound_addresses` + `fresh_inbound` (errors if halted / global or chain trading paused), `quote/swap` with
+  all params (`affiliate_bps` 0..=1000; refund address mandatory whenever XMR is involved; stricter than upstream, which only
+  requires it when XMR is the source), `lastblock`, `mimir/key`, `constants`, `memo/{asset}/{reference}`, `memo/{hash}`,
+  `memo/check/{asset}/{amount}`. Native `UreqTransport` behind the default `native-http` feature.
+* Units (u128 only, exhaustive tests): native → 1e8 floors (the user never sends more than intended); dust is checked on the floored value.
+* `build_sol_inbound_tx`: unsigned legacy message = System transfer (exact lamports to the freshly fetched vault) + SPL Memo (quote memo);
+  checks memo ≤ 250 B and upstream `ValidateMemoCharacters`, quote expiry (with margin), vault == fresh inbound, dust,
+  `recommended_min_amount_in`, halts. Serialization is byte-identical to solana-message 3.1.0 (cross-checked in tests).
+* Memoless engine: `=:SOL.SOL:<dest>/<xmr_refund>:<limit>/<interval>/<qty>:<affiliate>:<bps>` memo; `MemolessRegistrar` trait;
+  polling `/memo/{hash}`; `preflight` (expiry, usage < max_use, strictly-later block, `HALTMEMOLESS`); trailing-digit reference
+  encoding: reference length = digits of `MemolessTxnRefCount`, THORChain reads `amount_1e8 mod 10^len` (0 invalid). We choose
+  **the largest amount ≤ desired** ending in the reference (the docs example adds; we round down so the user never overpays),
+  then ×10,000 to piconero exactly; `BroadcastGuard` refuses < 30 min TTL (6 s blocks; both parameters).
+* `HybridRouter`: THORChain when the XMR pool is Available, unhalted and `total_bps ≤ max_slippage_bps` (upstream `total_bps`
+  already includes the liquidity fee / slippage, so it isn't added twice); otherwise P2P when (a) pool absent / halted / paused,
+  (b) trade > 2% of pool depth (configurable), (c) a *verified* RFQ quote beats THORChain net output by ≥ 25 bps, or THORNode is unreachable.
+
+### Discrepancies vs the directive (implemented to upstream reality)
+1. **No HTTP reference-registration API exists upstream.** Registering a reference is a RUNE-paying THORChain tx
+   (`MsgDeposit "REFERENCE:ASSET:MEMO"` / `MsgReferenceMemo`). `RelayServiceRegistrar` and `WhitelabelRegistrar` therefore use JSON
+   contracts we define (documented; mock-tested only). A self-hosted relay must hold RUNE and sign that tx. Polling uses the real
+   `/thorchain/memo/{hash}`.
+2. **THORChain accepts only Monero *mainnet* addresses (standard 18 / subaddress 42), even on THORChain stagenet.** The router's
+   policy is mainnet standard only. `xmr-core::parse_thorchain_destination` (Phase 6, per directive) still also accepts stagenet 0x18
+   for the wallet's own use, but THORChain flows go through the router's mainnet-only check.
+3. Quote JSON naming: `warning` (singular), no top-level `slippage_bps`, `total_swap_seconds` omitted when 0, `new_swaps_paused`
+   defaults to false (absent on live mainnet). MR 5037/5111 could not be verified by number; behaviour follows the code at the commit above.
+
+### Phase 8 groundwork in this commit
+* `xmr-core::journal` (8.1): AES-256-GCM journal for memoless and xmr-ptlc swaps, keyed by `HotVault::journal_key()`
+  (Keccak-domain-separated from the seed), authenticated `seq` (stale-backup rollback refused), `record_before_broadcast`,
+  redacted Debug, 4 tests.
+* `crates/xmr-wasm` core bindings (vault, recovery, journal, XMR destination check, PoK session, escrow PDA, co-signed `lock_claim`),
+  3 native tests. `apps/swap-sim/tests/wasm_bindings.rs` checks the wasm PDA against `solana-address` (64 random cases), and a
+  wasm-built `lock_claim` is accepted by the real program.
+* `./scripts/verify-all.sh` → ALL GATES GREEN after these changes (0 regressions, 0 clippy warnings).

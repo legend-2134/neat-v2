@@ -19,6 +19,7 @@
 
 pub mod crypto;
 mod field;
+pub mod journal;
 pub mod l1;
 pub mod lws;
 pub mod monero;
@@ -56,6 +57,8 @@ pub enum Error {
     TestnetAddressNotAllowed,
     #[error("handshake message does not match the round-1 announcement")]
     AnnouncementMismatch,
+    #[error("journal: {0}")]
+    Journal(&'static str),
     #[error("missing proof of knowledge")]
     MissingPok,
     #[error("proof of knowledge failed verification")]

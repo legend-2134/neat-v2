@@ -1,0 +1,9 @@
+{
+  "reference": "12345",
+  "available": true,
+  "expires_at": "0",
+  "usage_count": "0",
+  "max_use": "1",
+  "can_register": true,
+  "memo": ""
+}

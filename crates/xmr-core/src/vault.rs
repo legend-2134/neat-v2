@@ -189,6 +189,12 @@ impl fmt::Debug for HotVault {
 }
 
 impl HotVault {
+    /// Key for the encrypted swap journal, domain-separated from the Monero keys so
+    /// the journal unlocks with the vault without ever exposing the seed.
+    pub fn journal_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(keccak256_parts(&[b"xmr-sol-ptlc/journal-key/v1", &self.seed]))
+    }
+
     /// New vault with a seed drawn from the CSPRNG.
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         let mut v = Self { seed: [0u8; 32] };

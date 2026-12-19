@@ -1,0 +1,14 @@
+[
+  {
+    "chain": "BTC",
+    "last_observed_in": 980745,
+    "last_signed_out": 29158992,
+    "thorchain": 29159035
+  },
+  {
+    "chain": "SOL",
+    "last_observed_in": 483265250,
+    "last_signed_out": 29158992,
+    "thorchain": 29159035
+  }
+]
