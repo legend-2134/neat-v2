@@ -366,3 +366,66 @@ recorded in `crates/thorchain-router/SOURCES.md`. Fixtures in `tests/fixtures/` 
   3 native tests. `apps/swap-sim/tests/wasm_bindings.rs` checks the wasm PDA against `solana-address` (64 random cases), and a
   wasm-built `lock_claim` is accepted by the real program.
 * `./scripts/verify-all.sh` → ALL GATES GREEN after these changes (0 regressions, 0 clippy warnings).
+
+## Phase 8 — crash-safe journal, `crates/xmr-wasm`, `apps/web` — GATE 8 GREEN
+
+* **Journal (8.1)** in `xmr-core::journal`, see the Phase 7 entry. Memoless entries carry registration hash, reference, memo, XMR
+  refund address, encoded piconero, inbound address and expiry height; ptlc entries carry swap_id, role, `s_local`/`v_local`
+  (zeroized on drop, redacted in Debug and in the web "pending" view), PDA and timelocks. The web app calls `journalRecord` and
+  persists the sealed blob **before** showing any send instruction.
+* **`crates/xmr-wasm`** (wasm-bindgen 0.2.130; `wasm-bindgen-cli 0.2.130` installed locally via `cargo install --locked`; wasm-pack
+  not needed). Exports: `Vault` (create with CSPRNG seed / unlock / importRecovery / exportRecoveryHex / address / lwsRequest /
+  journalLoad / journalRecord / journalImport / journalPending), `PtlcSession` (announce → handshakeMessage → verify, journalEntry),
+  `escrowPda`, `lockClaimInstruction` (co-signed), `validateXmrDestination`, and THORChain helpers: `thorPoolsPath`, `thorInboundPath`,
+  `thorQuoteSwapPath` (validated), `thorPoolStatus`, `thorSummarizeQuote`, `thorValidateXmrAddress`, `lamportsToThor1e8`,
+  `piconerosToThor1e8`, `buildSolToXmrTx`, `xmrToSolMemo`, `encodeMemolessAmount`, `decodeMemolessReference`, `memolessPreflight`,
+  `routeDecision` (HybridRouter on pre-fetched THORNode bodies). u64 amounts cross JS as decimal strings. Every export wraps a
+  pure-Rust function: 5 native tests + 2 swap-sim cross-checks (PDA == solana-address on 64 random inputs; wasm-built co-signed
+  `lock_claim` accepted by the real program). `cargo check -p xmr-wasm --target wasm32-unknown-unknown`: 0 warnings. wasm 829 KB (306 KB gzip).
+* **`apps/web`** (Vite 8 + TypeScript 7, strict; zero Solana JS deps; Wallet Standard `solana:signAndSendTransaction` with
+  wasm-serialized transaction bytes; blockhash via raw JSON-RPC). Panels: wallets + vault (PIN, one-click seed backup, staging
+  hot-vault warning), swap card (SOL→XMR / XMR→SOL, mainnet/stagenet THORNode toggle, `XMR pool LIVE / PAUSED / PENDING LAUNCH` pill,
+  route pill THORChain vs xmr-ptlc P2P fallback, fee breakdown: liquidity / outbound / affiliate bps / total bps / est. time),
+  settings (Solana RPC and **separate** Monero LWS/node URL, rejected if it shares a host; memoless relay URL; affiliate from
+  `VITE_AFFILIATE_THORNAME` / `VITE_AFFILIATE_BPS`), pending-swap journal. Copy: "Non-custodial Solana ↔ Monero wallet & THORChain
+  swap interface" (no mixer/tumbler wording).
+  * SOL→XMR: fresh quote + fresh inbound + blockhash immediately before signing → `buildSolToXmrTx` → wallet signs → poll
+    `/thorchain/tx/status/{txid}` → LWS balance refresh.
+  * XMR→SOL: refund = vault mainnet address → memo → relay registration → poll `/thorchain/memo/{hash}` → encode exact amount →
+    `/memo/check` + height → `memolessPreflight` (TTL ≥ 30 min) → journal → show exact amount, inbound address, minutes left.
+  * Commands: `npm run wasm` (cargo build + wasm-bindgen), `npm run typecheck`, `npx vitest run` (4 tests: integer amounts,
+    base58, LWS/RPC host separation, THORNode fallback), `npm run build` → 0 errors.
+
+**Honest limits of Phase 8**
+* The embedded vault does **not build or sign Monero transactions** (no RingCT/CLSAG/FCMP++ tx construction exists in this codebase).
+  XMR→SOL shows the exact reference-encoded amount and inbound address; the user sends from a Monero wallet that can build
+  transactions. The UI says so.
+* "Incoming XMR" uses the user's LWS `get_address_info` total (server-reported, labelled as such); outputs are not re-verified in
+  the browser yet (the Rust `verify_unspent_outs` / `node_rpc` checks exist but are not exposed to wasm).
+* **No in-browser runtime smoke test was run** (two Chrome profiles are connected and choosing one needs the owner). Verified:
+  typecheck, unit tests, production build, and `vite preview` serving HTTP 200. Live THORChain flows cannot be exercised
+  end-to-end because `XMR.XMR` does not exist on mainnet.
+* The P2P fallback in the web app reports "no maker connected": maker discovery/transport is not part of this build.
+
+## Phase 9 — one-command verification
+
+`./scripts/verify-all.sh` now runs Gate 1 (Lean), Gate 2 (SBPFv3 build < 25 KB + no dalek/borsh + host tests + 96 vectors), Gate 3
+(xmr-core incl. official Monero vectors + wasm32), Gate 4 (rfq-engine), Gate 5 (15 red-team, 6 e2e, split & sweep, wasm-binding
+cross-checks), Gate 7 (thorchain-router + wasm32 core), Gate 8 (xmr-wasm + wasm32 + apps/web wasm-bindgen/typecheck/tests/build),
+and clippy over the workspace → **ALL GATES GREEN, 0 failures, 0 warnings** (2026-12-19).
+
+Test totals: Lean 22 theorems / 96 vectors; program host 3; xmr-core 87 (54 + 21 + 12); rfq-engine 22; swap-sim 29
+(constants 4, differential 1, e2e 6, red-team 15, split 1, wasm 2); thorchain-router 65 (+3 ignored live); xmr-wasm 5; web 4 → **215 automated tests**.
+
+## Launch Readiness Checklist (manual steps, none done)
+1. **Blocker: THORChain `XMR.XMR` must exist and be `Available`.** Today there is no pool, and Mimir has `HALTXMRCHAIN=1` and `HALTSCANNERXMR=1`.
+   Until then every swap routes to the xmr-ptlc P2P fallback, which needs makers.
+2. Register a short THORName (`^[a-zA-Z0-9-]{1,30}$`) for affiliate fees (see `scripts/thor-bootstrap`, dry-run first).
+3. Set `VITE_AFFILIATE_THORNAME` and `VITE_AFFILIATE_BPS` (0–1000) for the web build.
+4. If self-hosting memoless registration: fund a small RUNE relay wallet (separate hot wallet) and run a relay implementing
+   `POST /v1/memoless/register {asset, memo} → {registration_hash}` (registration is a RUNE-paying `MsgDeposit "REFERENCE:XMR.XMR:<memo>"`).
+5. Pick reachable THORNode endpoints: the ninerealms hostnames are NXDOMAIN. Liquify works for mainnet; no stagenet endpoint was reachable.
+6. Optional `xmr-ptlc` mainnet deploy: 20,120-byte program ≈ 0.0527 SOL deploy rent (SIMD-0437 step 3), plus the upgrade
+   authority decision. Re-run `./scripts/verify-all.sh` before deploying, and get an external audit first (the program and protocol
+   had one internal audit pass; C1 was found and fixed).
+7. A Monero transaction builder (or wallet integration) for the embedded vault, before advertising one-click XMR→SOL from the vault.

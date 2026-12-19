@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>SOL ⇄ XMR Wallet</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>SOL ⇄ XMR</h1>
+      <p class="sub">Non-custodial Solana ↔ Monero wallet &amp; THORChain swap interface</p>
+    </header>
+    <main>
+      <section class="card" id="wallet-card">
+        <h2>Wallets</h2>
+        <div class="row"><span class="label">Solana</span><span id="sol-account" class="mono">not connected</span></div>
+        <div id="wallet-buttons" class="buttons"></div>
+        <div class="row"><span class="label">Monero vault</span><span id="vault-state">locked</span></div>
+        <div class="warn">Staging hot vault: keep only what you are about to swap here and sweep large holdings to cold storage.</div>
+        <div class="buttons">
+          <input id="pin" type="password" inputmode="numeric" placeholder="Vault PIN (6+)" autocomplete="current-password" />
+          <button id="vault-create">Create vault</button>
+          <button id="vault-unlock">Unlock</button>
+          <button id="vault-backup" disabled>Back up seed</button>
+        </div>
+        <div class="row"><span class="label">XMR address</span><span id="xmr-address" class="mono small">—</span></div>
+        <div class="row"><span class="label">Received (LWS)</span><span id="xmr-received">—</span></div>
+        <pre id="backup" class="mono small hidden"></pre>
+      </section>
+
+      <section class="card" id="swap-card">
+        <h2>Swap</h2>
+        <div class="buttons">
+          <button id="dir" class="toggle">SOL → XMR</button>
+          <span id="pool-pill" class="pill">…</span>
+          <span id="route-pill" class="pill">…</span>
+        </div>
+        <label>Amount <span id="amount-unit">SOL</span>
+          <input id="amount" inputmode="decimal" placeholder="0.0" />
+        </label>
+        <label>Destination
+          <input id="dest" class="mono" placeholder="Receiving address" />
+        </label>
+        <div id="fees" class="fees"></div>
+        <div class="buttons">
+          <button id="quote">Get quote</button>
+          <button id="go" class="primary" disabled>Swap</button>
+        </div>
+        <div id="status" class="status"></div>
+      </section>
+
+      <section class="card" id="settings-card">
+        <h2>Settings</h2>
+        <div class="buttons">
+          <button id="net" class="toggle">THORChain mainnet</button>
+        </div>
+        <label>Solana RPC URL <input id="s-rpc" class="mono" /></label>
+        <label>Monero LWS / node URL (separate host from Solana RPC) <input id="s-lws" class="mono" placeholder="https://your-lws.example" /></label>
+        <label>Memoless registration relay (optional) <input id="s-relay" class="mono" /></label>
+        <div class="row"><span class="label">Affiliate</span><span id="s-aff" class="mono">—</span></div>
+        <div id="settings-error" class="err"></div>
+      </section>
+
+      <section class="card" id="journal-card">
+        <h2>Pending swaps</h2>
+        <pre id="journal" class="mono small">—</pre>
+      </section>
+    </main>
+    <footer>Keys never leave this browser. THORChain swaps settle through THORChain vaults; P2P swaps use the xmr-ptlc escrow.</footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

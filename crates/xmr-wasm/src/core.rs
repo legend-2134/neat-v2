@@ -80,6 +80,20 @@ impl VaultState {
         self.vault.export_recovery_hex().to_string()
     }
 
+    /// LWS `/login` or `/get_address_info` request body. It necessarily carries the
+    /// private VIEW key (never the spend key); send it only to the user's own LWS.
+    pub fn lws_request(&self, net: &str, kind: &str) -> R<String> {
+        use xmr_core::lws::requests;
+        let keys = self.vault.keys();
+        let addr = self.vault.address(network(net)?);
+        let body = match kind {
+            "login" => requests::to_json(&requests::login(&addr, &keys.view, true)),
+            "address_info" => requests::to_json(&requests::address_info(&addr, &keys.view)),
+            _ => return Err("kind must be login or address_info".into()),
+        };
+        body.map(|z| z.to_string()).map_err(e)
+    }
+
     pub fn journal_load(&mut self, blob_hex: &str) -> R<()> {
         if blob_hex.is_empty() {
             self.journal = Journal::new();
@@ -340,6 +354,9 @@ mod tests {
         let mut r = VaultState::import_recovery(&v.export_recovery(), "999999", b"").unwrap();
         assert_eq!(r.address("mainnet").unwrap(), v.address("mainnet").unwrap());
         r.journal_load(&blob).unwrap();
+        let req: Value = serde_json::from_str(&r.lws_request("mainnet", "address_info").unwrap()).unwrap();
+        assert_eq!(req["address"].as_str().unwrap(), v.address("mainnet").unwrap());
+        assert!(r.lws_request("mainnet", "spend").is_err());
         assert_eq!(r.journal_pending_json(), pending);
     }
 }

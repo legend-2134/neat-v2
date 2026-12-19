@@ -55,6 +55,13 @@ impl Vault {
         self.0.export_recovery()
     }
 
+    /// LWS request body (`kind` = "login" | "address_info"). Carries the private view
+    /// key only; send it to the user's own LWS, never to the Solana RPC.
+    #[wasm_bindgen(js_name = lwsRequest)]
+    pub fn lws_request(&self, network: &str, kind: &str) -> Result<String, JsError> {
+        js(self.0.lws_request(network, kind))
+    }
+
     /// Load an existing sealed journal blob (hex). Empty string = new journal.
     #[wasm_bindgen(js_name = journalLoad)]
     pub fn journal_load(&mut self, blob_hex: &str) -> Result<(), JsError> {
@@ -137,4 +144,101 @@ pub fn escrow_pda(program_id: &str, swap_id_hex: &str, bob: &str) -> Result<Stri
 #[wasm_bindgen(js_name = lockClaimInstruction)]
 pub fn lock_claim_instruction(program_id: &str, alice: &str, escrow: &str, bob: &str) -> Result<String, JsError> {
     js(core::lock_claim_ix_json(program_id, alice, escrow, bob))
+}
+
+// ---------------------------------------------------------------- THORChain
+// u64 amounts cross the JS boundary as decimal strings (no floats, no BigInt plumbing).
+
+fn u64s(s: &str, what: &str) -> Result<u64, JsError> {
+    s.parse::<u64>().map_err(|_| JsError::new(&format!("{what}: expected a decimal u64")))
+}
+
+#[wasm_bindgen(js_name = thorPoolsPath)]
+pub fn thor_pools_path() -> String {
+    thor::pools_path()
+}
+
+#[wasm_bindgen(js_name = thorInboundPath)]
+pub fn thor_inbound_path() -> String {
+    thor::inbound_path()
+}
+
+#[wasm_bindgen(js_name = thorLastblockPath)]
+pub fn thor_lastblock_path() -> String {
+    thor::lastblock_path()
+}
+
+#[wasm_bindgen(js_name = thorMemoByHashPath)]
+pub fn thor_memo_by_hash_path(hash: &str) -> String {
+    thor::memo_by_hash_path(hash)
+}
+
+#[wasm_bindgen(js_name = thorMemoCheckPath)]
+pub fn thor_memo_check_path(asset: &str, amount_1e8: &str) -> Result<String, JsError> {
+    Ok(thor::memo_check_path(asset, u64s(amount_1e8, "amount_1e8")?))
+}
+
+/// Validated `/thorchain/quote/swap?...` path from JSON params.
+#[wasm_bindgen(js_name = thorQuoteSwapPath)]
+pub fn thor_quote_swap_path(params_json: &str) -> Result<String, JsError> {
+    js(thor::quote_swap_path(params_json))
+}
+
+/// `{status: LIVE|PAUSED|PENDING_LAUNCH, ...}` for an asset.
+#[wasm_bindgen(js_name = thorPoolStatus)]
+pub fn thor_pool_status(pools_body: &str, inbound_body: &str, asset: &str) -> Result<String, JsError> {
+    js(thor::pool_status(pools_body, inbound_body, asset))
+}
+
+#[wasm_bindgen(js_name = thorSummarizeQuote)]
+pub fn thor_summarize_quote(quote_body: &str) -> Result<String, JsError> {
+    js(thor::summarize_quote(quote_body))
+}
+
+/// THORChain XMR destination/refund check (Monero mainnet standard address only).
+#[wasm_bindgen(js_name = thorValidateXmrAddress)]
+pub fn thor_validate_xmr_address(addr: &str) -> Result<(), JsError> {
+    js(thor::validate_thor_xmr_address(addr))
+}
+
+#[wasm_bindgen(js_name = lamportsToThor1e8)]
+pub fn lamports_to_thor_1e8(lamports: &str) -> Result<String, JsError> {
+    Ok(thorchain_router::units::lamports_to_thor_1e8(u64s(lamports, "lamports")?).to_string())
+}
+
+#[wasm_bindgen(js_name = piconerosToThor1e8)]
+pub fn piconeros_to_thor_1e8(piconeros: &str) -> Result<String, JsError> {
+    Ok(thorchain_router::units::piconeros_to_thor_1e8(u64s(piconeros, "piconeros")?).to_string())
+}
+
+/// SOL → XMR unsigned Transfer + SPL Memo transaction (JSON with `transaction_base64`).
+#[wasm_bindgen(js_name = buildSolToXmrTx)]
+pub fn build_sol_to_xmr_tx(payer: &str, lamports: &str, recent_blockhash: &str, xmr_destination: &str, quote_body: &str, inbound_body: &str, now_unix: f64) -> Result<String, JsError> {
+    js(thor::build_sol_to_xmr_tx(payer, u64s(lamports, "lamports")?, recent_blockhash, xmr_destination, quote_body, inbound_body, now_unix as i64))
+}
+
+#[wasm_bindgen(js_name = xmrToSolMemo)]
+pub fn xmr_to_sol_memo(sol_destination: &str, xmr_refund: &str, limit_1e8: &str, interval: u32, quantity: u32, affiliate: &str, affiliate_bps: u16) -> Result<String, JsError> {
+    js(thor::xmr_to_sol_memo(sol_destination, xmr_refund, limit_1e8, interval.into(), quantity.into(), affiliate, affiliate_bps))
+}
+
+#[wasm_bindgen(js_name = encodeMemolessAmount)]
+pub fn encode_memoless_amount(ref_count: &str, desired_piconeros: &str, reference: &str, dust_1e8: &str) -> Result<String, JsError> {
+    js(thor::encode_memoless_amount(u64s(ref_count, "ref_count")?, u64s(desired_piconeros, "piconeros")?, reference, u64s(dust_1e8, "dust")?))
+}
+
+#[wasm_bindgen(js_name = decodeMemolessReference)]
+pub fn decode_memoless_reference(ref_count: &str, piconeros: &str) -> Result<String, JsError> {
+    js(thor::decode_memoless_reference(u64s(ref_count, "ref_count")?, u64s(piconeros, "piconeros")?))
+}
+
+#[wasm_bindgen(js_name = memolessPreflight)]
+pub fn memoless_preflight(config_json: &str, registration_body: &str, asset: &str, memo: &str, check_body: &str, amount_1e8: &str, current_height: f64) -> Result<String, JsError> {
+    js(thor::memoless_preflight(config_json, registration_body, asset, memo, check_body, u64s(amount_1e8, "amount_1e8")?, current_height as i64))
+}
+
+/// HybridRouter decision on pre-fetched THORNode bodies (+ optional maker quote wire hex).
+#[wasm_bindgen(js_name = routeDecision)]
+pub fn route_decision(req_json: &str, pools_body: &str, inbound_body: &str, quote_body: &str, quote_error: &str, rfq_quote_hex: &str, now_ms: f64) -> Result<String, JsError> {
+    js(thor::route_decision(req_json, pools_body, inbound_body, quote_body, quote_error, rfq_quote_hex, now_ms as u64))
 }
