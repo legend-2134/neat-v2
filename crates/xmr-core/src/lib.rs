@@ -43,6 +43,8 @@ pub enum Error {
     UnsupportedAddress(u64),
     #[error("invalid address length")]
     InvalidAddressLength,
+    #[error("handshake message does not match the round-1 announcement")]
+    AnnouncementMismatch,
     #[error("missing proof of knowledge")]
     MissingPok,
     #[error("proof of knowledge failed verification")]

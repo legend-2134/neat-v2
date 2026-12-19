@@ -128,6 +128,23 @@ fn slippage_bound_is_all_in_vs_reference_mid() {
     verify_quote(&qw, &rw, &drift, NOW).unwrap();
 }
 
+#[test]
+fn router_fee_counts_toward_slippage() {
+    let (rw, qw) = whale_pair();
+    // Output is exactly 20 bps under mid: passes at 20 bps tolerance with no router fee,
+    // fails once any router fee comes off the taker's side.
+    let mut r = rw.clone();
+    r.max_slippage_bps = 20;
+    verify_quote_with_router_fee(&qw, &r, &mid(), NOW, 0).unwrap();
+    assert_eq!(verify_quote_with_router_fee(&qw, &r, &mid(), NOW, 1), Err(Error::SlippageExceeded));
+    // 99_800_000_000 * 9_995 / 10_000 = 99_750_100_000 net, vs 25 bps floor 99_750_000_000.
+    r.max_slippage_bps = 25;
+    verify_quote_with_router_fee(&qw, &r, &mid(), NOW, 5).unwrap();
+    r.max_slippage_bps = 24;
+    verify_quote_with_router_fee(&qw, &r, &mid(), NOW, 0).unwrap();
+    assert_eq!(verify_quote_with_router_fee(&qw, &r, &mid(), NOW, 5), Err(Error::SlippageExceeded));
+}
+
 // ---------- signatures ----------
 
 #[test]
@@ -394,6 +411,116 @@ fn disjoint_selection_impossible_errors() {
     assert_eq!(select_disjoint(&leg1, &[vec![]]), Err(Error::NoDisjointSelection));
 }
 
+#[test]
+fn disjoint_selection_dedups_maker_quotes() {
+    // Maker 1 floods leg 1 with extra, worse quotes; only its best one is considered.
+    let base = quotes_for(&[(1, 10), (2, 12)], 0xa0);
+    let mut leg1 = base.clone();
+    for n in 1..20u64 {
+        let mut q = base[0].clone();
+        q.output_amount -= n;
+        q.quote_id[0] ^= n as u8;
+        leg1.push(resign(q, &key(1)));
+    }
+    let leg2 = vec![quotes_for(&[(1, 10), (3, 14)], 0xb0)];
+    let sel = select_disjoint(&leg1, &leg2).unwrap();
+    assert_eq!(sel.leg1, base[0]);
+    assert_eq!(sel.leg2[0].maker_pubkey, key(3).verifying_key().to_bytes());
+}
+
+/// Exhaustive lexicographic backtracking over every quote: the reference semantics.
+fn brute_force_select(legs: &[Vec<SignedQuote>]) -> Option<Vec<SignedQuote>> {
+    fn go(legs: &[Vec<SignedQuote>], picks: &mut Vec<SignedQuote>) -> bool {
+        let Some(leg) = legs.get(picks.len()) else { return true };
+        let mut sorted = leg.clone();
+        sorted.sort_by(rank_cmp);
+        for cand in sorted {
+            if picks.iter().any(|p| p.maker_pubkey == cand.maker_pubkey) {
+                continue;
+            }
+            picks.push(cand);
+            if go(legs, picks) {
+                return true;
+            }
+            picks.pop();
+        }
+        false
+    }
+    let mut picks = Vec::new();
+    go(legs, &mut picks).then_some(picks)
+}
+
+#[test]
+fn disjoint_selection_matches_brute_force() {
+    let pool: Vec<Vec<SignedQuote>> = (0..5u8)
+        .map(|leg| quotes_for(&[(1, 10), (2, 12), (3, 14), (4, 16), (5, 18)], 0xc0 + leg))
+        .collect();
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s >> 33
+    };
+    let (mut feasible, mut infeasible) = (0, 0);
+    for _ in 0..400 {
+        let n_legs = 1 + next() as usize % 5;
+        let legs: Vec<Vec<SignedQuote>> = (0..n_legs)
+            .map(|l| pool[l].iter().filter(|_| next() % 5 < 2).cloned().collect())
+            .collect();
+        let got = select_disjoint(&legs[0], &legs[1..]);
+        match brute_force_select(&legs) {
+            Some(want) => {
+                feasible += 1;
+                let sel = got.unwrap();
+                assert_eq!(sel.leg1, want[0]);
+                assert_eq!(sel.leg2, want[1..]);
+            }
+            None => {
+                infeasible += 1;
+                assert_eq!(got, Err(Error::NoDisjointSelection));
+            }
+        }
+    }
+    assert!(feasible > 50 && infeasible > 50, "{feasible} / {infeasible}");
+}
+
+#[test]
+fn disjoint_selection_infeasible_flood_is_fast() {
+    // 9 legs but only 8 makers, each signing 10 distinct quotes per leg. Exhaustive
+    // backtracking over this is exponential; the matching check rejects it at once.
+    let n_makers = 8u8;
+    let legs: Vec<Vec<SignedQuote>> = (0..9u8)
+        .map(|leg| {
+            let base = quotes_for(&(1..=n_makers).map(|m| (m, 10)).collect::<Vec<_>>(), 0xd0 + leg);
+            base.iter()
+                .zip(1..=n_makers)
+                .flat_map(|(q, seed)| {
+                    (0..10u64).map(move |n| {
+                        let mut t = q.clone();
+                        t.output_amount -= n;
+                        t.quote_id[0] ^= n as u8;
+                        resign(t, &key(seed))
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    assert!(legs.iter().all(|l| l.len() == 80));
+    let start = std::time::Instant::now();
+    assert_eq!(select_disjoint(&legs[0], &legs[1..]), Err(Error::NoDisjointSelection));
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(1), "took {elapsed:?}");
+    // One more maker makes it feasible, still fast.
+    let mut legs = legs;
+    for (leg, l) in legs.iter_mut().enumerate() {
+        l.extend(quotes_for(&[(n_makers + 1, 22)], 0xd0 + leg as u8));
+    }
+    let start = std::time::Instant::now();
+    let sel = select_disjoint(&legs[0], &legs[1..]).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    // Best output everywhere is n = 0 quotes; the worst maker (base 22) lands in the last slot.
+    assert_eq!(sel.leg2[7].maker_pubkey, key(n_makers + 1).verifying_key().to_bytes());
+}
+
 // ---------- timelocks ----------
 
 fn plan(cancel: u64, reveal: u64, slash: u64) -> TimelockPlan {
@@ -443,4 +570,37 @@ fn conf_window_covers_required_confs() {
     assert!(short.check_conf_window(0, WHALE_CONFS, DEFAULT_CONF_MARGIN_SLOTS).is_err());
     short.check_conf_window(0, 2, DEFAULT_CONF_MARGIN_SLOTS).unwrap();
     assert!(short.check_conf_window(need, 0, 0).is_err());
+}
+
+#[test]
+fn alice_reveal_guard_boundaries() {
+    let p = plan(1_000, 2_500, 20_500);
+    // finalize_claim: needs a finalized lock and current < t1r - 300.
+    assert_eq!(p.alice_finalize_cutoff(), 2_200);
+    assert!(p.alice_may_broadcast_finalize(2_199, true));
+    assert!(!p.alice_may_broadcast_finalize(2_200, true));
+    assert!(!p.alice_may_broadcast_finalize(2_500, true));
+    assert!(!p.alice_may_broadcast_finalize(2_199, false));
+    assert!(!p.alice_may_broadcast_finalize(0, false));
+    // lock_claim: current + 300 < t1c.
+    assert!(p.alice_may_broadcast_lock_claim(699));
+    assert!(!p.alice_may_broadcast_lock_claim(700));
+    assert!(!p.alice_may_broadcast_lock_claim(1_000));
+    assert!(!p.alice_may_broadcast_lock_claim(u64::MAX));
+    // Saturation on unvalidated plans.
+    assert_eq!(plan(0, 100, 200).alice_finalize_cutoff(), 0);
+    assert!(!plan(0, 100, 200).alice_may_broadcast_finalize(0, true));
+}
+
+#[test]
+fn alice_guard_fits_every_valid_plan() {
+    const { assert!(MIN_CANCEL_WINDOW_SLOTS > ALICE_REVEAL_GUARD_SLOTS) };
+    // Tightest valid plan: the finalize cutoff still sits strictly inside the claim window.
+    let p = plan(1_000, 1_000 + MIN_CANCEL_WINDOW_SLOTS, 1_000 + MIN_CANCEL_WINDOW_SLOTS + 18_000);
+    p.validate(0).unwrap();
+    assert!(p.t1_claim_reveal_end - p.t1_cancel_start > ALICE_REVEAL_GUARD_SLOTS);
+    assert!(p.alice_finalize_cutoff() > p.t1_cancel_start);
+    assert!(p.alice_may_broadcast_finalize(p.t1_cancel_start, true));
+    // Alice's guard ends well before Bob's.
+    assert!(p.alice_finalize_cutoff() < p.bob_refund_cutoff());
 }

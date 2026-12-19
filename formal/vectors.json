@@ -48,7 +48,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 200,
-     "ix": {"signer": 2, "op": "lock_claim"},
+     "ix": {"signer": 2, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 1},
      "after":
      {"ext": 0,
@@ -57,7 +57,25 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 200,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 1},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 200,
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 3},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 200,
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": true},
      "after":
      {"ext": 0,
@@ -66,7 +84,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 210,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 2},
      "after":
      {"ext": 0,
@@ -228,7 +246,7 @@
      "after":
      {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}},
     {"slot": 2800,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 14},
      "after":
      {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}}],
@@ -288,7 +306,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 1001,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 2},
      "after":
      {"ext": 0,
@@ -425,7 +443,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 500,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": true},
      "after":
      {"ext": 0,
@@ -524,7 +542,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 500,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": true},
      "after":
      {"ext": 0,
@@ -643,7 +661,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 1000,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 4},
      "after":
      {"ext": 0,
@@ -780,7 +798,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 900,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": true},
      "after":
      {"ext": 0,
@@ -903,7 +921,7 @@
       "balB": 18997494400,
       "balA": 5000000000}},
     {"slot": 200,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": true},
      "after":
      {"ext": 0,
@@ -938,7 +956,7 @@
    "balA": 5000000000},
   {"steps":
    [{"slot": 50,
-     "ix": {"signer": 1, "op": "lock_claim"},
+     "ix": {"signer": 1, "op": "lock_claim", "cosigner": 2},
      "expect": {"ok": false, "code": 14},
      "after":
      {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},

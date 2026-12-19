@@ -26,6 +26,7 @@ pinocchio::nostd_panic_handler!();
 /// Instruction tags (first byte of instruction data).
 pub mod ix {
     pub const INIT_ESCROW: u8 = 0;
+    /// Accounts: `[alice (signer), escrow (writable), bob (signer)]`.
     pub const LOCK_CLAIM: u8 = 1;
     pub const FINALIZE_CLAIM: u8 = 2;
     pub const EXPIRE_CLAIM_LOCK: u8 = 3;

@@ -38,7 +38,7 @@ def ptJson : Point → Json
 def ixJson : Ix → Json
   | .init s a sa sb amt t1c t1r t2 => Json.mkObj [("op", "init"), ("signer", s), ("alice", a),
       ("sa", ptJson sa), ("sb", ptJson sb), ("amount", amt), ("t1c", t1c), ("t1r", t1r), ("t2", t2)]
-  | .lockClaim s => Json.mkObj [("op", "lock_claim"), ("signer", s)]
+  | .lockClaim s c => Json.mkObj [("op", "lock_claim"), ("signer", s), ("cosigner", c)]
   | .finalizeClaim s x => Json.mkObj [("op", "finalize_claim"), ("signer", s), ("secret", toString x)]
   | .expireClaimLock s => Json.mkObj [("op", "expire_claim_lock"), ("signer", s)]
   | .lockCancel s => Json.mkObj [("op", "lock_cancel"), ("signer", s)]
@@ -70,9 +70,11 @@ def scenarios : List Json := [
     (100, okInit),
     (150, .finalizeClaim ALICE SA),            -- not ClaimLocked yet
     (160, .lockCancel BOB),                    -- before t1_cancel_start
-    (200, .lockClaim BOB),                     -- wrong signer
-    (200, .lockClaim ALICE),
-    (210, .lockClaim ALICE),                   -- replay
+    (200, .lockClaim BOB BOB),                 -- wrong signer
+    (200, .lockClaim ALICE ALICE),             -- no Bob approval
+    (200, .lockClaim ALICE MALLORY),           -- wrong co-signer
+    (200, .lockClaim ALICE BOB),
+    (210, .lockClaim ALICE BOB),                   -- replay
     (1500, .lockCancel BOB),                   -- boundary race: blocked after lock_claim
     (1500, .executeRefund BOB SB),             -- refund from ClaimLocked
     (1600, .finalizeClaim BOB SA),             -- wrong signer
@@ -86,13 +88,13 @@ def scenarios : List Json := [
     (2600, .closeEscrow ALICE),                -- secret-erasure attempt by the wrong party
     (2700, .closeEscrow BOB),
     (2800, .closeEscrow BOB),                  -- double close
-    (2800, .lockClaim ALICE)],                 -- dead account
+    (2800, .lockClaim ALICE BOB)],                 -- dead account
   scenario "refund_two_step" [
     (100, okInit),
     (999, .lockCancel BOB),                    -- too early
     (1000, .lockCancel ALICE),                 -- wrong signer
     (1000, .lockCancel BOB),
-    (1001, .lockClaim ALICE),                  -- blocked after lock_cancel
+    (1001, .lockClaim ALICE BOB),                  -- blocked after lock_cancel
     (1001, .finalizeClaim ALICE SA),           -- claim from CancelLocked
     (1002, .executeRefund BOB SA),             -- wrong secret
     (1002, .executeRefund BOB 0),
@@ -103,7 +105,7 @@ def scenarios : List Json := [
     (1006, .closeEscrow ALICE)],
   scenario "alice_lock_and_vanish" [
     (100, okInit),
-    (500, .lockClaim ALICE),
+    (500, .lockClaim ALICE BOB),
     (2499, .expireClaimLock BOB),              -- too early
     (2500, .expireClaimLock ALICE),            -- wrong signer
     (2500, .expireClaimLock BOB),
@@ -112,7 +114,7 @@ def scenarios : List Json := [
     (2700, .closeEscrow ALICE)],
   scenario "claim_window_expired" [
     (100, okInit),
-    (500, .lockClaim ALICE),
+    (500, .lockClaim ALICE BOB),
     (2500, .finalizeClaim ALICE SA)],          -- t1_claim_reveal_end reached
   scenario "bob_passive_open_slash" [
     (100, okInit),
@@ -123,7 +125,7 @@ def scenarios : List Json := [
     (20600, .closeEscrow ALICE)],
   scenario "bob_open_never_cancels" [
     (100, okInit),
-    (1000, .lockClaim ALICE),                  -- too late to lock claim
+    (1000, .lockClaim ALICE BOB),                  -- too late to lock claim
     (20500, .lockCancel BOB),                  -- too late to lock cancel
     (20500, .slashGrief ALICE),
     (20501, .closeEscrow ALICE)],
@@ -136,7 +138,7 @@ def scenarios : List Json := [
     (20502, .closeEscrow ALICE)],
   scenario "claim_locked_slash" [
     (100, okInit),
-    (900, .lockClaim ALICE),
+    (900, .lockClaim ALICE BOB),
     (20500, .slashGrief ALICE),
     (20501, .closeEscrow ALICE)],
   scenario "late_refund_boundary" [
@@ -147,11 +149,11 @@ def scenarios : List Json := [
     (20500, .closeEscrow ALICE)],
   scenario "max_canonical_secret" [
     (100, .init BOB ALICE (.sub (L - 1)) (.sub SB) AMT T1C T1R T2),
-    (200, .lockClaim ALICE),
+    (200, .lockClaim ALICE BOB),
     (300, .finalizeClaim ALICE (L - 1)),
     (400, .closeEscrow BOB)],
   scenario "init_validation" [
-    (50, .lockClaim ALICE),                                         -- no escrow
+    (50, .lockClaim ALICE BOB),                                         -- no escrow
     (100, .init ALICE ALICE (.sub SA) (.sub SB) AMT T1C T1R T2),     -- wrong signer
     (100, .init BOB BOB (.sub SA) (.sub SB) AMT T1C T1R T2),         -- same party
     (100, .init BOB ALICE (.sub SA) (.sub SB) 0 T1C T1R T2),         -- zero amount

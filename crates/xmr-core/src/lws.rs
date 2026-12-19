@@ -303,12 +303,19 @@ impl<T: HttpTransport> LwsClient for HttpLwsClient<T> {
 }
 
 /// Client-side re-verification of LWS outputs with our own view key: ownership, exact
-/// commitment, and that the server-reported amount matches the decrypted one.
+/// commitment, that the server-reported amount matches the decrypted one, and that no
+/// one-time key is counted twice (a reused tx key yields duplicate, singly-spendable outputs).
+///
+/// This does NOT prove the outputs exist on-chain or their heights: the LWS holds the view
+/// key and could fabricate outputs that pass these checks. Before Bob co-signs `lock_claim`
+/// (approving the claim path), inclusion and confirmation depth must be checked against an
+/// independent node or verified block headers; LWS answers are a convenience, not proof.
 pub fn verify_unspent_outs(
     view_secret: &Scalar,
     spend_pub: &EdwardsPoint,
     resp: &UnspentOutsResponse,
 ) -> Result<Vec<ScannedOutput>> {
+    let mut seen: Vec<[u8; 32]> = Vec::with_capacity(resp.outputs.len());
     resp.outputs
         .iter()
         .map(|o| {
@@ -316,6 +323,10 @@ pub fn verify_unspent_outs(
             if o.amount != scanned.amount.to_string() {
                 return Err(Error::Lws("server amount disagrees with commitment".into()));
             }
+            if seen.contains(&scanned.output.one_time_key) {
+                return Err(Error::Lws("duplicate one-time key".into()));
+            }
+            seen.push(scanned.output.one_time_key);
             Ok(scanned)
         })
         .collect()
@@ -382,10 +393,10 @@ impl LocalLwsStub {
             if out.height < start {
                 continue;
             }
-            match scan_output(&v, &spend, out) {
-                Ok(s) => found.push((s, gi as u64, *txh)),
-                Err(Error::NotOurOutput) => {}
-                Err(e) => return Err(e),
+            // Outputs that are not ours, or malformed, are skipped: one bad
+            // output on the chain must not break every account's scan.
+            if let Ok(s) = scan_output(&v, &spend, out) {
+                found.push((s, gi as u64, *txh));
             }
         }
         Ok((found, start))
@@ -539,6 +550,19 @@ mod tests {
         rct[33] ^= 1;
         resp2.outputs[0].rct = hex::encode(rct);
         assert!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &resp2).is_err());
+    }
+
+    #[test]
+    fn duplicate_one_time_keys_are_rejected() {
+        let keys = MoneroKeys::from_seed(&[2u8; 32]);
+        let addr = keys.address(Network::Mainnet);
+        let stub = chain_with(&keys, &[5_000]);
+        stub.login(&requests::login(&addr, &keys.view, true)).unwrap();
+        let mut resp = stub.get_unspent_outs(&requests::unspent_outs(&addr, &keys.view, 0, 0)).unwrap();
+        assert_eq!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &resp).unwrap().len(), 1);
+        let dup = resp.outputs[0].clone();
+        resp.outputs.push(dup);
+        assert!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &resp).is_err());
     }
 
     #[test]

@@ -208,6 +208,19 @@ impl Chain {
         Instruction { program_id: self.program_id, accounts, data }
     }
 
+    /// `lock_claim`: `[alice (signer), escrow (writable), bob (co-signer)]`.
+    pub fn lock_claim_ix(&self, alice: &Address, escrow: &Address, cosigner: &Address) -> Instruction {
+        Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new(*alice, true),
+                AccountMeta::new(*escrow, false),
+                AccountMeta::new_readonly(*cosigner, true),
+            ],
+            data: vec![tag::LOCK_CLAIM],
+        }
+    }
+
     /// Any non-init instruction: `[signer (writable, signer), escrow (writable)]`.
     pub fn op_ix(&self, tag: u8, signer: &Address, escrow: &Address, secret: Option<[u8; 32]>) -> Instruction {
         let mut data = vec![tag];

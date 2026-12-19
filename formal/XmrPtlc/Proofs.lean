@@ -109,8 +109,8 @@ theorem inv_empty (w : World) (h : w.esc = none) : Inv w := by simp [Inv, h]
 
 /-- `lock_claim`, `lock_cancel` and `expire_claim_lock` take no scalar
 argument (see `Ix`) and never change the revealed secret or any balance. -/
-theorem no_secret_before_lock (w w' : World) (now sig : Nat)
-    (ix : Ix) (hix : ix = .lockClaim sig ∨ ix = .lockCancel sig ∨ ix = .expireClaimLock sig)
+theorem no_secret_before_lock (w w' : World) (now sig co : Nat)
+    (ix : Ix) (hix : ix = .lockClaim sig co ∨ ix = .lockCancel sig ∨ ix = .expireClaimLock sig)
     (h : step w now ix = .ok w') :
     ∃ e e', w.esc = some e ∧ w'.esc = some e' ∧ e'.revealed = e.revealed ∧
       e'.bal = e.bal ∧ w'.balA = w.balA ∧ w'.balB = w.balB ∧ w'.ext = w.ext := by
@@ -260,5 +260,29 @@ theorem settlement_enables_recovery (w w' : World) (e : Escrow) (now sig s x : N
   · intro h hx
     simp only [step, he, payout] at h; (repeat' split at h) <;> (try simp at h)
     rename_i hm _ _; rw [key_recovery, hx]; simp_all
+
+/-! ## Bob's approval gate (claim path) -/
+
+/-- `lock_claim` succeeds only when co-signed by the escrow's Bob, so Alice can
+never reach `ClaimLocked` (and hence `Claimed`) without Bob's approval, which
+he gives only after verifying her XMR lock. -/
+theorem claim_requires_bob_approval (w w' : World) (now sig co : Nat)
+    (h : step w now (.lockClaim sig co) = .ok w') :
+    ∃ e, w.esc = some e ∧ sig = e.alice ∧ co = e.bob ∧ e.state = .open_ := by
+  simp only [step] at h; split at h
+  · simp at h
+  · rename_i e he; refine ⟨e, he, ?_⟩
+    repeat' split at h
+    all_goals (try simp at h)
+    rename_i h1 h2 h3
+    simp only [not_or, Classical.not_not] at h1
+    exact ⟨h1.1, h1.2, by simpa using h2⟩
+
+/-- Reachable `Claimed` escrows went through a Bob-approved `lock_claim`:
+`finalize_claim` is only possible from `ClaimLocked`. -/
+theorem claimed_implies_approved_lock (w w' : World) (now sig s : Nat)
+    (h : step w now (.finalizeClaim sig s) = .ok w') :
+    ∃ e, w.esc = some e ∧ e.state = .claimLocked :=
+  finalize_requires_claim_lock w w' now sig s h
 
 end XmrPtlc

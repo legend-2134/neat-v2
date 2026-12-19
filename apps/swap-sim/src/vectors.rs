@@ -95,6 +95,7 @@ pub fn replay_all() -> Report {
             let signer = parties.key(signer_id);
             let secret = ixv.get("secret").and_then(|s| s.as_str()).map(dec_to_le32);
 
+            let cosigner = ixv.get("cosigner").and_then(|c| c.as_u64()).map(|c| parties.key(c));
             let ix = if op == "init" {
                 let args = InitArgs {
                     swap_id,
@@ -107,9 +108,10 @@ pub fn replay_all() -> Report {
                     t2: ixv["t2"].as_u64().unwrap(),
                 };
                 chain.init_ix(&bob, &signer.pubkey(), &args)
+            } else if op == "lock_claim" {
+                chain.lock_claim_ix(&signer.pubkey(), &pda, &cosigner.unwrap().pubkey())
             } else {
                 let t = match op {
-                    "lock_claim" => tag::LOCK_CLAIM,
                     "finalize_claim" => tag::FINALIZE_CLAIM,
                     "expire_claim_lock" => tag::EXPIRE_CLAIM_LOCK,
                     "lock_cancel" => tag::LOCK_CANCEL,
@@ -120,7 +122,10 @@ pub fn replay_all() -> Report {
                 };
                 chain.op_ix(t, &signer.pubkey(), &pda, secret)
             };
-            let outcome = chain.send(ix, &[signer]);
+            let outcome = match cosigner {
+                Some(c) if c.pubkey() != signer.pubkey() => chain.send(ix, &[signer, c]),
+                _ => chain.send(ix, &[signer]),
+            };
             let ctx = format!("{name}#{i} {op}@{slot}");
 
             // Verdict.

@@ -41,18 +41,32 @@ impl Default for KdfParams {
     }
 }
 
+/// Minimum Argon2id cost accepted when sealing a real vault (OWASP baseline).
+pub const MIN_SEAL_M_COST_KIB: u32 = 19_456;
+pub const MIN_SEAL_T_COST: u32 = 2;
+/// Upper bounds applied before running Argon2 on any blob header, so a hostile
+/// blob cannot demand gigabytes of memory (notably in a browser/wasm32 wallet).
+pub const MAX_M_COST_KIB: u32 = 256 * 1024;
+pub const MAX_T_COST: u32 = 10;
+pub const MAX_P_COST: u32 = 4;
+
 impl KdfParams {
     /// Very cheap parameters for tests and simulations only. Never use for real vaults.
+    #[cfg(any(test, feature = "insecure-test-kdf"))]
     pub const fn insecure_low_cost_for_tests() -> Self {
         Self { m_cost_kib: 64, t_cost: 1, p_cost: 1 }
     }
 
-    // Bounds checked on decrypt so a hostile blob cannot request absurd work.
+    fn production_strength(&self) -> bool {
+        self.m_cost_kib >= MIN_SEAL_M_COST_KIB && self.t_cost >= MIN_SEAL_T_COST
+    }
+
+    // Bounds checked before any Argon2 work (seal and unseal).
     fn validate(&self) -> Result<Params> {
-        if self.p_cost == 0 || self.p_cost > 16 || self.t_cost == 0 || self.t_cost > 64 {
+        if self.p_cost == 0 || self.p_cost > MAX_P_COST || self.t_cost == 0 || self.t_cost > MAX_T_COST {
             return Err(Error::Vault("kdf params out of range"));
         }
-        if self.m_cost_kib < 8 * self.p_cost || self.m_cost_kib > 4 * 1024 * 1024 {
+        if self.m_cost_kib < 8 * self.p_cost || self.m_cost_kib > MAX_M_COST_KIB {
             return Err(Error::Vault("kdf params out of range"));
         }
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
@@ -196,6 +210,9 @@ impl HotVault {
         kdf: KdfParams,
         rng: &mut R,
     ) -> Result<SealedVault> {
+        if !kdf.production_strength() && !cfg!(any(test, feature = "insecure-test-kdf")) {
+            return Err(Error::Vault("kdf params below production minimum"));
+        }
         let mut salt = [0u8; 16];
         let mut nonce = [0u8; 12];
         rng.fill_bytes(&mut salt);
@@ -287,6 +304,19 @@ mod tests {
         let v = HotVault::generate(&mut OsRng);
         let s = v.seal(&creds(PIN, SIG, None), KdfParams::insecure_low_cost_for_tests(), &mut OsRng).unwrap();
         (v, s)
+    }
+
+    #[test]
+    fn hostile_kdf_header_is_refused_before_argon2() {
+        for kdf in [
+            KdfParams { m_cost_kib: MAX_M_COST_KIB + 1, t_cost: 2, p_cost: 1 },
+            KdfParams { m_cost_kib: 19_456, t_cost: MAX_T_COST + 1, p_cost: 1 },
+            KdfParams { m_cost_kib: 19_456, t_cost: 2, p_cost: MAX_P_COST + 1 },
+        ] {
+            assert!(kdf.validate().is_err());
+        }
+        assert!(KdfParams::default().production_strength());
+        assert!(!KdfParams::insecure_low_cost_for_tests().production_strength());
     }
 
     #[test]

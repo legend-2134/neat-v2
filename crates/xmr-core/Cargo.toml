@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "Monero-side cryptography for the XMR<->SOL PTLC swap: keys, PoK handshake, L1 output verification, encrypted vault, LWS client, split planner."
 
+[features]
+# Exposes `KdfParams::insecure_low_cost_for_tests` and allows sealing with it.
+# For test harnesses only; never enable in a wallet build.
+insecure-test-kdf = []
+
 [dependencies]
 curve25519-dalek = { version = "4.1.3", features = ["rand_core", "zeroize"] }
 sha3 = "0.10"

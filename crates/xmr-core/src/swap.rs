@@ -1,8 +1,12 @@
 //! Key-share handshake and the shared swap address.
 //!
-//! Flow: each party [`PartyKeys::generate`]s fresh `(s, v)`, announces `(S, V)`, then once both
-//! spend points are known sends a [`HandshakeMsg`] carrying its view share `v` and a PoK of `s`.
-//! The receiver runs [`verify_counterparty`] before deriving the [`SharedSwap`].
+//! Flow: each party [`PartyKeys::generate`]s fresh `(s, v)` and sends an [`Announcement`] of
+//! `(S, V)` (round 1). Once both announcements are in, each sends a [`HandshakeMsg`] carrying
+//! its view share `v` and a PoK of `s` (round 2). The receiver runs [`verify_counterparty`],
+//! which pins round 2 to the round-1 announcement, before deriving the [`SharedSwap`].
+//!
+//! Binding `V` in round 1 matters: otherwise whoever sends round 2 last could pick
+//! `v_b = c − v_a` after seeing `v_a` and force a chosen (e.g. public) shared view key.
 
 use core::fmt;
 
@@ -60,6 +64,11 @@ impl PartyKeys {
         self.view_pub.compress().to_bytes()
     }
 
+    /// Round-1 commitment to `(S, V)`.
+    pub fn announce(&self) -> Announcement {
+        Announcement { spend_pub: self.spend_pub(), view_pub: self.view_pub() }
+    }
+
     /// The secret spend share (revealed through the Solana-side adaptor flow).
     pub fn spend_share(&self) -> Zeroizing<Scalar> {
         self.s.clone()
@@ -95,14 +104,24 @@ impl PartyKeys {
     }
 
     /// Combines our shares with a verified counterparty into the shared swap keys.
-    pub fn derive_shared(&self, cp: &VerifiedCounterparty, network: Network) -> SharedSwap {
+    pub fn derive_shared(&self, cp: &VerifiedCounterparty, network: Network) -> Result<SharedSwap> {
         let p_swap = self.spend_pub + cp.spend_pub;
         let v_swap = Zeroizing::new(*self.v + *cp.view_share);
-        SharedSwap::new(p_swap, v_swap, network)
+        if *v_swap == Scalar::ZERO {
+            return Err(Error::InvalidScalar);
+        }
+        Ok(SharedSwap::new(p_swap, v_swap, network))
     }
 }
 
 /// Handshake message: announced points, the private view share, and the spend PoK.
+/// Round-1 announcement of a party's public spend and view points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Announcement {
+    pub spend_pub: [u8; 32],
+    pub view_pub: [u8; 32],
+}
+
 #[derive(Clone)]
 pub struct HandshakeMsg {
     pub spend_pub: [u8; 32],
@@ -141,14 +160,19 @@ impl fmt::Debug for VerifiedCounterparty {
 
 /// Validates the counterparty's handshake against our own spend point.
 ///
-/// Rejects: missing/invalid PoK, invalid/identity/torsion points, `S_a == S_b`,
+/// Rejects: a round-2 message whose `(S, V)` differs from the round-1 `announced` values,
+/// missing/invalid PoK, invalid/identity/torsion points, `S_a == S_b`,
 /// `S_a + S_b == identity`, and a view share that does not open `V`.
 pub fn verify_counterparty(
     ctx: &SwapContext,
     my_role: Role,
     my_spend_pub: &[u8; 32],
+    announced: &Announcement,
     msg: &HandshakeMsg,
 ) -> Result<VerifiedCounterparty> {
+    if msg.spend_pub != announced.spend_pub || msg.view_pub != announced.view_pub {
+        return Err(Error::AnnouncementMismatch);
+    }
     let proof = msg.pok.as_ref().ok_or(Error::MissingPok)?;
     let mine = decode_prime_order_point(my_spend_pub)?;
     let theirs = decode_prime_order_point(&msg.spend_pub)?;
@@ -217,6 +241,38 @@ mod tests {
     use crate::monero::MoneroKeys;
     use rand_core::OsRng;
 
+    /// Announcement matching the message itself (tests of the round-2 checks).
+    fn ann(m: &HandshakeMsg) -> Announcement {
+        Announcement { spend_pub: m.spend_pub, view_pub: m.view_pub }
+    }
+
+    #[test]
+    fn round2_must_match_round1_announcement() {
+        // Bob sees Alice's view share first and tries to force v_swap = 1 by
+        // swapping in a view share chosen after round 1.
+        let c = ctx();
+        let alice = PartyKeys::generate(Role::Alice, &mut OsRng);
+        let bob = PartyKeys::generate(Role::Bob, &mut OsRng);
+        let announced_by_bob = bob.announce();
+        let ma = alice.handshake_msg(&c, &bob.spend_pub(), &mut OsRng).unwrap();
+        let v_a = Scalar::from_canonical_bytes(*ma.view_share).unwrap();
+        let mut mb = bob.handshake_msg(&c, &alice.spend_pub(), &mut OsRng).unwrap();
+        let forced_v_b = Scalar::ONE - v_a;
+        mb.view_share = Zeroizing::new(forced_v_b.to_bytes());
+        mb.view_pub = EdwardsPoint::mul_base(&forced_v_b).compress().to_bytes();
+        assert_eq!(
+            verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &announced_by_bob, &mb).unwrap_err(),
+            Error::AnnouncementMismatch
+        );
+        // Spend key swapped after round 1 is rejected the same way.
+        let mut mb2 = bob.handshake_msg(&c, &alice.spend_pub(), &mut OsRng).unwrap();
+        mb2.spend_pub = PartyKeys::generate(Role::Bob, &mut OsRng).spend_pub();
+        assert_eq!(
+            verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &announced_by_bob, &mb2).unwrap_err(),
+            Error::AnnouncementMismatch
+        );
+    }
+
     fn ctx() -> SwapContext {
         SwapContext { swap_id: [9; 32], alice_sol_pubkey: [0xa1; 32], bob_sol_pubkey: [0xb0; 32] }
     }
@@ -228,10 +284,10 @@ mod tests {
         let bob = PartyKeys::generate(Role::Bob, &mut OsRng);
         let ma = alice.handshake_msg(&c, &bob.spend_pub(), &mut OsRng).unwrap();
         let mb = bob.handshake_msg(&c, &alice.spend_pub(), &mut OsRng).unwrap();
-        let bob_seen_by_alice = verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &mb).unwrap();
-        let alice_seen_by_bob = verify_counterparty(&c, Role::Bob, &bob.spend_pub(), &ma).unwrap();
-        let sa = alice.derive_shared(&bob_seen_by_alice, Network::Mainnet);
-        let sb = bob.derive_shared(&alice_seen_by_bob, Network::Mainnet);
+        let bob_seen_by_alice = verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &bob.announce(), &mb).unwrap();
+        let alice_seen_by_bob = verify_counterparty(&c, Role::Bob, &bob.spend_pub(), &alice.announce(), &ma).unwrap();
+        let sa = alice.derive_shared(&bob_seen_by_alice, Network::Mainnet).unwrap();
+        let sb = bob.derive_shared(&alice_seen_by_bob, Network::Mainnet).unwrap();
         assert_eq!(sa.address, sb.address);
         assert_eq!(*sa.v_swap, *sb.v_swap);
 
@@ -260,7 +316,7 @@ mod tests {
         let alice = PartyKeys::generate(Role::Alice, &mut OsRng);
         let bob = PartyKeys::generate(Role::Bob, &mut OsRng);
         let good = bob.handshake_msg(&c, &alice.spend_pub(), &mut OsRng).unwrap();
-        let check = |m: &HandshakeMsg| verify_counterparty(&c, Role::Alice, &alice.spend_pub(), m).map(|_| ());
+        let check = |m: &HandshakeMsg| verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &ann(m), m).map(|_| ());
 
         let mut m = good.clone();
         m.pok = None;
@@ -293,7 +349,7 @@ mod tests {
         assert_eq!(check(&other), Err(Error::InvalidPok));
 
         // Bob's own message replayed back at Bob as if from Alice
-        assert!(verify_counterparty(&c, Role::Bob, &bob.spend_pub(), &good).is_err());
+        assert!(verify_counterparty(&c, Role::Bob, &bob.spend_pub(), &ann(&good), &good).is_err());
 
         check(&good).unwrap();
     }
@@ -348,7 +404,7 @@ mod tests {
                 pok: Some(proof),
             };
             assert_eq!(
-                verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &msg).map(|_| ()),
+                verify_counterparty(&c, Role::Alice, &alice.spend_pub(), &ann(&msg), &msg).map(|_| ()),
                 Err(Error::InvalidPok)
             );
         }

@@ -22,8 +22,8 @@ pub use fees::{all_in_bps, BPS_DENOM, DEFAULT_ROUTER_FEE_BPS, MAX_ALL_IN_BPS, MA
 pub use maker::{Maker, MakerConfig};
 pub use price::Price;
 pub use timelock::{
-    min_slots_for_confs, TimelockPlan, BOB_REFUND_GUARD_SLOTS, DEFAULT_CONF_MARGIN_SLOTS,
-    MIN_CANCEL_WINDOW_SLOTS, MIN_PUNISH_GAP_SLOTS, SLOTS_PER_XMR_CONF,
+    min_slots_for_confs, TimelockPlan, ALICE_REVEAL_GUARD_SLOTS, BOB_REFUND_GUARD_SLOTS,
+    DEFAULT_CONF_MARGIN_SLOTS, MIN_CANCEL_WINDOW_SLOTS, MIN_PUNISH_GAP_SLOTS, SLOTS_PER_XMR_CONF,
 };
 pub use types::{
     Direction, QuoteRequest, SignedQuote, Tier, FAST_CONFS_MAX, FAST_CONFS_MIN, INSTANT_MAKER_CONFS,

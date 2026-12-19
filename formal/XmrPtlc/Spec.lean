@@ -115,7 +115,7 @@ structure World where
 
 inductive Ix where
   | init (signer alice : Nat) (sa sb : Point) (amount t1c t1r t2 : Nat)
-  | lockClaim (signer : Nat)
+  | lockClaim (signer cosigner : Nat)
   | finalizeClaim (signer : Nat) (s : Nat)
   | expireClaimLock (signer : Nat)
   | lockCancel (signer : Nat)
@@ -161,11 +161,13 @@ def step (w : World) (now : Nat) : Ix → Except Err World
       balB := w.balB - (w.rent + amount)
       esc := some { state := .open_, alice, bob := signer, sa, sb, revealed := none,
                     amount, t1c, t1r, t2, bal := w.rent + amount } }
-  | .lockClaim signer =>
+  | .lockClaim signer cosigner =>
+    -- Bob co-signs only after verifying Alice's XMR lock (amount + confirmations):
+    -- without this gate Alice could claim Bob's SOL without ever locking XMR.
     match w.esc with
     | none => .error .invalidAccount
     | some e =>
-      if signer ≠ e.alice then .error .wrongSigner
+      if signer ≠ e.alice ∨ cosigner ≠ e.bob then .error .wrongSigner
       else if e.state ≠ .open_ then .error .badState
       else if now ≥ e.t1c then .error .tooLate
       else .ok { w with esc := some { e with state := .claimLocked } }

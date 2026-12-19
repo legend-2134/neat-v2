@@ -96,7 +96,13 @@ pub fn process_instruction(
 
     match *tag {
         ix::LOCK_CLAIM => {
-            if !is(&e.alice) {
+            // Bob co-signs only after verifying Alice's XMR lock; without this
+            // gate Alice could claim without ever locking XMR.
+            let bob_ok = match accounts.get(2) {
+                Some(b) => b.is_signer() && b.address().as_array() == &e.bob,
+                None => false,
+            };
+            if !is(&e.alice) || !bob_ok {
                 return err(WrongSigner);
             }
             if e.state != state::OPEN {

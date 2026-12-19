@@ -8,10 +8,10 @@ use core::fmt;
 
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use zeroize::Zeroizing;
 
 use crate::monero::{hash_to_scalar_parts, keccak256_parts, write_varint};
-use crate::scalar::decode_prime_order_point;
 use crate::{Error, Result};
 
 /// Monero's second Pedersen generator `H` (compressed).
@@ -121,7 +121,12 @@ impl ScannedOutput {
 /// Scans `out` with the private view key: checks ownership against `spend_pub`, decrypts the
 /// amount, and recomputes the Pedersen commitment exactly.
 pub fn scan_output(view_secret: &Scalar, spend_pub: &EdwardsPoint, out: &TxOutput) -> Result<ScannedOutput> {
-    let r = decode_prime_order_point(&out.tx_pubkey)?;
+    // Monero accepts tx pubkeys with a torsion component; the cofactor-8 derivation
+    // below clears it, so only a canonical decodable, non-identity R is required.
+    let r = CompressedEdwardsY(out.tx_pubkey).decompress().ok_or(Error::InvalidPoint)?;
+    if r.compress().to_bytes() != out.tx_pubkey || r.is_identity() {
+        return Err(Error::InvalidPoint);
+    }
     let p_out = CompressedEdwardsY(out.one_time_key)
         .decompress()
         .ok_or(Error::InvalidPoint)?;
@@ -169,7 +174,7 @@ impl Confirmations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar::random_nonzero_scalar;
+    use crate::scalar::{decode_prime_order_point, random_nonzero_scalar};
     use crate::swap::reconstruct_spend_key;
     use rand_core::OsRng;
 
@@ -188,6 +193,18 @@ mod tests {
         let p_swap = EdwardsPoint::mul_base(&s_a) + EdwardsPoint::mul_base(&s_b);
         let v_pub = EdwardsPoint::mul_base(&v);
         Fixture { s_a, s_b, v, p_swap, v_pub }
+    }
+
+    #[test]
+    fn torsioned_tx_pubkey_still_scans() {
+        // Monero accepts R with a torsion component; 8·v·R clears it.
+        let f = fixture();
+        let r = random_nonzero_scalar(&mut OsRng);
+        let mut out = create_output(&r, &f.p_swap, &f.v_pub, 0, 42, 1);
+        let t = curve25519_dalek::constants::EIGHT_TORSION[1];
+        out.tx_pubkey = (EdwardsPoint::mul_base(&r) + t).compress().to_bytes();
+        let scanned = scan_output(&f.v, &f.p_swap, &out).unwrap();
+        assert_eq!(scanned.amount, 42);
     }
 
     #[test]

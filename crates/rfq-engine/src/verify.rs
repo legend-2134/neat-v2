@@ -20,7 +20,8 @@ pub fn verify_quote(q: &SignedQuote, req: &QuoteRequest, mid: &Price, now_ms: u6
 }
 
 /// Checks, in order: signature, request binding, expiry, tier/conf consistency,
-/// all-in fee cap and the taker's slippage bound vs `mid`.
+/// all-in fee cap and the taker's slippage bound vs `mid`. The slippage bound is applied
+/// to the output net of `router_fee_bps`.
 ///
 /// `fee_bps` is the maker's declared spread over ITS OWN mid, which the router cannot
 /// observe, so it is capped but not re-derived from `output_amount`. The economic
@@ -60,10 +61,21 @@ pub fn verify_quote_with_router_fee(
     }
     mid.check()?;
 
+    // The router fee comes out of the taker's output, so slippage is judged on what the
+    // taker actually receives: floor(output * (10_000 - router_fee) / 10_000).
+    let taker_out = if router_fee_bps == 0 {
+        u128::from(q.output_amount)
+    } else {
+        u128::from(q.output_amount)
+            .checked_mul(BPS_DENOM - u128::from(router_fee_bps))
+            .ok_or(Error::Arithmetic)?
+            / BPS_DENOM
+    };
+
     // ideal = input * o / i (no fee). Compare cross-multiplied so nothing is rounded.
     let (o, i) = mid.ratio(q.direction);
     let ideal_scaled = u128::from(q.input_amount).checked_mul(o).ok_or(Error::Arithmetic)?;
-    let out_scaled = u128::from(q.output_amount)
+    let out_scaled = taker_out
         .checked_mul(i)
         .and_then(|x| x.checked_mul(BPS_DENOM))
         .ok_or(Error::Arithmetic)?;
