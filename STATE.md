@@ -782,3 +782,17 @@ All four layers shipped live end-to-end (no secrets committed; `thor-owner.json`
   * `Mixed Venues` splits 2–4 SOL recipients across disjoint rails & distinct makers while preserving `>= 1500s` stagger, 10-block Monero change confirmation gates, and `navigator.locks` cross-tab locks.
   * Wired **"Withdraw to SOL (Unlinked Exit)"** in the XMR Vault Drawer through the exact same `ExitRail` + delay + zero-trust dual-THORNode pipeline with zero tie to prior Leg 1 deposits.
 * **Verification:** `./scripts/verify-all.sh` → **ALL GATES GREEN, 0 failures, 0 warnings** (`xmr-core` 59 + 21 + 12, `xmr-signer-wasm` 41, `xmr-wasm` 12, `apps/memoless-relay` 88, `apps/web` 56 + 1 OTC smoke, `clippy: 0 warnings`).
+
+## Live Mainnet `ptlc-solver` + Dedicated Helius RPC + `/api/rpc` Proxy (2026-12-19)
+
+* **Solver Mainnet Live (`qwen@qwen-hub`, `neat-ptlc-solver.service`):**
+  * Funded isolated SOL wallet `GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j` verified at **`0.650000000 SOL`** (`650,000,000` lamports); `ptlc-solver-sol.json` (`233 B`, `0600`) and `ptlc-solver-xmr.json` (`236 B`, `0600`) backed up silently to local `~/.config/xmr-sol-ptlc/secrets/` (`0600` on both hosts).
+  * Flipped `neat-ptlc-solver.service` from `--dry-run` to `--live` with safe first-fill cap `MAX_FILL_SOL=0.40` (reserving `0.25 SOL` above `MIN_SOL_RESERVE=0.15`), `MIN_FILL_XMR=0.0499` (clears 1-lamport rounding on `0.05 XMR` fills), and `MAX_STALENESS_SECS=120` (eliminates CoinGecko 60s cache flaps).
+  * Live oracle `HEALTHY` across 3 sources (`kraken,bitfinex,coingecko`), continuously publishing signed `XMR_TO_SOL` offers pinned to mainnet program `69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c` via `http://127.0.0.1:8787`.
+* **Dedicated Helius RPC + Strict `/api/rpc` Proxy:**
+  * Wired dedicated Helius mainnet RPC into `~/.config/xmr-sol-ptlc/solver.env` (`0600`, query-redacted in logs) and `~/.config/xmr-sol-ptlc/otc-board.env` (`0600`, loaded via systemd `EnvironmentFile=` on `neat-otc-board.service`).
+  * Added strict method-allowlisted (`getBalance`, `getLatestBlockhash`, `getAccountInfo`, `getSlot`, `sendTransaction`, `getSignatureStatuses`), origin-locked (`https://neat-web-gules.vercel.app`) Vercel proxy [api/rpc.js](file:///Users/ethangriffin/xmr-sol-ptlc/apps/web/api/rpc.js) backed by server-side Vercel Production secret `SOLANA_RPC_UPSTREAM` (0 API keys in `apps/web/dist/`), wired as `apps/web` default `VITE_SOLANA_RPC_URL=https://neat-web-gules.vercel.app/api/rpc`.
+* **Live End-to-End Verification (`https://neat-web-gules.vercel.app`):**
+  * `/api/rpc`: `getSlot` → `HTTP 200` (live Helius slot); `getProgramAccounts` → `HTTP 403 rpc_method_not_allowed`; foreign `Origin` → `HTTP 403 origin_forbidden`.
+  * `/api/otc/health` & `/api/otc/offers`: `HTTP 200`, live signed offer from `GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j` pinned to `69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`.
+  * Headless Chrome Playwright audit: `P2P OTC` renders live solver offer (`0.158903176271 XMR/SOL`, `0.314027707–0.4 SOL`, `10` confs, `Fill` enabled); `Private Route` detects `P2P OTC (xmr-ptlc · 1 live)` (`1 live OTC offers`); Privacy Shield + 25-word seed backup gate + live `SOL → ETH` Swap quote (`neat · 30 bps`) all pass with **0 broken `<img>`, 0 console errors, 0 page errors, 0 CSP violations**.

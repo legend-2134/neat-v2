@@ -74,3 +74,82 @@ describe("thornode fallback", () => {
     expect(calls.length).toBe(3);
   });
 });
+
+describe("/api/rpc proxy guard", () => {
+  it("enforces origin lock, strict method allowlist, rejects batches, and never leaks upstream API keys", async () => {
+    const { createRpcProxyHandler } = await import("../../api/rpc.js");
+    const secretUpstream = "https://rpc.secret.test/?api-key=SUPER_SECRET_KEY_1234";
+    const upstreamCalls: string[] = [];
+    const handler = createRpcProxyHandler({
+      upstreamUrl: secretUpstream,
+      allowedOrigin: "https://neat-web-gules.vercel.app",
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        upstreamCalls.push(String(url));
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.method === "getSlot") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 483568187 }), { status: 200 });
+        }
+        throw new Error(`network failure contacting ${secretUpstream}`);
+      }) as typeof fetch,
+    });
+
+    const invoke = async (req: { method: string; headers?: Record<string, string>; body?: unknown }) => {
+      const headers: Record<string, string> = {};
+      let statusCode = 200;
+      let raw = "";
+      const res = {
+        set statusCode(v: number) { statusCode = v; },
+        get statusCode() { return statusCode; },
+        setHeader(k: string, v: string) { headers[k.toLowerCase()] = v; },
+        end(s?: string) { raw = s ?? ""; },
+      };
+      await handler(req, res);
+      return { status: statusCode, headers, body: raw ? JSON.parse(raw) : null };
+    };
+
+    // Foreign origin rejected 403 before touching upstream
+    const badOrigin = await invoke({
+      method: "POST",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+      body: { jsonrpc: "2.0", id: 1, method: "getSlot", params: [] },
+    });
+    expect(badOrigin.status).toBe(403);
+    expect(upstreamCalls).toHaveLength(0);
+
+    // Non-allowlisted method rejected 403 before touching upstream
+    const badMethod = await invoke({
+      method: "POST",
+      headers: { origin: "https://neat-web-gules.vercel.app", "content-type": "application/json" },
+      body: { jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [] },
+    });
+    expect(badMethod.status).toBe(403);
+    expect(badMethod.body.error).toBe("rpc_method_not_allowed");
+    expect(upstreamCalls).toHaveLength(0);
+
+    // Batch array rejected 400
+    const batch = await invoke({
+      method: "POST",
+      headers: { origin: "https://neat-web-gules.vercel.app", "content-type": "application/json" },
+      body: [{ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }],
+    });
+    expect(batch.status).toBe(400);
+
+    // Allowlisted method succeeds from allowed origin
+    const ok = await invoke({
+      method: "POST",
+      headers: { origin: "https://neat-web-gules.vercel.app", "content-type": "application/json" },
+      body: { jsonrpc: "2.0", id: 1, method: "getSlot", params: [] },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body.result).toBe(483568187);
+
+    // Upstream error never echoes API key
+    const err = await invoke({
+      method: "POST",
+      headers: { origin: "https://neat-web-gules.vercel.app", "content-type": "application/json" },
+      body: { jsonrpc: "2.0", id: 1, method: "getBalance", params: ["F8oh..."] },
+    });
+    expect(err.status).toBe(502);
+    expect(JSON.stringify(err.body)).not.toContain("SUPER_SECRET_KEY_1234");
+  });
+});

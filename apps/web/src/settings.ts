@@ -45,11 +45,13 @@ function defaultOtcBoard(): string {
   return "";
 }
 
+export const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
+
 export function defaults(): Settings {
   const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? String(DEFAULT_AFFILIATE_BPS));
   return {
     thorNet: "mainnet",
-    solanaRpc: "https://api.mainnet-beta.solana.com",
+    solanaRpc: import.meta.env.VITE_SOLANA_RPC_URL || DEFAULT_SOLANA_RPC_URL,
     moneroLws: "",
     moneroNode: import.meta.env.VITE_MONERO_NODE ?? DEFAULT_MONERO_MAINNET_NODE,
     affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? DEFAULT_AFFILIATE_THORNAME,
