@@ -4,6 +4,10 @@ import {
   activeRoutes,
   computeRecipientSplits,
   loadRoutes,
+  PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
+  PRIVATE_ROUTE_FEE_LABEL,
+  PRIVATE_ROUTE_TOTAL_AFFILIATE_BPS,
+  PRIVATE_ROUTE_WAITING_MESSAGE,
   routeVisualStep,
   selectPrivateRail,
   upsertRoute,
@@ -90,21 +94,32 @@ describe("private-route", () => {
         recipients: [{ address: "not-btc", percent: 100 }],
       }),
     ).toMatch(/Recipient 1: Invalid Bitcoin/);
+  });
 
-    // Auto-selects THORChain Native XMR Vault as soon as XMR.XMR is LIVE (even with ZEC fallback enabled)
-    expect(
-      selectPrivateRail({ xmrPoolStatus: "LIVE", zecPoolLive: true, otcBoardLive: true, preferZecRail: true }).rail,
-    ).toBe("thorchain_xmr");
-    // Auto-defaults to live ZEC privacy rail while XMR.XMR is halted
-    expect(
-      selectPrivateRail({ xmrPoolStatus: "PENDING_LAUNCH", zecPoolLive: true, otcBoardLive: true, preferZecRail: true })
-        .label,
-    ).toBe("ZEC Live Rail (THORChain)");
-    // Falls back to P2P OTC notice only if user unchecks ZEC Live Rail
-    expect(
-      selectPrivateRail({ xmrPoolStatus: "PENDING_LAUNCH", zecPoolLive: true, otcBoardLive: true, preferZecRail: false })
-        .rail,
-    ).toBe("otc_ptlc");
+  it("enforces strictly XMR-only rail priority (never transparent fallbacks) and 20 bps/leg pricing", () => {
+    expect(PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG).toBe(20);
+    expect(PRIVATE_ROUTE_TOTAL_AFFILIATE_BPS).toBe(40);
+    expect(PRIVATE_ROUTE_FEE_LABEL).toBe("20 bps/leg (0.40% total)");
+
+    // Priority 1: THORChain Native XMR.XMR when HALTXMRCHAIN == 0 and pool is LIVE
+    const p1 = selectPrivateRail({ xmrPoolStatus: "LIVE", haltXmrChain: 0, liveOtcOfferCount: 0 });
+    expect(p1.rail).toBe("thorchain_xmr");
+    expect(p1.availableNow).toBe(true);
+    expect(p1.label).not.toMatch(/zec/i);
+
+    // Priority 2: P2P OTC (xmr-ptlc) while HALTXMRCHAIN == 1 and live signed offers exist
+    const p2 = selectPrivateRail({ xmrPoolStatus: "PENDING_LAUNCH", haltXmrChain: 1, liveOtcOfferCount: 2 });
+    expect(p2.rail).toBe("otc_ptlc");
+    expect(p2.availableNow).toBe(true);
+    expect(p2.label).not.toMatch(/zec/i);
+
+    // Priority 3: Honest waiting state when HALTXMRCHAIN == 1 and 0 live OTC makers (never ZEC!)
+    const p3 = selectPrivateRail({ xmrPoolStatus: "PENDING_LAUNCH", haltXmrChain: 1, liveOtcOfferCount: 0 });
+    expect(p3.rail).toBe("unavailable");
+    expect(p3.availableNow).toBe(false);
+    expect(p3.note).toBe(PRIVATE_ROUTE_WAITING_MESSAGE);
+    expect(p3.note).not.toMatch(/zec/i);
+    expect(p3.label).not.toMatch(/zec/i);
   });
 
   it("persists and resumes mid-route checkpoints across reloads without secrets", () => {
@@ -121,9 +136,9 @@ describe("private-route", () => {
       amountDisplay: "1.0",
       amountNative: "1000000000",
       rail: "thorchain_xmr",
-      railLabel: "THORChain Native (XMR Vault)",
+      railLabel: "THORChain Native (XMR.XMR)",
       affiliate: "neat",
-      affiliateBps: 30,
+      affiliateBpsPerLeg: 20,
       holdMinutes: 15,
       holdUntilUnix: 1797700900,
       stage: "holding",

@@ -1,12 +1,18 @@
-// 2-leg self-custodial Private Route state machine & crash-safe persistence.
+// Strictly XMR-only 2-leg self-custodial Private Route state machine & crash-safe persistence.
 // Stores ONLY public route checkpoints (zero PINs, zero keys, zero secrets).
-// Leg 1: Source asset -> Neat local XMR vault (or explicitly labeled THORChain ZEC Live Rail while HALTXMRCHAIN=1).
-// Hold: optional persisted holdUntilUnix timestamp (survives browser reloads).
-// Leg 2: Zero-network WASM CLSAG+BP+ sweep -> memoless-relay (Turnstile) -> 1-4 destination splits with affiliate=neat / 30 bps.
+// Every Private Route hops exclusively through native Monero (XMR) via the user's local
+// zero-network monero-oxide WASM XMR Vault — never ZEC or any transparent intermediate asset.
+// Fee tier: 20 bps per leg (0.40% total to neat), undercutting 1% custodial/transparent routers.
 
 import { ASSETS, validateAssetAddress, type AssetSymbol } from "./thor-assets";
 
-export type RouteRailKind = "thorchain_xmr" | "otc_ptlc" | "thorchain_zec";
+export type RouteRailKind = "thorchain_xmr" | "otc_ptlc" | "unavailable";
+
+export const PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG = 20;
+export const PRIVATE_ROUTE_TOTAL_AFFILIATE_BPS = 40;
+export const PRIVATE_ROUTE_FEE_LABEL = "20 bps/leg (0.40% total)";
+export const PRIVATE_ROUTE_WAITING_MESSAGE =
+  "XMR-Only Private Route · THORChain XMR pool pending (HALTXMRCHAIN=1) & 0 live OTC makers";
 
 export interface RouteRecipientDraft {
   address: string;
@@ -52,7 +58,7 @@ export interface RouteRecord {
   rail: RouteRailKind;
   railLabel: string;
   affiliate: string;
-  affiliateBps: number;
+  affiliateBpsPerLeg: number;
   holdMinutes: number;
   holdUntilUnix: number;
   stage: RouteStage;
@@ -130,48 +136,41 @@ export function validateRouteDraft(
   return null;
 }
 
-/** Chooses the active private rail automatically: THORChain Native XMR when LIVE, otherwise ZEC Live Rail (when enabled/default), else P2P OTC. */
+/**
+ * Strictly XMR-only rail priority for Private Route:
+ *   1. THORChain Native (XMR.XMR) when HALTXMRCHAIN == 0 and XMR.XMR pool is LIVE.
+ *   2. P2P OTC (xmr-ptlc on Solana Mainnet) while HALTXMRCHAIN == 1 and live signed offers exist.
+ *   3. Honest waiting state when HALTXMRCHAIN == 1 and 0 live OTC makers exist (never falls back to transparent assets).
+ */
 export function selectPrivateRail(opts: {
   xmrPoolStatus: "LIVE" | "PAUSED" | "PENDING_LAUNCH" | "OFFLINE";
-  zecPoolLive: boolean;
-  otcBoardLive: boolean;
-  preferZecRail: boolean;
+  haltXmrChain: number | null;
+  liveOtcOfferCount: number;
 }): { rail: RouteRailKind; label: string; etaBase: string; availableNow: boolean; note: string } {
-  if (opts.xmrPoolStatus === "LIVE") {
+  if (opts.xmrPoolStatus === "LIVE" && opts.haltXmrChain !== 1) {
     return {
       rail: "thorchain_xmr",
-      label: "THORChain Native (XMR Vault)",
+      label: "THORChain Native (XMR.XMR)",
       etaBase: "~15–25 min",
       availableNow: true,
-      note: "Leg 1 routes into your local Neat XMR vault; Leg 2 sweeps via zero-network CLSAG+BP+ WASM signer and memoless relay.",
+      note: "XMR-only 2-leg route via your local zero-network WASM XMR Vault: 20 bps/leg (0.40% total to neat).",
     };
   }
-  if (opts.preferZecRail && opts.zecPoolLive) {
-    return {
-      rail: "thorchain_zec",
-      label: "ZEC Live Rail (THORChain)",
-      etaBase: "~5–12 min",
-      availableNow: true,
-      note: "Auto-selected live THORChain ZEC.ZEC privacy rail while XMR.XMR is halted (HALTXMRCHAIN=1). Non-custodial, 30 bps neat affiliate.",
-    };
-  }
-  if (opts.otcBoardLive) {
+  if (opts.liveOtcOfferCount > 0) {
     return {
       rail: "otc_ptlc",
-      label: "P2P OTC (xmr-ptlc) · XMR Halted",
+      label: `P2P OTC (xmr-ptlc · ${opts.liveOtcOfferCount} live)`,
       etaBase: "~20–30 min",
-      availableNow: false,
-      note: "THORChain XMR.XMR is halted (HALTXMRCHAIN=1). Re-enable ZEC Live Rail above for immediate live THORChain routing, or use P2P OTC for XMR→SOL.",
+      availableNow: true,
+      note: "THORChain XMR.XMR is pending (HALTXMRCHAIN=1). Routing XMR leg via live signed P2P OTC makers on xmr-ptlc (69SqWp...LK8c).",
     };
   }
   return {
-    rail: opts.zecPoolLive ? "thorchain_zec" : "thorchain_xmr",
-    label: opts.zecPoolLive ? "ZEC Live Rail (THORChain)" : "THORChain XMR (Pending Launch)",
-    etaBase: opts.zecPoolLive ? "~5–12 min" : "Pending XMR pool",
-    availableNow: opts.zecPoolLive,
-    note: opts.zecPoolLive
-      ? "THORChain XMR.XMR is halted (HALTXMRCHAIN=1); ZEC.ZEC live rail is available now."
-      : "THORChain XMR.XMR is not live yet (HALTXMRCHAIN=1).",
+    rail: "unavailable",
+    label: "XMR-Only · Waiting for Rail",
+    etaBase: "Pending XMR rail",
+    availableNow: false,
+    note: PRIVATE_ROUTE_WAITING_MESSAGE,
   };
 }
 
@@ -218,5 +217,5 @@ export function formatRouteEntryLabel(r: RouteRecord): string {
     settled: "Settled",
     failed: "Failed",
   };
-  return `${r.amountDisplay} ${r.source} → ${r.target} (${r.recipients.length} dest) · ${stageText[r.stage]} · ${ASSETS[r.source].symbol}`;
+  return `${r.amountDisplay} ${r.source} → XMR → ${r.target} (${r.recipients.length} dest) · ${stageText[r.stage]} · ${ASSETS[r.source].symbol}`;
 }

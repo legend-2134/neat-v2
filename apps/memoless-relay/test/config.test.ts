@@ -23,7 +23,15 @@ describe("config", () => {
       expect(() => loadConfig({ ...BASE_ENV, [k]: "  " }), k).toThrow(ConfigError);
     }
     expect(() => loadConfig({ ...BASE_ENV, AFFILIATE_THORNAME: "not a name" })).toThrow(ConfigError);
-    expect(() => loadConfig({ ...BASE_ENV, AFFILIATE_BPS: "1001" })).toThrow(ConfigError);
+    for (const badBps of ["0", "1", "19", "25", "31", "100", "1001"]) {
+      expect(() => loadConfig({ ...BASE_ENV, AFFILIATE_BPS: badBps }), badBps).toThrow(ConfigError);
+    }
+    expect(loadConfig({ ...BASE_ENV, AFFILIATE_BPS: "20" }).affiliateBps).toBe(20);
+    expect(loadConfig({ ...BASE_ENV, AFFILIATE_BPS: "30" }).affiliateBps).toBe(30);
+    expect(loadConfig({ ...BASE_ENV, MIN_PICONEROS: undefined }).minPiconeros).toBe(50_000_000_000n);
+    expect(() => loadConfig({ ...BASE_ENV, MIN_PICONEROS: "49999999999" })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...BASE_ENV, MIN_PICONEROS: "10000000000" })).toThrow(ConfigError);
+    expect(loadConfig({ ...BASE_ENV, MIN_PICONEROS: "50000000000" }).minPiconeros).toBe(50_000_000_000n);
     expect(() => loadConfig({ ...BASE_ENV, CORS_ALLOWED_ORIGINS: "http://swap.example" })).toThrow(ConfigError);
     expect(() => loadConfig({ ...BASE_ENV, CORS_ALLOWED_ORIGINS: "https://swap.example/path" })).toThrow(ConfigError);
     expect(() => loadConfig({ ...BASE_ENV, THORNODE_API_BASES: "http://thornode.test" })).toThrow(ConfigError);

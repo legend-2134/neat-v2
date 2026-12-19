@@ -3,9 +3,9 @@
 
 import { badRequest } from "./errors.ts";
 import { validateSolAddress, validateXmrRefundAddress } from "./address.ts";
-import type { Config } from "./config.ts";
+import { isAllowedAffiliateBps, type Config } from "./config.ts";
 
-export const ALLOWED_FIELDS = [
+export const REQUIRED_FIELDS = [
   "sol_destination",
   "xmr_refund_address",
   "amount_piconeros",
@@ -14,6 +14,8 @@ export const ALLOWED_FIELDS = [
   "streaming_quantity",
   "turnstile_token",
 ] as const;
+
+export const ALLOWED_FIELDS = [...REQUIRED_FIELDS, "affiliate_bps"] as const;
 
 /** Relay policy bounds for the streaming parameters (upstream allows interval <= 43200 for limit swaps only). */
 export const MAX_STREAMING_INTERVAL = 14_400;
@@ -27,6 +29,7 @@ export interface RegisterInput {
   limit1e8: bigint;
   streamingInterval: number;
   streamingQuantity: number;
+  affiliateBps: 20 | 30;
   turnstileToken: string;
 }
 
@@ -46,14 +49,14 @@ export function parseUintField(v: unknown, name: string, max: bigint = U64_MAX):
   return n;
 }
 
-export function parseRegisterBody(body: unknown, cfg: Pick<Config, "minPiconeros" | "maxPiconeros">): RegisterInput {
+export function parseRegisterBody(body: unknown, cfg: Pick<Config, "minPiconeros" | "maxPiconeros" | "affiliateBps">): RegisterInput {
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw badRequest("invalid_body", "body must be a JSON object");
   const obj = body as Record<string, unknown>;
   for (const k of Object.keys(obj)) {
     if (k === "memo" || k.toLowerCase().includes("memo")) throw badRequest("memo_not_allowed", "the memo is built server-side; do not send one");
     if (!(ALLOWED_FIELDS as readonly string[]).includes(k)) throw badRequest("unknown_field", `unknown field: ${k.slice(0, 64)}`);
   }
-  for (const k of ALLOWED_FIELDS) {
+  for (const k of REQUIRED_FIELDS) {
     if (!(k in obj)) throw badRequest("missing_field", `missing field: ${k}`);
   }
   if (typeof obj.turnstile_token !== "string") throw badRequest("invalid_body", "turnstile_token must be a string");
@@ -64,11 +67,27 @@ export function parseRegisterBody(body: unknown, cfg: Pick<Config, "minPiconeros
   validateXmrRefundAddress(obj.xmr_refund_address);
 
   const amountPiconeros = parseUintField(obj.amount_piconeros, "amount_piconeros");
-  if (amountPiconeros < cfg.minPiconeros) throw badRequest("amount_too_small", `amount_piconeros must be >= ${cfg.minPiconeros}`);
+  if (amountPiconeros < cfg.minPiconeros) throw badRequest("amount_too_small", `amount_piconeros must be >= ${cfg.minPiconeros} (0.05 XMR minimum)`);
   if (amountPiconeros > cfg.maxPiconeros) throw badRequest("amount_too_large", `amount_piconeros must be <= ${cfg.maxPiconeros}`);
   const limit1e8 = parseUintField(obj.limit_1e8, "limit_1e8");
   const streamingInterval = Number(parseUintField(obj.streaming_interval, "streaming_interval", BigInt(MAX_STREAMING_INTERVAL)));
   const streamingQuantity = Number(parseUintField(obj.streaming_quantity, "streaming_quantity", BigInt(MAX_STREAMING_QUANTITY)));
+
+  let affiliateBps = cfg.affiliateBps;
+  if ("affiliate_bps" in obj) {
+    const rawBps = obj.affiliate_bps;
+    let parsedBps: number;
+    if (typeof rawBps === "number" && Number.isInteger(rawBps)) parsedBps = rawBps;
+    else if (typeof rawBps === "string" && /^\d{1,4}$/.test(rawBps)) parsedBps = Number(rawBps);
+    else throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+    if (!isAllowedAffiliateBps(parsedBps)) {
+      throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+    }
+    affiliateBps = parsedBps;
+  }
+  if (!isAllowedAffiliateBps(affiliateBps)) {
+    throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+  }
 
   return {
     solDestination: obj.sol_destination,
@@ -77,6 +96,7 @@ export function parseRegisterBody(body: unknown, cfg: Pick<Config, "minPiconeros
     limit1e8,
     streamingInterval,
     streamingQuantity,
+    affiliateBps,
     turnstileToken: obj.turnstile_token,
   };
 }

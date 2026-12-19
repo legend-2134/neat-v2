@@ -188,10 +188,10 @@ export function setRoutes(
     node.disabled = !!step;
   setPending(pending);
 }
-export function setPreview(rail: string, eta: string, bps: number) {
+export function setPreview(rail: string, eta: string, bps: number, feeLabel?: string) {
   el("rail").textContent = rail;
   el("eta").textContent = eta;
-  el("bps").textContent = (bps / 100).toFixed(2) + "%";
+  el("bps").textContent = feeLabel ?? (bps / 100).toFixed(2) + "%";
 }
 function picker(slot: Slot) {
   const swap = slot === "pay" || slot === "receive";

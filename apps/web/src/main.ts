@@ -18,7 +18,8 @@ import { refundSweep, sendXmr, startSigner, type SignerPort } from "./xmr-send";
 import { executeResume, inspectSwap, resumableSwaps, type PendingPtlc, type ResumeDeps, type ResumePlan } from "./resume";
 import { ASSETS, nativeToThor1e8, validateAssetAddress, type AssetSymbol } from "./thor-assets";
 import {
-  activeRoutes, computeRecipientSplits, formatRouteEntryLabel, loadRoutes, routeVisualStep, selectPrivateRail,
+  activeRoutes, computeRecipientSplits, formatRouteEntryLabel, loadRoutes, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
+  PRIVATE_ROUTE_FEE_LABEL, PRIVATE_ROUTE_WAITING_MESSAGE, routeVisualStep, selectPrivateRail,
   upsertRoute, validateRouteDraft, type RouteDraftInput, type RouteRecord,
 } from "./private-route";
 import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
@@ -54,9 +55,8 @@ let lastQuote: ActiveQuote | null = null;
 
 // Live THORChain / OTC rail snapshots
 let xmrPoolState: "LIVE" | "PAUSED" | "PENDING_LAUNCH" | "OFFLINE" = "PENDING_LAUNCH";
-let zecPoolLive = false;
 let haltXmrChain: number | null = null;
-let otcBoardLive = false;
+let liveOtcOfferCount = 0;
 
 // Private route state
 let pendingRouteDraft: { draft: RouteDraftInput; rail: ReturnType<typeof selectPrivateRail>; quoteSummary: string } | null = null;
@@ -252,8 +252,6 @@ async function refreshPool() {
     ]);
     haltXmrChain = haltRes && haltRes.status === 200 ? Number(haltRes.body.trim()) : null;
     const s = JSON.parse(wasm.thorPoolStatus(pools.body, inbound.body, "XMR.XMR"));
-    const zec = JSON.parse(wasm.thorPoolStatus(pools.body, inbound.body, ASSETS.ZEC.thorAsset));
-    zecPoolLive = zec.status === "LIVE";
     xmrPoolState = s.status as "LIVE" | "PAUSED" | "PENDING_LAUNCH";
     const haltTag = haltXmrChain === 1 ? " · HALTXMRCHAIN=1" : "";
     pill.textContent = s.status === "LIVE"
@@ -267,7 +265,6 @@ async function refreshPool() {
     return { pools: pools.body, inbound: inbound.body, status: s.status as PoolStatus };
   } catch (e) {
     xmrPoolState = "OFFLINE";
-    zecPoolLive = false;
     ui.setPool("Offline");
     pill.textContent = "THORNode unreachable";
     pill.className = "pill paused";
@@ -276,8 +273,8 @@ async function refreshPool() {
   }
 }
 
-function affiliate() {
-  return settings.affiliate ? { affiliate: settings.affiliate, affiliate_bps: settings.affiliateBps } : {};
+function affiliate(bpsOverride?: number) {
+  return settings.affiliate ? { affiliate: settings.affiliate, affiliate_bps: bpsOverride ?? settings.affiliateBps } : {};
 }
 
 let revision = 0;
@@ -378,7 +375,7 @@ async function getQuote() {
       if (decision.venue !== "thorchain" || !quoteBody || !q) {
         status(`THORChain XMR.XMR is unavailable (${haltXmrChain === 1 ? "HALTXMRCHAIN=1" : JSON.stringify(decision.reasons)}).\n` + (pay === "XMR"
           ? `No fillable P2P OTC offer for this amount${settings.otcBoard ? "" : " (set an OTC board URL in Settings)"}${otcError ? ` (board: ${otcError})` : ""}.`
-          : "Try a live THORChain pair (SOL → BTC / ZEC / ETH / USDC / LTC) or P2P OTC for XMR → SOL."));
+          : "Try an active L1 THORChain pair (SOL → BTC / ETH / USDC / LTC) or P2P OTC for XMR → SOL."));
         return;
       }
       renderQuoteDetails(pay, receive, amountNative, q);
@@ -451,10 +448,11 @@ async function fetchVerifiedBoardOffers(): Promise<{ offers: OfferView[]; progra
   const board = new OtcBoard(settings.otcBoard);
   const [health, offers] = await Promise.all([board.health(), board.listOffers("XMR_TO_SOL")]);
   otcSkew = health.now_unix - Math.floor(Date.now() / 1000);
-  otcBoardLive = health.ok;
   ui.setBoard("Live");
-  updateRoutePreview();
   const verified = await verifiedOffers(offers, (p, m, sg) => wasm.ed25519Verify(p, m, sg));
+  const now = nowUnix();
+  liveOtcOfferCount = verified.filter((o) => o.expires_at_unix > now).length;
+  updateRoutePreview();
   return { offers: verified, programId: health.program_id };
 }
 
@@ -477,7 +475,6 @@ function hideOtc() {
 const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 
 function showOtc(fills: Fill[], why: string, fromSwap = true) {
-  otcBoardLive = true;
   ui.setBoard("Live");
   if (fromSwap) {
     const route = $("route-pill");
@@ -767,7 +764,7 @@ async function runResume(e: PendingPtlc, plan: ResumePlan, choice?: "continue" |
   }
 }
 
-// ---------------------------------------------------------------- Private Route (2-leg self-custodial + crash-safe resume)
+// ---------------------------------------------------------------- Private Route (Strictly XMR-Only 2-Leg + crash-safe resume)
 
 function routeStatus(msg: string, bad = false) {
   const el = $("route-status");
@@ -775,20 +772,25 @@ function routeStatus(msg: string, bad = false) {
   el.classList.toggle("bad", bad);
 }
 
-function preferZecRail(): boolean {
-  return $<HTMLInputElement>("route-use-zec").checked;
-}
-
 function updateRoutePreview() {
   const draft = ui.routeDraft();
   const rail = selectPrivateRail({
     xmrPoolStatus: xmrPoolState,
-    zecPoolLive,
-    otcBoardLive,
-    preferZecRail: preferZecRail(),
+    haltXmrChain,
+    liveOtcOfferCount,
   });
   const eta = draft.holdMinutes > 0 ? `${rail.etaBase} + ${draft.holdMinutes}m hold` : rail.etaBase;
-  ui.setPreview(rail.label, eta, settings.affiliate ? settings.affiliateBps : 0);
+  const feeLabel = settings.affiliate ? PRIVATE_ROUTE_FEE_LABEL : "0.00%";
+  ui.setPreview(rail.label, eta, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG, feeLabel);
+  if (!routeBusy && !activeRouteId) {
+    const cur = $("route-status").textContent ?? "";
+    const isValidationErr = $("route-status").classList.contains("bad");
+    if (rail.rail === "unavailable") {
+      if (!isValidationErr) routeStatus(PRIVATE_ROUTE_WAITING_MESSAGE, false);
+    } else if (cur === PRIVATE_ROUTE_WAITING_MESSAGE) {
+      routeStatus("", false);
+    }
+  }
 }
 
 function renderRoutesList() {
@@ -825,76 +827,78 @@ async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>)
 
   const rail = selectPrivateRail({
     xmrPoolStatus: xmrPoolState,
-    zecPoolLive,
-    otcBoardLive,
-    preferZecRail: preferZecRail(),
+    haltXmrChain,
+    liveOtcOfferCount,
   });
   const srcMeta = ASSETS[input.source];
   const amountNative = parseUnits(input.amount, srcMeta.decimals);
   const splits = computeRecipientSplits(amountNative, input.recipients);
 
-  $("zec-rail-option").hidden = xmrPoolState === "LIVE" || !zecPoolLive;
-  routeStatus("Fetching live THORChain route quote…");
-
-  let quoteSummary = `Rail: ${rail.label}`;
-  try {
-    const leg1Asset = rail.rail === "thorchain_zec" ? ASSETS.ZEC.thorAsset : ASSETS.XMR.thorAsset;
-    const leg1OutSym = rail.rail === "thorchain_zec" ? "ZEC" : "XMR";
-    const amount1e8 = nativeToThor1e8(input.source, amountNative);
-    if (amount1e8 > 0n && (rail.rail === "thorchain_zec" || xmrPoolState === "LIVE")) {
-      const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
-        from_asset: srcMeta.thorAsset,
-        to_asset: leg1Asset,
-        amount_1e8: amount1e8.toString(),
-        ...affiliate(),
-      }));
-      const qRes = await thorGet(bases(), qPath);
-      if (qRes.status === 200) {
-        const q = JSON.parse(wasm.thorSummarizeQuote(qRes.body));
-        quoteSummary = `Leg 1 est.: ${format1e8(q.expected_amount_out)} ${leg1OutSym} · fees ${q.fees.total_bps} bps (incl. ${settings.affiliate || "none"} ${settings.affiliateBps} bps)`;
-      } else {
-        quoteSummary = `Leg 1 quote note: ${errorMessage(qRes.body)}`;
+  let quoteSummary = "";
+  if (rail.rail === "thorchain_xmr") {
+    routeStatus("Fetching live THORChain XMR quote (20 bps/leg)…");
+    try {
+      const amount1e8 = nativeToThor1e8(input.source, amountNative);
+      if (amount1e8 > 0n) {
+        const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
+          from_asset: srcMeta.thorAsset,
+          to_asset: ASSETS.XMR.thorAsset,
+          amount_1e8: amount1e8.toString(),
+          ...(vault ? { destination: vault.address("mainnet") } : {}),
+          ...(input.source === "SOL" && account ? { refund_address: account.address } : {}),
+          ...affiliate(PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG),
+        }));
+        const qRes = await thorGet(bases(), qPath);
+        if (qRes.status === 200) {
+          const q = JSON.parse(wasm.thorSummarizeQuote(qRes.body));
+          quoteSummary = `Leg 1 est.: ${format1e8(q.expected_amount_out)} XMR · total fees ${q.fees.total_bps} bps (incl. neat ${PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG} bps on Leg 1)`;
+        } else {
+          quoteSummary = `Leg 1 THORChain quote error: ${errorMessage(qRes.body)}`;
+        }
       }
-    } else if (xmrPoolState !== "LIVE") {
-      quoteSummary = `XMR.XMR halted (HALTXMRCHAIN=${haltXmrChain ?? 1}). Toggle ZEC Live Rail below for immediate THORChain routing, or use P2P OTC.`;
+    } catch (e) {
+      quoteSummary = `Quote error: ${(e as Error).message}`;
     }
-  } catch (e) {
-    quoteSummary = `Quote unavailable: ${(e as Error).message}`;
+    routeStatus("");
+  } else if (rail.rail === "otc_ptlc") {
+    quoteSummary = `THORChain XMR.XMR pending (HALTXMRCHAIN=${haltXmrChain ?? 1}). ${liveOtcOfferCount} live signed OTC maker offer(s) available on xmr-ptlc (${short(PROGRAM_ID_ENV)}).`;
+  } else {
+    quoteSummary = PRIVATE_ROUTE_WAITING_MESSAGE;
   }
 
-  routeStatus("");
   pendingRouteDraft = { draft: input, rail, quoteSummary };
-  const hopLabel = rail.rail === "thorchain_zec" ? "ZEC (THORChain Live Rail)" : "Local XMR Vault";
   $("review-body").textContent = [
-    `${input.amount} ${input.source} → ${hopLabel} → ${input.target}`,
+    `${input.amount} ${input.source} → Local XMR Vault (Monero) → ${input.target}`,
     `Rail · ${rail.label}`,
     quoteSummary,
     `Hold delay · ${input.delay}`,
-    `Affiliate · ${settings.affiliate || "none"} (${settings.affiliateBps} bps)`,
+    `Affiliate · ${settings.affiliate || "none"} · ${PRIVATE_ROUTE_FEE_LABEL}`,
     ...input.recipients.map((r, i) => `${r.percent}% (${formatUnits(splits[i], srcMeta.decimals)} ${input.source} equiv.) · ${r.address}`),
   ].join("\n\n");
   $("route-summary-note").textContent = rail.note;
   $<HTMLButtonElement>("route-execute").disabled = routeBusy;
-  $<HTMLButtonElement>("route-execute").textContent = rail.availableNow
+  $<HTMLButtonElement>("route-execute").textContent = rail.rail === "thorchain_xmr"
     ? "Start private route"
-    : rail.rail === "otc_ptlc" ? "Open P2P OTC book" : "Start private route";
+    : rail.rail === "otc_ptlc"
+      ? "Open P2P OTC offers"
+      : "Inspect P2P OTC / Run Maker";
   $<HTMLDialogElement>("summary").showModal();
 }
 
 async function startPrivateRoute() {
   if (!pendingRouteDraft || routeBusy) return;
   const { draft, rail } = pendingRouteDraft;
-  if (!rail.availableNow && rail.rail === "otc_ptlc") {
+  if (rail.rail !== "thorchain_xmr") {
     $<HTMLDialogElement>("summary").close();
     ui.selectTab("book");
-    void refreshOtcBook(true);
+    void refreshOtcBook(false);
     return;
   }
   const srcMeta = ASSETS[draft.source];
   const amountNative = parseUnits(draft.amount, srcMeta.decimals);
   const splits = computeRecipientSplits(amountNative, draft.recipients);
 
-  if (rail.rail === "thorchain_xmr" && !vault) {
+  if (!vault) {
     routeStatus("Unlock your local Neat XMR Vault first (Leg 1 settles into it).", true);
     $<HTMLDialogElement>("summary").close();
     $<HTMLDialogElement>("wallet-card").showModal();
@@ -918,11 +922,11 @@ async function startPrivateRoute() {
     rail: rail.rail,
     railLabel: rail.label,
     affiliate: settings.affiliate,
-    affiliateBps: settings.affiliateBps,
+    affiliateBpsPerLeg: PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
     holdMinutes: draft.holdMinutes,
     holdUntilUnix: 0,
     stage: "leg1_pending",
-    vaultXmrAddress: vault ? vault.address("mainnet") : undefined,
+    vaultXmrAddress: vault.address("mainnet"),
     recipients: draft.recipients.map((r, i) => ({
       address: r.address,
       percent: r.percent,
@@ -948,118 +952,54 @@ async function resumePrivateRoute(id: string) {
   renderRoutesList();
 
   try {
-    // Leg 1: Source -> Local XMR Vault (or explicit THORChain ZEC Live Rail)
+    // Leg 1: Source -> Local Neat WASM XMR Vault (strictly XMR-only, 20 bps affiliate)
     if (rec.stage === "leg1_pending") {
-      if (rec.rail === "thorchain_zec") {
-        if (rec.source !== "SOL") {
-          const leg1Path = wasm.thorQuoteSwapPath(JSON.stringify({
-            from_asset: ASSETS[rec.source].thorAsset,
-            to_asset: ASSETS.ZEC.thorAsset,
-            amount_1e8: nativeToThor1e8(rec.source, BigInt(rec.amountNative)).toString(),
-            ...affiliate(),
-          }));
-          const q = await thorGet(bases(), leg1Path);
-          if (q.status !== 200) throw new Error(errorMessage(q.body));
-          const parsed = JSON.parse(wasm.thorSummarizeQuote(q.body));
-          rec.leg1InboundVault = parsed.inbound_address;
-          rec.leg1Memo = parsed.memo;
-          rec.stage = "leg1_sent";
-          upsertRoute(routeStorage, rec);
-          renderRoutesList();
-          routeStatus(`ZEC Live Rail Leg 1 ready: send ${rec.amountDisplay} ${rec.source} to ${parsed.inbound_address} with memo ${parsed.memo}`);
-          return;
-        }
-        if (!wallet || !account) throw new Error("Connect your Solana wallet to sign Leg 1.");
-        const targetAsset = rec.target === "ZEC" ? ASSETS.ZEC.thorAsset : ASSETS[rec.target].thorAsset;
-        for (let i = 0; i < rec.recipients.length; i++) {
-          const destRec = rec.recipients[i];
-          if (destRec.status === "broadcast" || destRec.status === "settled") continue;
-          const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
-            from_asset: ASSETS.SOL.thorAsset,
-            to_asset: targetAsset,
-            amount_1e8: nativeToThor1e8("SOL", BigInt(destRec.amountUnits)).toString(),
-            destination: destRec.address,
-            refund_address: account.address,
-            ...affiliate(),
-          }));
-          const [q, inbound, blockhash] = await Promise.all([
-            thorGet(bases(), qPath),
-            thorGet(bases(), wasm.thorInboundPath()),
-            latestBlockhash(settings.solanaRpc),
-          ]);
-          if (q.status !== 200) throw new Error(errorMessage(q.body));
-          const tx = JSON.parse(wasm.buildSolInboundSwapTx(
-            account.address, destRec.amountUnits, blockhash, targetAsset, destRec.address, q.body, inbound.body, Math.floor(Date.now() / 1000),
-          ));
-          routeStatus(`Sign split ${i + 1}/${rec.recipients.length} (${rec.railLabel}) in ${wallet.name}: ${formatUnits(BigInt(tx.lamports), SOL_DECIMALS)} SOL → ${short(destRec.address)}`);
-          const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN));
-          destRec.solOrDestTx = sig;
-          destRec.status = "broadcast";
-          rec.leg1TxId = sig;
-          rec.leg1InboundVault = tx.vault;
-          rec.leg1Memo = tx.memo;
-          rec.stage = "leg1_sent";
-          upsertRoute(routeStorage, rec);
-          renderRoutesList();
-        }
-        refreshSolBalance(account.address);
-      } else {
-        // THORChain Native XMR Vault rail
-        if (xmrPoolState !== "LIVE") {
-          throw new Error("THORChain XMR.XMR is currently halted (HALTXMRCHAIN=1). Enable ZEC Live Rail or use P2P OTC.");
-        }
-        if (!vault) throw new Error("Unlock your Neat XMR Vault to receive Leg 1.");
-        const vaultAddr = rec.vaultXmrAddress || vault.address("mainnet");
-        rec.vaultXmrAddress = vaultAddr;
-        if (rec.source !== "SOL") {
-          throw new Error(`Leg 1 automated signing currently supports SOL source; for ${rec.source}, use Swap to fund your Neat XMR Vault first.`);
-        }
-        if (!wallet || !account) throw new Error("Connect your Solana wallet to sign Leg 1.");
-        const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
-          from_asset: ASSETS.SOL.thorAsset,
-          to_asset: ASSETS.XMR.thorAsset,
-          amount_1e8: wasm.lamportsToThor1e8(rec.amountNative),
-          destination: vaultAddr,
-          refund_address: account.address,
-          ...affiliate(),
-        }));
-        const [q, inbound, blockhash] = await Promise.all([
-          thorGet(bases(), qPath),
-          thorGet(bases(), wasm.thorInboundPath()),
-          latestBlockhash(settings.solanaRpc),
-        ]);
-        if (q.status !== 200) throw new Error(errorMessage(q.body));
-        const tx = JSON.parse(wasm.buildSolToXmrTx(
-          account.address, rec.amountNative, blockhash, vaultAddr, q.body, inbound.body, Math.floor(Date.now() / 1000),
-        ));
-        routeStatus(`Sign Leg 1 in ${wallet.name}: ${formatUnits(BigInt(tx.lamports), SOL_DECIMALS)} SOL → local XMR vault via THORChain`);
-        const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN));
-        rec.leg1TxId = sig;
-        rec.leg1InboundVault = tx.vault;
-        rec.leg1Memo = tx.memo;
-        rec.stage = "leg1_sent";
-        upsertRoute(routeStorage, rec);
-        renderRoutesList();
-        refreshSolBalance(account.address);
+      if (xmrPoolState !== "LIVE" || haltXmrChain === 1) {
+        throw new Error(PRIVATE_ROUTE_WAITING_MESSAGE);
       }
+      if (!vault) throw new Error("Unlock your Neat XMR Vault to receive Leg 1.");
+      const vaultAddr = rec.vaultXmrAddress || vault.address("mainnet");
+      rec.vaultXmrAddress = vaultAddr;
+      if (rec.source !== "SOL") {
+        throw new Error(`Leg 1 automated signing currently supports SOL source; for ${rec.source}, use Swap to fund your Neat XMR Vault first.`);
+      }
+      if (!wallet || !account) throw new Error("Connect your Solana wallet to sign Leg 1.");
+      const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
+        from_asset: ASSETS.SOL.thorAsset,
+        to_asset: ASSETS.XMR.thorAsset,
+        amount_1e8: wasm.lamportsToThor1e8(rec.amountNative),
+        destination: vaultAddr,
+        refund_address: account.address,
+        ...affiliate(PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG),
+      }));
+      const [q, inbound, blockhash] = await Promise.all([
+        thorGet(bases(), qPath),
+        thorGet(bases(), wasm.thorInboundPath()),
+        latestBlockhash(settings.solanaRpc),
+      ]);
+      if (q.status !== 200) throw new Error(errorMessage(q.body));
+      const tx = JSON.parse(wasm.buildSolToXmrTx(
+        account.address, rec.amountNative, blockhash, vaultAddr, q.body, inbound.body, Math.floor(Date.now() / 1000),
+      ));
+      routeStatus(`Sign Leg 1 in ${wallet.name}: ${formatUnits(BigInt(tx.lamports), SOL_DECIMALS)} SOL → local XMR vault via THORChain (20 bps)`);
+      const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN));
+      rec.leg1TxId = sig;
+      rec.leg1InboundVault = tx.vault;
+      rec.leg1Memo = tx.memo;
+      rec.stage = "leg1_sent";
+      upsertRoute(routeStorage, rec);
+      renderRoutesList();
+      refreshSolBalance(account.address);
     }
 
     // Track Leg 1 confirmation on THORChain
     if (rec.stage === "leg1_sent" && rec.leg1TxId) {
-      routeStatus(`Leg 1 sent (${short(rec.leg1TxId)}). Waiting for THORChain confirmation…`);
+      routeStatus(`Leg 1 sent (${short(rec.leg1TxId)}). Waiting for THORChain confirmation into local XMR vault…`);
       for (let i = 0; i < 240; i++) {
         const r = await thorGet(bases(), `/thorchain/tx/status/${rec.leg1TxId}`).catch(() => null);
         if (r && r.status === 200) {
           const s = JSON.parse(r.body);
           if (s.stages?.outbound_signed?.completed) {
-            if (rec.rail === "thorchain_zec") {
-              rec.stage = "settled";
-              rec.recipients.forEach((x) => { x.status = "settled"; x.solOrDestTx = rec!.leg1TxId; });
-              upsertRoute(routeStorage, rec);
-              renderRoutesList();
-              routeStatus(`Route settled via ${rec.railLabel}: ${rec.leg1TxId}`);
-              return;
-            }
             rec.stage = rec.holdMinutes > 0 ? "holding" : "vault_confirmed";
             rec.holdUntilUnix = Math.floor(Date.now() / 1000) + rec.holdMinutes * 60;
             upsertRoute(routeStorage, rec);
@@ -1075,7 +1015,7 @@ async function resumePrivateRoute(id: string) {
     if (rec.stage === "holding") {
       while (Math.floor(Date.now() / 1000) < rec.holdUntilUnix) {
         const left = rec.holdUntilUnix - Math.floor(Date.now() / 1000);
-        routeStatus(`Vault confirmed. Holding ${Math.ceil(left / 60)}m (${left}s) before Leg 2 sweep…`);
+        routeStatus(`Vault confirmed. Holding ${Math.ceil(left / 60)}m (${left}s) before Leg 2 CLSAG sweep…`);
         await new Promise((res) => setTimeout(res, Math.min(10_000, left * 1000)));
       }
       rec.stage = "vault_confirmed";
@@ -1083,7 +1023,7 @@ async function resumePrivateRoute(id: string) {
       renderRoutesList();
     }
 
-    // Leg 2: Zero-network WASM CLSAG+BP+ sweep -> memoless-relay (Turnstile) -> 1-4 destination splits
+    // Leg 2: Zero-network WASM CLSAG+BP+ sweep -> memoless-relay (Turnstile, 20 bps) -> 1-4 destination splits
     if (rec.stage === "vault_confirmed" || rec.stage === "leg2_sweeping") {
       if (!vault) throw new Error("Unlock your Neat XMR Vault to run Leg 2 sweep.");
       if (!settings.memolessRelay) throw new Error("Configure the Memoless relay URL in Settings.");
@@ -1107,7 +1047,7 @@ async function resumePrivateRoute(id: string) {
       for (let i = 0; i < rec.recipients.length; i++) {
         const destRec = rec.recipients[i];
         if (destRec.status === "broadcast" || destRec.status === "settled") continue;
-        routeStatus(`Leg 2 (${i + 1}/${rec.recipients.length}): registering memoless reference for ${short(destRec.address)}…`);
+        routeStatus(`Leg 2 (${i + 1}/${rec.recipients.length}): registering memoless reference (20 bps) for ${short(destRec.address)}…`);
         const refund = vault.address("mainnet");
         const regRes = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/api/memoless/register", {
           method: "POST",
@@ -1119,6 +1059,7 @@ async function resumePrivateRoute(id: string) {
             limit_1e8: "0",
             streaming_interval: 0,
             streaming_quantity: 0,
+            affiliate_bps: PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
             turnstile_token: await turnstileToken("route-status"),
           }),
         });
@@ -1128,7 +1069,7 @@ async function resumePrivateRoute(id: string) {
         destRec.status = "registered";
         upsertRoute(routeStorage, rec);
 
-        const memo = wasm.xmrToSolMemo(destRec.address, refund, "0", 0, 0, settings.affiliate, settings.affiliateBps);
+        const memo = wasm.xmrToSolMemo(destRec.address, refund, "0", 0, 0, settings.affiliate, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG);
         const registration = await thorGet(bases(), wasm.thorMemoByHashPath(reg.registration_hash));
         const check = await thorGet(bases(), wasm.thorMemoCheckPath("XMR.XMR", reg.amount_1e8));
         const pf = JSON.parse(wasm.memolessPreflight(
@@ -1181,7 +1122,7 @@ async function resumePrivateRoute(id: string) {
       rec.stage = "settled";
       upsertRoute(routeStorage, rec);
       renderRoutesList();
-      routeStatus(`Private route complete (${rec.recipients.length} recipient${rec.recipients.length > 1 ? "s" : ""} swept).`);
+      routeStatus(`Private route complete (${rec.recipients.length} recipient${rec.recipients.length > 1 ? "s" : ""} swept via native XMR).`);
     }
   } catch (e) {
     const latest = find();
@@ -1343,12 +1284,12 @@ async function swapXmrToSol() {
   const external = $<HTMLInputElement>("external").checked;
   const pin = $<HTMLInputElement>("pin").value;
 
-  status("Registering a memoless reference (the relay pays the RUNE fee; affiliate is set server-side)…");
+  status("Registering a memoless reference (the relay pays the RUNE fee; affiliate 30 bps set server-side)…");
   const r = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/api/memoless/register", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({
       sol_destination: dest, xmr_refund_address: refund, amount_piconeros: lastQuote.amountNative.toString(),
-      limit_1e8: "0", streaming_interval: 0, streaming_quantity: 0, turnstile_token: await turnstileToken("status"),
+      limit_1e8: "0", streaming_interval: 0, streaming_quantity: 0, affiliate_bps: 30, turnstile_token: await turnstileToken("status"),
     }),
   });
   const reg = await r.json();
@@ -1428,8 +1369,9 @@ async function refreshOtcBook(requireAmount = false) {
   $("otc-status").textContent = "";
   $("otc-steps").hidden = true;
   if (!settings.otcBoard) {
-    otcBoardLive = false;
+    liveOtcOfferCount = 0;
     ui.setBoard("Off");
+    updateRoutePreview();
     $("empty-note").textContent = "Set an OTC board URL in Settings to load signed offers.";
     return;
   }
@@ -1465,8 +1407,9 @@ async function refreshOtcBook(requireAmount = false) {
     }
   } catch (e) {
     if (request !== bookRequest) return;
-    otcBoardLive = false;
+    liveOtcOfferCount = 0;
     ui.setBoard("Offline");
+    updateRoutePreview();
     $("otc-why").textContent = (e as Error).message;
   }
 }
@@ -1475,7 +1418,7 @@ async function refreshOtcBook(requireAmount = false) {
 
 function renderSettings() {
   updateRoutePreview();
-  ui.setBoard(settings.otcBoard ? (otcBoardLive ? "Live" : "Configured") : "Off");
+  ui.setBoard(settings.otcBoard ? "Configured" : "Off");
   $("net").textContent = `THORChain ${settings.thorNet}`;
   $<HTMLInputElement>("s-rpc").value = settings.solanaRpc;
   $<HTMLInputElement>("s-lws").value = settings.moneroLws;
@@ -1507,7 +1450,7 @@ function bindSettings() {
       resetQuote();
       if (otcChanged) {
         hideOtc();
-        otcBoardLive = false;
+        liveOtcOfferCount = 0;
         ui.setBoard(next.otcBoard ? "Configured" : "Off");
       }
       settings = next;
@@ -1557,10 +1500,6 @@ async function main() {
     $("vault-backup").textContent = "Hide recovery key";
   };
   $("send-confirm").onclick = () => void executeVaultSend();
-  $("route-use-zec").onchange = () => {
-    updateRoutePreview();
-    if (pendingRouteDraft) void handlePrivateRouteReview(ui.routeDraft());
-  };
   $("route-execute").onclick = () => void startPrivateRoute();
   $("quote").onclick = () => {
     if (!ui.supported() || otcBusy) return;

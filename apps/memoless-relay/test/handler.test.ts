@@ -6,7 +6,7 @@ import { utcDay } from "../src/limits.ts";
 import { XMR_NET } from "../src/address.ts";
 import { decodeBroadcast, harness, req, SOL_DEST, VALID_BODY, XMR_GENERAL_FUND, XMR_VAULT, xmrAddr } from "./helpers.ts";
 
-const EXPECTED_MEMO = `=:SOL.SOL:${SOL_DEST}/${XMR_GENERAL_FUND}:123456/1/0:xsol:25`;
+const EXPECTED_MEMO = `=:SOL.SOL:${SOL_DEST}/${XMR_GENERAL_FUND}:123456/1/0:xsol:30`;
 // default cost: deposit 0 + native fee 0.02 + MemolessTxnCost 0.02 * 4 (slope set) = 0.10 RUNE
 const COST = 10_000_000n;
 
@@ -174,8 +174,15 @@ describe("input validation", () => {
     ["amount exponent", { amount_piconeros: "1e12" }, "invalid_number"],
     ["amount leading zero", { amount_piconeros: "01500000000000" }, "invalid_number"],
     ["amount > u64", { amount_piconeros: "18446744073709551616" }, "invalid_number"],
-    ["amount too small", { amount_piconeros: "9999999999" }, "amount_too_small"],
+    ["amount too small (< 0.05 XMR dust floor)", { amount_piconeros: "49999999999" }, "amount_too_small"],
     ["amount too large", { amount_piconeros: "100000000000001" }, "amount_too_large"],
+    ["affiliate_bps zero rejected", { affiliate_bps: 0 }, "invalid_affiliate_bps"],
+    ["affiliate_bps 15 rejected", { affiliate_bps: 15 }, "invalid_affiliate_bps"],
+    ["affiliate_bps 25 rejected", { affiliate_bps: 25 }, "invalid_affiliate_bps"],
+    ["affiliate_bps 50 rejected", { affiliate_bps: 50 }, "invalid_affiliate_bps"],
+    ["affiliate_bps 1000 rejected", { affiliate_bps: 1000 }, "invalid_affiliate_bps"],
+    ["affiliate_bps string 0 rejected", { affiliate_bps: "0" }, "invalid_affiliate_bps"],
+    ["affiliate_bps float rejected", { affiliate_bps: 20.5 }, "invalid_affiliate_bps"],
     ["limit not numeric", { limit_1e8: "abc" }, "invalid_number"],
     ["interval too big", { streaming_interval: 14_401 }, "invalid_number"],
     ["quantity too big", { streaming_quantity: 1001 }, "invalid_number"],
@@ -192,12 +199,13 @@ describe("input validation", () => {
     });
   }
 
-  it("rejects user-supplied memo and any extra field; affiliate is always ours", async () => {
+  it("rejects user-supplied memo and any extra field; enforces affiliate_bps allowlist {20, 30} and 0.05 XMR dust floor", async () => {
     for (const [extra, code] of [
       [{ memo: "=:SOL.SOL:x:0:evil:1000" }, "memo_not_allowed"],
       [{ swap_memo: "x" }, "memo_not_allowed"],
       [{ affiliate: "evil" }, "unknown_field"],
-      [{ affiliate_bps: 1000 }, "unknown_field"],
+      [{ affiliate_bps: 1000 }, "invalid_affiliate_bps"],
+      [{ affiliate_bps: 0 }, "invalid_affiliate_bps"],
       [{ __proto__x: 1 }, "unknown_field"],
     ] as const) {
       const h = harness();
@@ -210,12 +218,16 @@ describe("input validation", () => {
     const { streaming_quantity: _q, ...missing } = VALID_BODY;
     const h = harness();
     expect((await body(await h.handle(req(missing)))).error).toBe("missing_field");
-    // the only affiliate that ever reaches the chain is the configured one
-    const h2 = harness({ AFFILIATE_THORNAME: "ourname", AFFILIATE_BPS: "7" });
-    expect((await h2.handle(req(VALID_BODY))).status).toBe(200);
-    const memo = decodeBroadcast(h2.thor.broadcasts[0]!).msg.memo;
-    expect(memo.endsWith(":ourname:7")).toBe(true);
-    expect(memo.split(":").length).toBe(8); // REFERENCE, XMR.XMR, =, SOL.SOL, dest/refund, lim, aff, bps
+    // Private Route (20 bps) and Standard Swap (30 bps) are both accepted at >= 0.05 XMR (50_000_000_000 piconeros)
+    const h2 = harness({ AFFILIATE_THORNAME: "ourname", AFFILIATE_BPS: "30" });
+    expect((await h2.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", affiliate_bps: 20 }))).status).toBe(200);
+    const memo20 = decodeBroadcast(h2.thor.broadcasts[0]!).msg.memo;
+    expect(memo20.endsWith(":ourname:20")).toBe(true);
+    expect(memo20.split(":").length).toBe(8);
+    h2.thor.nextReference = "04243";
+    expect((await h2.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", affiliate_bps: 30 }))).status).toBe(200);
+    const memo30 = decodeBroadcast(h2.thor.broadcasts[1]!).msg.memo;
+    expect(memo30.endsWith(":ourname:30")).toBe(true);
   });
 
   it("rejects non-JSON, arrays, wrong content-type and oversized bodies", async () => {
@@ -233,15 +245,15 @@ describe("input validation", () => {
   });
 
   it("enforces the 250-byte memo cap server-side", async () => {
-    // Worst case the validators allow: 30-char THORName, 4-digit bps, u64 limit, max interval/qty,
-    // 44-char SOL + 95-char XMR = 236 bytes, so the cap holds for every accepted input. The
+    // Worst case the validators allow: 30-char THORName, 2-digit bps (20/30), u64 limit, max interval/qty,
+    // 44-char SOL + 95-char XMR = 234 bytes, so the cap holds for every accepted input. The
     // rejection path itself is covered in memo.test.ts (buildRegistrationMemo).
-    const h = harness({ AFFILIATE_THORNAME: "a".repeat(30), AFFILIATE_BPS: "1000" });
+    const h = harness({ AFFILIATE_THORNAME: "a".repeat(30), AFFILIATE_BPS: "30" });
     const res = await h.handle(req({ ...VALID_BODY, limit_1e8: "18446744073709551615", streaming_interval: 14_400, streaming_quantity: 1000 }));
     const b = await body(res);
     expect(res.status, JSON.stringify(b)).toBe(200);
     const memo = decodeBroadcast(h.thor.broadcasts[0]!).msg.memo;
-    expect(new TextEncoder().encode(memo).length).toBe(236);
+    expect(new TextEncoder().encode(memo).length).toBe(234);
   });
 });
 

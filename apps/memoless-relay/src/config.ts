@@ -2,12 +2,23 @@
 // "relay_misconfigured") instead of running with a weaker policy. Secret values are never
 // echoed in error messages.
 
-import { isValidThorName, MAX_AFFILIATE_BPS } from "./memo.ts";
+import { isValidThorName } from "./memo.ts";
 
 export const DEFAULT_THORNODE_BASES = [
   "https://gateway.liquify.com/chain/thorchain_api",
   "https://rest.cosmos.directory/thorchain",
 ];
+
+/** Server-side allowlist of affiliate fee tiers: 20 bps (Private Route leg) or 30 bps (Standard Swap). */
+export const ALLOWED_AFFILIATE_BPS = [20, 30] as const;
+export type AllowedAffiliateBps = (typeof ALLOWED_AFFILIATE_BPS)[number];
+
+/** Minimum XMR amount (0.05 XMR = 50,000,000,000 piconeros) so dust requests cannot bleed the relay's RUNE. */
+export const MIN_XMR_PICONEROS = 50_000_000_000n;
+
+export function isAllowedAffiliateBps(n: number): n is AllowedAffiliateBps {
+  return (ALLOWED_AFFILIATE_BPS as readonly number[]).includes(n);
+}
 
 export interface Env {
   RELAY_MODE?: string;
@@ -124,7 +135,10 @@ export function loadConfig(env: Env): Config {
   const affiliate = required(env, "AFFILIATE_THORNAME");
   if (!isValidThorName(affiliate)) throw new ConfigError("AFFILIATE_THORNAME is not a valid THORName");
   required(env, "AFFILIATE_BPS");
-  const affiliateBps = small(env, "AFFILIATE_BPS", 0, 0, MAX_AFFILIATE_BPS);
+  const affiliateBps = small(env, "AFFILIATE_BPS", 30, 1, 1000);
+  if (!isAllowedAffiliateBps(affiliateBps)) {
+    throw new ConfigError("AFFILIATE_BPS must be 20 (Private Route) or 30 (Standard Swap)");
+  }
 
   const corsOrigins = list(required(env, "CORS_ALLOWED_ORIGINS"));
   for (const o of corsOrigins) {
@@ -147,8 +161,8 @@ export function loadConfig(env: Env): Config {
     }
   }
 
-  const minPiconeros = uint(env, "MIN_PICONEROS", 10_000_000_000n, 1n);
-  const maxPiconeros = uint(env, "MAX_PICONEROS", 100_000_000_000_000n, 1n, 0xffffffffffffffffn);
+  const minPiconeros = uint(env, "MIN_PICONEROS", MIN_XMR_PICONEROS, MIN_XMR_PICONEROS);
+  const maxPiconeros = uint(env, "MAX_PICONEROS", 100_000_000_000_000n, MIN_XMR_PICONEROS, 0xffffffffffffffffn);
   if (minPiconeros > maxPiconeros) throw new ConfigError("MIN_PICONEROS > MAX_PICONEROS");
 
   return {

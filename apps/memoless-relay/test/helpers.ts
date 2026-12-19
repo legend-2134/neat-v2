@@ -69,7 +69,7 @@ export const BASE_ENV: Env = {
   RELAY_MNEMONIC: THROWAWAY_MNEMONIC,
   TURNSTILE_SECRET: "turnstile-test-secret",
   AFFILIATE_THORNAME: "xsol",
-  AFFILIATE_BPS: "25",
+  AFFILIATE_BPS: "30",
   CORS_ALLOWED_ORIGINS: "https://swap.example",
   THORNODE_API_BASES: "https://thornode.test",
   POLL_INTERVAL_MS: "0",

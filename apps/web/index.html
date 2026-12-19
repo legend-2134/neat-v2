@@ -102,7 +102,7 @@
               <div id="to-hop"></div>
             </div>
             <div class="row">
-              <span class="badge">0 CEXs · Unfreezable · <span id="bps">0.30%</span></span
+              <span class="badge">0 CEXs · Unfreezable · <span id="bps">20 bps/leg (0.40% total)</span></span
               ><span id="eta">ETA at quote</span>
             </div>
           </div>
@@ -299,10 +299,7 @@
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
       <pre id="review-body"></pre>
-      <label id="zec-rail-option" class="inline" hidden
-        ><input id="route-use-zec" type="checkbox" checked />Auto-use live THORChain ZEC.ZEC privacy rail while XMR.XMR is halted</label
-      >
-      <p id="route-summary-note">Quotes and execution are non-custodial. Review amounts, recipients, and affiliate fee before signing.</p>
+      <p id="route-summary-note">XMR-only non-custodial routing via your local WASM XMR Vault. Review amounts, recipients, and affiliate fee before signing.</p>
       <button id="route-execute" class="primary">Start private route</button>
       <button data-close>Edit route</button>
     </dialog>

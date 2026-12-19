@@ -160,7 +160,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       turnstileFetch,
     );
 
-    // The memo is built here and only here; the affiliate always comes from config.
+    // The memo is built here and only here; the affiliate always comes from config and bps from {20, 30}.
     const swapMemo = buildSwapMemo({
       solDestination: input.solDestination,
       xmrRefund: input.xmrRefundAddress,
@@ -168,7 +168,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       streamingInterval: input.streamingInterval,
       streamingQuantity: input.streamingQuantity,
       affiliate: cfg.affiliate,
-      affiliateBps: cfg.affiliateBps,
+      affiliateBps: input.affiliateBps,
     });
     const depositMemo = buildRegistrationMemo(swapMemo);
 
