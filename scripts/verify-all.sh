@@ -27,11 +27,27 @@ echo "### Gate 7: thorchain-router (unit + mocked THORNode + HybridRouter) + was
 cargo test -q -p thorchain-router 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
 cargo check -q -p thorchain-router --target wasm32-unknown-unknown --no-default-features
 
+echo "### Gate 10: xmr-signer-wasm (decoys fail-closed, CLSAG+BP+ signing) + wasm32 + memoless-relay guards"
+cargo test -q -p xmr-signer-wasm 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
+cargo check -q -p xmr-signer-wasm --target wasm32-unknown-unknown
+(cd apps/memoless-relay && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
+(cd apps/memoless-relay && npx tsc --noEmit && npx vitest run 2>&1 | grep -E "Tests ")
+
+echo "### Gate 11: otc-board (anti-spam, secret rejection) + maker-daemon E2E handshake on LiteSVM"
+cargo test -q -p otc-board -p maker-daemon 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
+echo "(smoke: real otc-board binary + web client, signed offer/take/R1/R2/reads)"
+(cd apps/web && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
+(cd apps/web && npm run -s wasm >/dev/null 2>&1 && OTC_SMOKE=1 npx vitest run src/__tests__/otc.smoke.test.ts 2>&1 | grep -E "Tests ")
+
+echo "### thor-bootstrap CLI (offline; dry-run default, 0.40 SOL cap)"
+(cd scripts/thor-bootstrap && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
+(cd scripts/thor-bootstrap && npm run -s typecheck && npx vitest run 2>&1 | grep -E "Tests ")
+
 echo "### Gate 8: xmr-wasm (native tests + wasm32) + apps/web (wasm-bindgen, typecheck, tests, build)"
 cargo test -q -p xmr-wasm 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
 cargo check -q -p xmr-wasm --target wasm32-unknown-unknown
 (cd apps/web && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
-(cd apps/web && npm run -s wasm >/dev/null 2>&1 && npm run -s typecheck && npx vitest run 2>&1 | grep -E "Tests " && npm run -s build 2>&1 | grep -E "built in|error")
+(cd apps/web && npm run -s wasm >/dev/null 2>&1 && npm run -s signer-wasm >/dev/null 2>&1 && npm run -s typecheck && npx vitest run 2>&1 | grep -E "Tests " && npm run -s build 2>&1 | grep -E "built in|error")
 
 echo "### Warnings"
 W=$(cargo clippy --workspace --all-targets 2>&1 | grep -c "^warning" || true)

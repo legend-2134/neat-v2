@@ -13,6 +13,8 @@ export interface Settings {
   affiliateBps: number;
   /** Optional memoless registration relay (POST {base}/v1/memoless/register). */
   memolessRelay: string;
+  /** P2P OTC board base URL (routes under {base}/api/otc). Empty = OTC rail off. */
+  otcBoard: string;
 }
 
 export const THORNODE: Record<ThorNet, string[]> = {
@@ -32,6 +34,7 @@ export function defaults(): Settings {
     affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? "",
     affiliateBps: Number.isInteger(bps) && bps >= 0 && bps <= 1000 ? bps : 0,
     memolessRelay: import.meta.env.VITE_MEMOLESS_RELAY_URL ?? "",
+    otcBoard: import.meta.env.VITE_OTC_BOARD_URL ?? "",
   };
 }
 
@@ -47,6 +50,15 @@ export function sameHost(a: string, b: string): boolean {
 export function validate(s: Settings): string | null {
   if (s.moneroLws && sameHost(s.moneroLws, s.solanaRpc)) return "Monero LWS/node URL must not share a host with the Solana RPC URL.";
   if (s.moneroNode && sameHost(s.moneroNode, s.solanaRpc)) return "Monero node URL must not share a host with the Solana RPC URL.";
+  if (s.otcBoard) {
+    try {
+      const u = new URL(s.otcBoard);
+      const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+      if (u.protocol !== "https:" && !(local && u.protocol === "http:")) return "OTC board URL must be https (http only for localhost).";
+    } catch {
+      return "OTC board URL is not a valid URL.";
+    }
+  }
   if (!Number.isInteger(s.affiliateBps) || s.affiliateBps < 0 || s.affiliateBps > 1000) return "Affiliate bps must be 0–1000.";
   return null;
 }

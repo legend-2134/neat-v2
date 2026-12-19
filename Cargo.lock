@@ -4692,6 +4692,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "swap-sim"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bincode",
  "curve25519-dalek",
  "ed25519-dalek",
  "hex",
@@ -4704,6 +4706,7 @@ dependencies = [
  "solana-address 2.6.1",
  "solana-instruction",
  "solana-keypair",
+ "solana-message 4.4.1",
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
@@ -5390,7 +5393,9 @@ version = "0.1.0"
 dependencies = [
  "bs58",
  "curve25519-dalek",
+ "ed25519-dalek",
  "hex",
+ "otc-board",
  "rand_core 0.6.4",
  "rfq-engine",
  "serde_json",

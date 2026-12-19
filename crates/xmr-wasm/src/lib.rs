@@ -6,6 +6,7 @@
 //! blobs, public keys and explicit recovery exports cross into JavaScript.
 
 pub mod core;
+pub mod otc;
 pub mod thor;
 
 use wasm_bindgen::prelude::*;
@@ -130,6 +131,50 @@ impl PtlcSession {
     pub fn journal_entry(&self, pda: &str, counterparty_sol: &str, t1c: u64, t1r: u64, t2: u64) -> String {
         self.0.journal_entry_json(pda, counterparty_sol, t1c, t1r, t2)
     }
+
+    /// Journal entry with an explicit status ("Prepared" | "Broadcast" | "Settled" | "Failed");
+    /// re-recording upserts by swap id.
+    #[wasm_bindgen(js_name = journalEntryStatus)]
+    pub fn journal_entry_status(&self, pda: &str, counterparty_sol: &str, t1c: u64, t1r: u64, t2: u64, status: &str) -> Result<String, JsError> {
+        js(self.0.journal_entry_with_status(pda, counterparty_sol, t1c, t1r, t2, status))
+    }
+
+    /// Unsigned `finalize_claim` transaction (base64, zero signatures): accounts
+    /// `[alice (signer, writable), escrow (writable)]`, data `[2] || s_a`. Alice only,
+    /// after `verify`. `s_a` leaves wasm only inside this transaction (revealed on-chain by design).
+    #[wasm_bindgen(js_name = finalizeClaimTx)]
+    pub fn finalize_claim_tx(&self, program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> Result<String, JsError> {
+        js(self.0.finalize_claim_tx(program_id, alice, escrow, recent_blockhash))
+    }
+}
+
+/// Decodes the 232-byte xmr-ptlc escrow account (base64 account data) into JSON
+/// `{version, state, state_name, bump, swap_id, alice, bob, s_a_point, s_b_point,
+/// revealed_secret, amount, t1_cancel_start, t1_claim_reveal_end, t2_slash_start}`
+/// (u64 fields as decimal strings).
+#[wasm_bindgen(js_name = decodeEscrow)]
+pub fn decode_escrow(account_data_base64: &str) -> Result<String, JsError> {
+    js(otc::decode_escrow_json(account_data_base64))
+}
+
+/// Checks the maker's partially signed `lock_claim` (exact shape + Bob's Ed25519
+/// signature, Alice's slot empty). Returns JSON `{message_base64, recent_blockhash,
+/// transaction_base64}`: the message bytes are what Alice's wallet signs.
+#[wasm_bindgen(js_name = verifyLockClaimPartial)]
+pub fn verify_lock_claim_partial(tx_base64: &str, program_id: &str, alice: &str, bob: &str, escrow: &str) -> Result<String, JsError> {
+    js(otc::verify_lock_claim(tx_base64, program_id, alice, bob, escrow, false))
+}
+
+/// Same checks on the wallet-returned transaction, additionally requiring Alice's valid signature.
+#[wasm_bindgen(js_name = verifyLockClaimSigned)]
+pub fn verify_lock_claim_signed(tx_base64: &str, program_id: &str, alice: &str, bob: &str, escrow: &str) -> Result<String, JsError> {
+    js(otc::verify_lock_claim(tx_base64, program_id, alice, bob, escrow, true))
+}
+
+/// Strict Ed25519 verification (base58 pubkey / signature), as the OTC board does.
+#[wasm_bindgen(js_name = ed25519Verify)]
+pub fn ed25519_verify(pubkey_b58: &str, message: &[u8], signature_b58: &str) -> bool {
+    otc::ed25519_verify_b58(pubkey_b58, message, signature_b58)
 }
 
 /// Escrow PDA `[b"ptlc", swap_id, bob]` → JSON `{address, bump}`.

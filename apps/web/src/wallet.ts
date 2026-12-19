@@ -40,3 +40,28 @@ export async function signAndSend(w: StdWallet, account: StdAccount, tx: Uint8Ar
   const [out] = await f.signAndSendTransaction({ account, transaction: tx, chain });
   return out.signature as Uint8Array;
 }
+
+/** Wallet Standard `solana:signMessage`: raw Ed25519 signature over `message`. */
+export async function signMessage(w: StdWallet, account: StdAccount, message: Uint8Array): Promise<Uint8Array> {
+  const f = w.features["solana:signMessage"];
+  if (!f) throw new Error(`${w.name} does not support solana:signMessage`);
+  const [out] = await f.signMessage({ account, message });
+  const sig = out?.signature as Uint8Array | undefined;
+  if (!sig || sig.length !== 64) throw new Error(`${w.name}: signMessage returned no 64-byte signature`);
+  // Some wallets prepend a prefix to what they sign; the board needs the raw bytes.
+  const signed = out.signedMessage as Uint8Array | undefined;
+  if (signed && (signed.length !== message.length || signed.some((b, i) => b !== message[i]))) {
+    throw new Error(`${w.name} signed a modified message; the OTC board needs a signature over the exact bytes`);
+  }
+  return sig;
+}
+
+/** Wallet Standard `solana:signTransaction`: returns the wallet-signed wire transaction (not sent). */
+export async function signTransaction(w: StdWallet, account: StdAccount, tx: Uint8Array, chain: SolanaChain): Promise<Uint8Array> {
+  const f = w.features["solana:signTransaction"];
+  if (!f) throw new Error(`${w.name} does not support solana:signTransaction`);
+  const [out] = await f.signTransaction({ account, transaction: tx, chain });
+  const signed = out?.signedTransaction as Uint8Array | undefined;
+  if (!signed) throw new Error(`${w.name}: signTransaction returned nothing`);
+  return signed;
+}

@@ -156,12 +156,54 @@ fn ann_json(a: &Announcement) -> String {
     json!({"spend_pub": hex::encode(a.spend_pub), "view_pub": hex::encode(a.view_pub)}).to_string()
 }
 
+/// Rejects any key outside `allowed` (the board's bodies are `deny_unknown_fields`).
+fn only_keys(v: &Value, allowed: &[&str], what: &str) -> R<()> {
+    let obj = v.as_object().ok_or(format!("{what} must be a JSON object"))?;
+    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(format!("{what}: unknown field {k:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Board round-1 body `{spend_pub, view_pub, commitment?}` (otc-board `AnnounceBody`).
 fn parse_ann(s: &str) -> R<Announcement> {
     let v: Value = serde_json::from_str(s).map_err(e)?;
+    only_keys(&v, &["spend_pub", "view_pub", "commitment"], "announce")?;
+    if let Some(c) = v.get("commitment").filter(|c| !c.is_null()) {
+        hex32(c.as_str().ok_or("commitment must be hex")?)?;
+    }
     Ok(Announcement {
         spend_pub: hex32(v["spend_pub"].as_str().ok_or("spend_pub")?)?,
         view_pub: hex32(v["view_pub"].as_str().ok_or("view_pub")?)?,
     })
+}
+
+/// Board round-2 body `{spend_pub, view_pub, view_share, pok}` (otc-board `HandshakeBody`;
+/// `pok` = 128 hex chars `R || z`, mandatory).
+fn parse_handshake(s: &str) -> R<HandshakeMsg> {
+    let v: Value = serde_json::from_str(s).map_err(e)?;
+    only_keys(&v, &["spend_pub", "view_pub", "view_share", "pok"], "handshake")?;
+    let pok_hex = v["pok"].as_str().ok_or("handshake: pok (128 hex chars) is required")?;
+    if pok_hex.len() != 128 {
+        return Err("handshake: pok must be 128 hex chars (R || z)".into());
+    }
+    let b: [u8; 64] = hex::decode(pok_hex).map_err(e)?.try_into().map_err(|_| "pok must be 64 bytes")?;
+    Ok(HandshakeMsg {
+        spend_pub: hex32(v["spend_pub"].as_str().ok_or("spend_pub")?)?,
+        view_pub: hex32(v["view_pub"].as_str().ok_or("view_pub")?)?,
+        view_share: Zeroizing::new(hex32(v["view_share"].as_str().ok_or("view_share")?)?),
+        pok: Some(PokProof::from_bytes(&b)),
+    })
+}
+
+fn parse_status(s: &str) -> R<SwapStatus> {
+    match s {
+        "Prepared" => Ok(SwapStatus::Prepared),
+        "Broadcast" => Ok(SwapStatus::Broadcast),
+        "Settled" => Ok(SwapStatus::Settled),
+        "Failed" => Ok(SwapStatus::Failed),
+        _ => Err(format!("unknown journal status {s:?} (Prepared | Broadcast | Settled | Failed)")),
+    }
 }
 
 impl Session {
@@ -186,32 +228,19 @@ impl Session {
     pub fn handshake_json(&self, counterparty_announce_json: &str) -> R<String> {
         let cp = parse_ann(counterparty_announce_json)?;
         let m = self.keys.handshake_msg(&self.ctx, &cp.spend_pub, &mut OsRng).map_err(e)?;
+        let pok = m.pok.ok_or("handshake produced no PoK")?;
         Ok(json!({
             "spend_pub": hex::encode(m.spend_pub),
             "view_pub": hex::encode(m.view_pub),
             "view_share": hex::encode(*m.view_share),
-            "pok": m.pok.map(|p| hex::encode(p.to_bytes())),
+            "pok": hex::encode(pok.to_bytes()),
         })
         .to_string())
     }
 
     pub fn verify_json(&mut self, cp_announce: &str, cp_msg: &str, net: &str) -> R<String> {
         let ann = parse_ann(cp_announce)?;
-        let v: Value = serde_json::from_str(cp_msg).map_err(e)?;
-        let pok = match v["pok"].as_str() {
-            Some(h) => {
-                let b = hex::decode(h).map_err(e)?;
-                let b: [u8; 64] = b.try_into().map_err(|_| "pok must be 64 bytes")?;
-                Some(PokProof::from_bytes(&b))
-            }
-            None => None,
-        };
-        let msg = HandshakeMsg {
-            spend_pub: hex32(v["spend_pub"].as_str().ok_or("spend_pub")?)?,
-            view_pub: hex32(v["view_pub"].as_str().ok_or("view_pub")?)?,
-            view_share: Zeroizing::new(hex32(v["view_share"].as_str().ok_or("view_share")?)?),
-            pok,
-        };
+        let msg = parse_handshake(cp_msg)?;
         let cp = verify_counterparty(&self.ctx, self.keys.role(), &self.keys.spend_pub(), &ann, &msg).map_err(e)?;
         let shared = self.keys.derive_shared(&cp, network(net)?).map_err(e)?;
         let (s_a, s_b) = match self.keys.role() {
@@ -231,6 +260,15 @@ impl Session {
     }
 
     pub fn journal_entry_json(&self, pda: &str, counterparty_sol: &str, t1c: u64, t1r: u64, t2: u64) -> String {
+        self.journal_entry_status_json(pda, counterparty_sol, t1c, t1r, t2, SwapStatus::Prepared)
+    }
+
+    /// Same entry with an explicit status (progress updates upsert by swap id).
+    pub fn journal_entry_with_status(&self, pda: &str, counterparty_sol: &str, t1c: u64, t1r: u64, t2: u64, status: &str) -> R<String> {
+        Ok(self.journal_entry_status_json(pda, counterparty_sol, t1c, t1r, t2, parse_status(status)?))
+    }
+
+    fn journal_entry_status_json(&self, pda: &str, counterparty_sol: &str, t1c: u64, t1r: u64, t2: u64, status: SwapStatus) -> String {
         let entry = Entry::Ptlc(PtlcEntry {
             swap_id: self.ctx.swap_id,
             role: match self.keys.role() {
@@ -245,9 +283,28 @@ impl Session {
             t1_cancel_start: t1c,
             t1_claim_reveal_end: t1r,
             t2_slash_start: t2,
-            status: SwapStatus::Prepared,
+            status,
         });
         serde_json::to_string(&entry).unwrap_or_default()
+    }
+
+    /// Unsigned `finalize_claim` transaction (base64, one zeroed signature slot) carrying
+    /// `[2] || s_a`. Alice only, and only after `verify` accepted the counterparty. The
+    /// secret leaves wasm solely inside this serialized transaction, which Alice's wallet
+    /// signs and which reveals `s_a` on-chain by design.
+    pub fn finalize_claim_tx(&self, program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> R<String> {
+        if self.keys.role() != Role::Alice {
+            return Err("finalize_claim is Alice's instruction".into());
+        }
+        if self.shared.is_none() {
+            return Err("verify the counterparty handshake before building finalize_claim".into());
+        }
+        if sol_key(alice)? != self.ctx.alice_sol_pubkey {
+            return Err("alice does not match this session's Alice".into());
+        }
+        let s_a = Zeroizing::new(self.keys.spend_share().to_bytes());
+        let tx = crate::otc::finalize_claim_tx_bytes(program_id, alice, escrow, recent_blockhash, &s_a)?;
+        Ok(thorchain_router::solana::base64_encode(&Zeroizing::new(tx)))
     }
 
     pub fn shared_address(&self) -> Option<&str> {
@@ -325,6 +382,52 @@ mod tests {
         // Journal entry carries our shares but the pending view redacts them.
         let entry = alice.journal_entry_json("Pda", B, 1, 2, 3);
         assert!(entry.contains("s_local"));
+    }
+
+    #[test]
+    fn board_shaped_bodies_and_finalize_claim_tx() {
+        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+        use otc_board::wire::{AnnounceBody, HandshakeBody};
+        let id = hex::encode([7u8; 32]);
+        let mut alice = Session::new("alice", &id, A, B).unwrap();
+        let bob = Session::new("bob", &id, A, B).unwrap();
+        // Our round-1 / round-2 JSON parses as the board's strict (deny_unknown_fields) bodies.
+        let aa: AnnounceBody = serde_json::from_str(&alice.announce_json()).unwrap();
+        assert!(aa.commitment.is_none());
+        let ab = bob.announce_json();
+        let mb = bob.handshake_json(&alice.announce_json()).unwrap();
+        let hb: HandshakeBody = serde_json::from_str(&mb).unwrap();
+        assert_eq!(hb.pok.len(), 128);
+        hb.to_msg().unwrap();
+        // The board's own serialization (with an optional commitment) is accepted back.
+        let mut with_commit: AnnounceBody = serde_json::from_str(&ab).unwrap();
+        with_commit.commitment = Some("cd".repeat(32));
+        let ab_board = serde_json::to_string(&with_commit).unwrap();
+        let mb_board = serde_json::to_string(&hb).unwrap();
+        // finalize_claim refuses before the counterparty is verified.
+        const PID: &str = "Stake11111111111111111111111111111111111111";
+        const ESC: &str = "SysvarC1ock11111111111111111111111111111111";
+        assert!(alice.finalize_claim_tx(PID, A, ESC, B).unwrap_err().contains("verify"));
+        // Unknown fields / missing PoK are refused (the board would refuse them too).
+        let mut extra: Value = serde_json::from_str(&mb_board).unwrap();
+        extra["s_a"] = Value::String("00".into());
+        assert!(alice.verify_json(&ab_board, &extra.to_string(), "mainnet").unwrap_err().contains("unknown field"));
+        let mut nopok: Value = serde_json::from_str(&mb_board).unwrap();
+        nopok.as_object_mut().unwrap().remove("pok");
+        assert!(alice.verify_json(&ab_board, &nopok.to_string(), "mainnet").unwrap_err().contains("pok"));
+        let v: Value = serde_json::from_str(&alice.verify_json(&ab_board, &mb_board, "mainnet").unwrap()).unwrap();
+        // finalize_claim carries s_a with s_a·G == S_a, and only Alice may build it.
+        let tx = thorchain_router::solana::base64_decode(&alice.finalize_claim_tx(PID, A, ESC, B).unwrap()).unwrap();
+        let s_a: [u8; 32] = tx[tx.len() - 32..].try_into().unwrap();
+        assert_eq!(tx[tx.len() - 33], 2);
+        let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_a)).unwrap();
+        assert_eq!(hex::encode(EdwardsPoint::mul_base(&s).compress().to_bytes()), v["s_a_point"].as_str().unwrap());
+        assert!(alice.finalize_claim_tx(PID, B, ESC, B).is_err(), "alice mismatch");
+        assert!(bob.finalize_claim_tx(PID, A, ESC, B).unwrap_err().contains("Alice"));
+        // Status-aware journal entries.
+        let e: Value = serde_json::from_str(&alice.journal_entry_with_status("Pda", B, 1, 2, 3, "Broadcast").unwrap()).unwrap();
+        assert_eq!(e["status"], "Broadcast");
+        assert!(alice.journal_entry_with_status("Pda", B, 1, 2, 3, "Done").is_err());
     }
 
     #[test]

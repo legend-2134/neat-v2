@@ -3,7 +3,12 @@
 //   CSP_SOLANA_RPC   comma-separated Solana RPC origins
 //   CSP_THORNODE     comma-separated THORNode API origins
 //   CSP_MONERO       comma-separated Monero node / LWS origins (kept separate from Solana)
-//   CSP_SERVICES     comma-separated relay / OTC board origins
+//   CSP_SERVICES     comma-separated relay / OTC board origins. The P2P OTC rail fetches
+//                    {VITE_OTC_BOARD_URL or the Settings URL}/api/otc/*, so that board's origin
+//                    MUST be listed here, e.g.
+//                    CSP_SERVICES=https://relay.example,https://otc.example npm run build
+//                    (the board sets no CORS headers: serve it same-origin behind your proxy, or
+//                    in dev set OTC_BOARD_PROXY so vite proxies /api/otc, see vite.config.ts)
 import { writeFileSync, mkdirSync } from "node:fs";
 
 const list = (v, d) => (process.env[v] ?? d).split(",").map((s) => s.trim()).filter(Boolean);

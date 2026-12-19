@@ -3,12 +3,16 @@ import { formatUnits, format1e8, parseUnits, SOL_DECIMALS, XMR_DECIMALS } from "
 import { base58Encode, base64ToBytes } from "./base58";
 import * as settingsMod from "./settings";
 import { THORNODE, type Settings } from "./settings";
-import { balanceLamports, latestBlockhash } from "./solana-rpc";
+import { balanceLamports, getAccountInfo, getSlot, latestBlockhash, sendTransaction, signatureStatus } from "./solana-rpc";
+import {
+  OtcBoard, preferOtc, rankFills, runTaker, TAKER_STEPS, TakerAbort, verifiedOffers, DEFAULT_TAKER_CONFIG,
+  type Fill, type PoolStatus, type StepState, type TakerDeps, type TakerStepId,
+} from "./otc";
 import { sendXmr, startSigner, type SignerPort } from "./xmr-send";
 import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
 import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
-import { connect, discoverWallets, signAndSend, type StdAccount, type StdWallet } from "./wallet";
+import { connect, discoverWallets, signAndSend, signMessage, signTransaction, type SolanaChain, type StdAccount, type StdWallet } from "./wallet";
 
 type Dir = "sol_to_xmr" | "xmr_to_sol";
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -111,7 +115,7 @@ async function refreshPool() {
       ? `XMR pool LIVE · depth ${format1e8(s.balance_asset)} XMR`
       : s.status === "PAUSED" ? `XMR pool PAUSED (${s.pool_status})` : "XMR pool PENDING LAUNCH";
     pill.className = `pill ${s.status === "LIVE" ? "live" : s.status === "PAUSED" ? "paused" : "pending"}`;
-    return { pools: pools.body, inbound: inbound.body };
+    return { pools: pools.body, inbound: inbound.body, status: s.status as PoolStatus };
   } catch (e) {
     pill.textContent = "THORNode unreachable";
     pill.className = "pill paused";
@@ -134,7 +138,17 @@ async function getQuote() {
     const refund = dir === "sol_to_xmr" ? account?.address ?? "" : vault?.address("mainnet") ?? "";
     if (dir === "xmr_to_sol" && !vault) throw new Error("unlock the vault first: it supplies the mandatory XMR refund address");
     const amount1e8 = dir === "sol_to_xmr" ? wasm.lamportsToThor1e8(amountNative.toString()) : wasm.piconerosToThor1e8(amountNative.toString());
-    const { pools, inbound } = await refreshPool();
+    // Live P2P OTC offers are fetched in parallel (XMR -> SOL taker side only).
+    const otcP = dir === "xmr_to_sol" ? loadOtc(amountNative).catch((e) => { otcError = (e as Error).message; return [] as Fill[]; }) : Promise.resolve([] as Fill[]);
+    otcError = "";
+    hideOtc();
+    const pool = await refreshPool().catch(() => null);
+    if (!pool) {
+      const fills = await otcP;
+      if (fills.length) return showOtc(fills, "THORNode unreachable");
+      throw new Error(`THORNode unreachable${otcError ? `; OTC board: ${otcError}` : ""}`);
+    }
+    const { pools, inbound } = pool;
     let quoteBody = "", quoteError = "";
     try {
       const path = wasm.thorQuoteSwapPath(JSON.stringify({
@@ -154,12 +168,22 @@ async function getQuote() {
     route.textContent = decision.venue === "thorchain" ? "Route: THORChain" : "Route: xmr-ptlc P2P fallback";
     route.className = `pill ${decision.venue === "thorchain" ? "live" : "p2p"}`;
 
-    if (decision.venue !== "thorchain" || !quoteBody) {
-      status(`THORChain not usable for this swap: ${JSON.stringify(decision.reasons)}\n` +
-        "Falls back to the xmr-ptlc P2P escrow, which needs a maker quote. No maker is connected in this build.");
+    const q = quoteBody ? JSON.parse(wasm.thorSummarizeQuote(quoteBody)) : null;
+    const fills = await otcP;
+    // THORChain 1e8 SOL units -> lamports (x10).
+    const thorOut = q && dir === "xmr_to_sol" ? BigInt(q.expected_amount_out) * 10n : null;
+    if (dir === "xmr_to_sol" && preferOtc(pool.status, decision.venue, thorOut, fills[0] ?? null)) {
+      const why = pool.status !== "LIVE" ? `THORChain XMR.XMR is ${pool.status.replace("_", " ")}`
+        : decision.venue !== "thorchain" || thorOut === null ? `THORChain not usable (${JSON.stringify(decision.reasons)})`
+        : `beats THORChain's ${formatUnits(thorOut, SOL_DECIMALS)} SOL net`;
+      return showOtc(fills, why);
+    }
+    if (decision.venue !== "thorchain" || !quoteBody || !q) {
+      status(`THORChain not usable for this swap: ${JSON.stringify(decision.reasons)}\n` + (dir === "xmr_to_sol"
+        ? `No fillable P2P OTC offer for this amount${settings.otcBoard ? "" : " (set an OTC board URL in Settings)"}${otcError ? ` (board: ${otcError})` : ""}.`
+        : "SOL -> XMR P2P needs the maker-side flow (SOL_TO_XMR taker), which this build does not run."));
       return;
     }
-    const q = JSON.parse(wasm.thorSummarizeQuote(quoteBody));
     const out = dir === "sol_to_xmr" ? "XMR" : "SOL";
     $("fees").replaceChildren(
       row("Expected out", `${format1e8(q.expected_amount_out)} ${out}`),
@@ -173,6 +197,145 @@ async function getQuote() {
     $<HTMLButtonElement>("go").disabled = false;
   } catch (e) {
     status((e as Error).message, true);
+  }
+}
+
+// ---------------------------------------------------------------- P2P OTC (taker = Alice, XMR_TO_SOL offers)
+
+const PROGRAM_ID_ENV = import.meta.env.VITE_XMR_PTLC_PROGRAM_ID ?? "";
+const OTC_XMR_NET: "mainnet" | "stagenet" = import.meta.env.VITE_OTC_XMR_NETWORK === "stagenet" ? "stagenet" : "mainnet";
+const SOL_CHAIN: SolanaChain = import.meta.env.VITE_SOLANA_CHAIN === "solana:devnet" ? "solana:devnet" : "solana:mainnet";
+let otcError = "";
+let otcBusy = false;
+let otcSkew = 0; // board clock - local clock (s); signed timestamps use board time
+const nowUnix = () => Math.floor(Date.now() / 1000) + otcSkew;
+
+async function loadOtc(xmrPiconeros: bigint): Promise<Fill[]> {
+  if (!settings.otcBoard) return [];
+  const board = new OtcBoard(settings.otcBoard);
+  const [health, offers] = await Promise.all([board.health(), board.listOffers("XMR_TO_SOL")]);
+  otcSkew = health.now_unix - Math.floor(Date.now() / 1000);
+  // The board is untrusted: drop any offer whose maker signature does not verify.
+  return rankFills(await verifiedOffers(offers, (p, m, sg) => wasm.ed25519Verify(p, m, sg)), xmrPiconeros, nowUnix());
+}
+
+function hideOtc() {
+  $("otc").classList.add("hidden");
+}
+
+const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+
+function showOtc(fills: Fill[], why: string) {
+  const route = $("route-pill");
+  route.textContent = "Route: P2P OTC";
+  route.className = "pill p2p";
+  $("otc").classList.remove("hidden");
+  $("otc-why").textContent = `${why}. Atomic swap against the xmr-ptlc escrow: no pool, no slippage, the maker's quote is exact.`;
+  const tbody = $("otc-offers").querySelector("tbody")!;
+  tbody.replaceChildren(...fills.map((f, i) => {
+    const tr = document.createElement("tr");
+    if (i === 0) tr.className = "best";
+    const cell = (t: string) => { const td = document.createElement("td"); td.textContent = t; return td; };
+    const rate = formatUnits(BigInt(f.offer.rate_piconeros_per_sol), XMR_DECIMALS);
+    const size = `${formatUnits(BigInt(f.offer.min_sol_lamports), SOL_DECIMALS)}–${formatUnits(BigInt(f.offer.max_sol_lamports), SOL_DECIMALS)}`;
+    const get = `${formatUnits(f.solLamports, SOL_DECIMALS)} SOL for ${formatUnits(f.xmrPiconeros, XMR_DECIMALS)} XMR`;
+    const td = document.createElement("td");
+    const b = document.createElement("button");
+    b.textContent = i === 0 ? "Take (best)" : "Take";
+    b.className = i === 0 ? "primary" : "";
+    b.disabled = otcBusy;
+    b.onclick = () => void takeOtc(f);
+    td.append(b);
+    tr.append(cell(rate), cell(size), cell(get), cell(`${f.offer.required_xmr_confs} conf`), cell(short(f.offer.maker_sol_pubkey)), td);
+    return tr;
+  }));
+  if (!fills.length) $("otc-why").textContent = `${why}. No fillable OTC offer for this amount.`;
+  renderSteps();
+  status("");
+}
+
+const stepState = new Map<TakerStepId, { state: StepState; note: string }>();
+
+function renderSteps() {
+  $("otc-steps").replaceChildren(...TAKER_STEPS.map((s) => {
+    const li = document.createElement("li");
+    const st = stepState.get(s.id);
+    if (st) li.dataset.state = st.state;
+    li.textContent = s.label;
+    if (st?.note) { const n = document.createElement("span"); n.className = "note"; n.textContent = st.note; li.append(n); }
+    return li;
+  }));
+}
+
+function otcStatus(msg: string, bad = false) {
+  const el = $("otc-status");
+  el.textContent = msg;
+  el.className = bad ? "status bad" : "status";
+}
+
+async function takeOtc(fill: Fill) {
+  if (otcBusy) return;
+  try {
+    if (!wallet || !account) throw new Error("connect a Solana wallet (it receives the SOL and signs the board messages)");
+    if (!vault) throw new Error("unlock the vault: the XMR is sent from it");
+    if (!settings.moneroLws || !settings.moneroNode) throw new Error("configure your Monero LWS and node URLs in Settings");
+    const pin = $<HTMLInputElement>("pin").value;
+    if (pin.length < 6) throw new Error("enter the vault PIN (the signer re-unseals the vault for the XMR lock)");
+    const board = new OtcBoard(settings.otcBoard);
+    const health = await board.health();
+    otcSkew = health.now_unix - Math.floor(Date.now() / 1000);
+    if (PROGRAM_ID_ENV && health.program_id !== PROGRAM_ID_ENV) throw new Error(`board program ${health.program_id} != configured VITE_XMR_PTLC_PROGRAM_ID ${PROGRAM_ID_ENV}`);
+    const programId = PROGRAM_ID_ENV || health.program_id;
+    const w = wallet, acct = account, v = vault;
+    const rpcUrl = settings.solanaRpc;
+    signerPort ??= await startSigner(signerWasmUrl);
+    const sp = signerPort;
+    otcBusy = true;
+    stepState.clear();
+    renderSteps();
+    otcStatus(`Program ${programId}${PROGRAM_ID_ENV ? "" : " (from the board; set VITE_XMR_PTLC_PROGRAM_ID to pin it)"}`);
+    const deps: TakerDeps = {
+      board,
+      signer: { address: acct.address, signMessage: (m) => signMessage(w, acct, m) },
+      verify: (p, m, sg) => wasm.ed25519Verify(p, m, sg),
+      wasm: {
+        newSession: (role, id, a, b) => new wasm.PtlcSession(role, id, a, b),
+        escrowPda: (p, id, b) => JSON.parse(wasm.escrowPda(p, id, b)).address,
+        decodeEscrow: (d) => wasm.decodeEscrow(d),
+        verifyLockClaimPartial: (t, p, a, b, e) => wasm.verifyLockClaimPartial(t, p, a, b, e),
+        verifyLockClaimSigned: (t, p, a, b, e) => wasm.verifyLockClaimSigned(t, p, a, b, e),
+      },
+      solana: {
+        getAccountInfo: (a, c) => getAccountInfo(rpcUrl, a, c),
+        getSlot: () => getSlot(rpcUrl, "processed"),
+        latestBlockhash: () => latestBlockhash(rpcUrl),
+        sendTransaction: (t) => sendTransaction(rpcUrl, t),
+        signatureStatus: (sg) => signatureStatus(rpcUrl, sg),
+      },
+      signTransaction: (tx) => signTransaction(w, acct, tx, SOL_CHAIN),
+      lockXmr: (intent) => sendXmr({
+        swapId: intent.swapId,
+        intent: { network: intent.network, kind: "ptlc_lock", destination: intent.destination, amount: intent.amount },
+        sealedHex: v.sealedHex(), pin, unspentRequest: v.lwsRequest(intent.network, "unspent_outs"),
+        io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
+        signer: sp, onStep: (m) => otcStatus(m),
+      }),
+      journal: (entry) => persistJournal(v.journalRecord(entry)),
+      progress: (p) => { store.set(`xmr-sol-otc-${p.swap_id || "new"}`, JSON.stringify(p)); store.set("xmr-sol-otc-last", p.swap_id); },
+      nowUnix,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      randomBytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
+      onStep: (id, state, note) => { stepState.set(id, { state, note }); renderSteps(); },
+    };
+    const res = await runTaker(deps, { ...DEFAULT_TAKER_CONFIG, programId, network: OTC_XMR_NET }, { offer: fill.offer, solLamports: fill.solLamports });
+    otcStatus(`Done: ${formatUnits(fill.solLamports, SOL_DECIMALS)} SOL claimed to ${acct.address}\nfinalize_claim ${res.finalizeSig}\nXMR lock ${res.xmrTxHash}`);
+  } catch (e) {
+    const a = e instanceof TakerAbort ? e : null;
+    otcStatus(`${a ? `Aborted at "${a.step}" (${a.reason}): ` : ""}${(e as Error).message}` + (a?.xmrAtRisk
+      ? "\nYour XMR may already be in the shared address. Keep this browser's journal: if the maker refunds, its execute_refund reveals s_b and the XMR becomes recoverable with your journaled share."
+      : a ? "\nNothing was sent from your vault." : ""), true);
+  } finally {
+    otcBusy = false;
   }
 }
 
@@ -334,17 +497,18 @@ function renderSettings() {
   $<HTMLInputElement>("s-lws").value = settings.moneroLws;
   $<HTMLInputElement>("s-relay").value = settings.memolessRelay;
   $<HTMLInputElement>("s-node").value = settings.moneroNode;
+  $<HTMLInputElement>("s-otc").value = settings.otcBoard;
   $("s-aff").textContent = settings.affiliate ? `${settings.affiliate} · ${settings.affiliateBps} bps` : "none";
 }
 
 function bindSettings() {
   const apply = () => {
-    const next = { ...settings, solanaRpc: $<HTMLInputElement>("s-rpc").value.trim(), moneroLws: $<HTMLInputElement>("s-lws").value.trim(), moneroNode: $<HTMLInputElement>("s-node").value.trim(), memolessRelay: $<HTMLInputElement>("s-relay").value.trim() };
+    const next = { ...settings, solanaRpc: $<HTMLInputElement>("s-rpc").value.trim(), moneroLws: $<HTMLInputElement>("s-lws").value.trim(), moneroNode: $<HTMLInputElement>("s-node").value.trim(), memolessRelay: $<HTMLInputElement>("s-relay").value.trim(), otcBoard: $<HTMLInputElement>("s-otc").value.trim() };
     const err = settingsMod.validate(next);
     $("settings-error").textContent = err ?? "";
     if (!err) { settings = next; settingsMod.save(settings); void refreshReceived(); }
   };
-  for (const id of ["s-rpc", "s-lws", "s-node", "s-relay"]) $(id).addEventListener("change", apply);
+  for (const id of ["s-rpc", "s-lws", "s-node", "s-relay", "s-otc"]) $(id).addEventListener("change", apply);
   $("net").onclick = () => {
     settings = { ...settings, thorNet: settings.thorNet === "mainnet" ? "stagenet" : "mainnet" };
     settingsMod.save(settings);
@@ -382,6 +546,7 @@ async function main() {
     $<HTMLInputElement>("dest").value = dir === "sol_to_xmr" ? vault?.address("mainnet") ?? "" : account?.address ?? "";
     lastQuote = null;
     $<HTMLButtonElement>("go").disabled = true;
+    hideOtc();
   };
   $("quote").onclick = () => void getQuote();
   $("go").onclick = async () => {

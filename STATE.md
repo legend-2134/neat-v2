@@ -501,3 +501,112 @@ at runtime). No networking crates in the wasm tree. The only JS import is the cr
 * **Owner decision:** upstream (`handler_reference_memo.go`) charges `MemolessTxnCost` from the signer's balance separately, and a
   `REFERENCE:` deposit's own coin appears to go to Asgard, so `REGISTRATION_DEPOSIT_1E8 = 0` by default (configurable). Confirm on a live network
   before go-live. No sequence manager yet: two concurrent registrations can collide (the second refunds its reservation and returns 502).
+
+## Phase 11 — live P2P OTC board + full web integration — GATE 11 GREEN
+
+### 11.1 `apps/otc-board` (Rust axum 0.8 + rusqlite 0.37 bundled) and `apps/maker-daemon`
+`cargo test -p otc-board -p maker-daemon` → **25 tests** (board 19 incl. `web_fixture`; daemon 6); clippy 0 warnings.
+* Zero custody, zero keys. Routes under `/api/otc`: `GET /health`, `POST/GET/DELETE /offers`, `POST /swaps` (take),
+  `GET /swaps[?party=]`, `GET /swaps/{id}`, `POST/GET /swaps/{id}/messages` (long-poll; reads signed with
+  `x-otc-pubkey/-timestamp/-signature`, parties only). Every payload is Ed25519-signed (`verify_strict`) over domain-separated LE bytes:
+  `otc/offer/v1` (126 B), `otc/cancel/v1` (±120 s), `otc/take/v1`, `otc/msg/v1` (sha256(body)), `otc/read/v1`.
+* Anti-spam: XMR_TO_SOL makers must hold ≥ `max_sol_lamports`, SOL_TO_XMR makers ≥ 0.25 SOL (`getBalance`), checked on post, on read
+  after 60 s and by a background pruner (an RPC outage never deletes offers); per-maker / per-IP / per-taker rate limits; ≤ 20 offers per maker,
+  ≤ 5 open rooms per taker; single-use swap ids.
+* Handshake relay: R1 announce → R2 PoK + view share (the board runs `xmr_core::swap::verify_counterparty` on public data: R2 == R1,
+  PoK bound to swap/role, v·G = V) → R3 `escrow_init` (PDA, amount, timelocks ≥ program minimums) / `xmr_lock` / `lock_claim_partial`
+  (exact tx shape `[alice payer, bob, escrow, program]`, data `[1]`, Bob's signature valid, Alice's slot empty) / `finalize_notice` / `close_notice`.
+* **Secret rejection runs before any parsing.** Secret field names are refused, and every 32-byte window of every hex / base58 / base64 / byte-array
+  decoding (LE + BE) that is a canonical scalar is tested against S_a, S_b and P_swap → `422 secret_rejected`. The test smuggles the real s_a,
+  plus s_b in base58/base64/bytes/BE hex and s_a + s_b, and none reach the DB. Rooms expire 1 h before `escrow_init`, otherwise at `t2_slash_start`.
+* **End-to-end (LiteSVM + real `xmr_ptlc.so` + mocked monerod):** maker daemon and taker over real HTTP. The maker waits for 10 confs on its
+  OWN node (`verify_lock_inclusion` + its own tx parse, `unlock_time == 0`, shared-view-key scan) before co-signing; co-signed `lock_claim`
+  accepted, `finalize_claim` succeeds, the maker reconstructs the exact one-time spend key and closes the escrow; the journal is encrypted and
+  Settled; no DB row contains s_a / s_b / x / x_out in any encoding. Refund and time-locked-lock paths also pass.
+* Limits: the board sees the view shares (watch-only, deleted with the room); the daemon makes only XMR_TO_SOL offers and does not build the
+  XMR sweep tx (it stores the recovered one-time key); the board does not check transactions on-chain (parties do); no CORS, so serve it same-origin.
+
+### 11.2 `apps/web`
+* **1-click XMR→SOL (THORChain rail):** relay `POST /api/memoless/register` (structured input; affiliate server-side) → client-side
+  re-preflight (`/memo/{hash}`, `/memo/check`, height) → journal (Prepared) → **zero-network WebWorker** (wasm bytes transferred in;
+  `fetch` / `XMLHttpRequest` / `WebSocket` / `EventSource` / `importScripts` / `WebTransport` deleted; signing refused if that fails) →
+  LWS unspent outputs → ONE `/get_outs` → CLSAG + BP+ signing → `send_raw_transaction` on the user's own monerod → journal
+  (Broadcast) → SOL arrival tracking. **"Or send from Feather / Cake Wallet (QR + exact amount)"** toggle (`monero:` URI QR,
+  `qrcode-generator`, no other deps). Separate settings for Monero LWS and monerod (each refused if it shares a host with the Solana RPC).
+* **P2P OTC rail:** live signed offers fetched in parallel with the THORChain quote (bad signatures dropped); the panel
+  "Zero-Slippage P2P OTC (Lean-Verified Solana PTLC)" appears when XMR.XMR is not LIVE, THORChain is unroutable, or THORChain returns
+  less SOL. It shows offers (rate, size range, output, conf tier, maker), Take, and a 7-step execution bar. `runTaker` (all
+  dependencies injected) checks the offer signature and re-derives room terms; ignores unsigned / forged messages; verifies the escrow
+  on-chain (`getAccountInfo` + `decodeEscrow`: state Open, points, amount, timelocks); requires time for the conf tier before locking; locks XMR
+  via the worker (`ptlc_lock` to the shared address); verifies the maker's partial `lock_claim` byte-for-byte, co-signs via Wallet Standard
+  `signTransaction`, waits for finalized; checks the reveal guard twice (refused at `t1r − 300`) before `finalize_claim`; journal at every step.
+* New xmr-wasm exports: board-exact R1/R2 bodies, `finalizeClaimTx`, `decodeEscrow`, `verifyLockClaimPartial` / `verifyLockClaimSigned`,
+  `ed25519Verify`, `journalEntryStatus` (9 native tests; swap-sim `wasm_bindings` 4 tests: decodeEscrow == chain, co-signed lock_claim
+  and wasm-built finalize_claim accepted by the real program).
+* Web tests: 19 (+1 smoke). `otc.test.ts` checks byte layouts against a Rust-generated fixture
+  (`apps/otc-board/tests/web_fixture.rs`). **Smoke (`OTC_SMOKE=1`, in verify-all):** builds and runs the real `otc-board` binary +
+  mock Solana RPC; the TS client posts a WebCrypto-signed offer (tampered copy → 401), lists and verifies it, takes it, posts R1/R2 from
+  both sides with real wasm sessions, reads back with signed reads; an outsider gets 403, a reused swap_id 409.
+* **Security headers** (`scripts/headers.mjs` → `public/_headers` + `vercel.json`, generated at build): CSP `default-src 'self'`,
+  `script-src 'self' 'wasm-unsafe-eval'` (Turnstile origin only with `CSP_TURNSTILE=1`), `worker-src 'self'`, `frame-ancestors 'none'`,
+  `connect-src` = explicit allowlists `CSP_SOLANA_RPC`, `CSP_THORNODE`, `CSP_MONERO` (build fails if it shares a host with Solana),
+  `CSP_SERVICES` (relay, OTC board); COOP/COEP/CORP, HSTS, no-referrer, nosniff, locked Permissions-Policy. No analytics, no CDNs.
+* **Honest limits:** no browser run with a real wallet (Phantom/Solflare `signMessage`/`signTransaction` behaviour untested; the in-browser
+  smoke needs the owner to pick a Chrome profile); wallet prompts per OTC swap ≈ 6 (reads are pre-signed for ~3.5 min); no in-app crash
+  resume or refund recovery (the shares are in the journal); OTC taker supports XMR_TO_SOL only; set `VITE_XMR_PTLC_PROGRAM_ID` (otherwise
+  the board's `/health` program id is trusted).
+
+## Phase 12 — full-stack verification — GATE 12 GREEN
+
+`./scripts/verify-all.sh` (2026-12-19) runs: Gate 1 Lean (22 theorems, standard axioms, 0 warnings, 96 vectors) · Gate 2 SBPFv3 program
+20,120 B (< 25 KB, no dalek/borsh) + host tests + 96/96 LiteSVM vectors · Gate 3 xmr-core 87 (official Monero vectors) + wasm32 · Gate 4
+rfq-engine 22 · Gate 5 red-team 15 + e2e 6 + split & sweep + wasm cross-checks 4 · Gate 7 thorchain-router 65 + wasm32 · Gate 10
+xmr-signer-wasm 34 + 2 doctests + wasm32 + memoless-relay 81 · Gate 11 otc-board/maker-daemon 25 + real-binary OTC smoke · thor-bootstrap 72
+· Gate 8 xmr-wasm 9 + wasm32 + apps/web (wasm-bindgen ×2, typecheck, 19 tests, production build) · `cargo clippy --workspace --all-targets`
+→ **ALL GATES GREEN, 0 failures, 0 warnings. ≈ 450 automated tests + 22 machine-checked theorems.**
+
+* `xmr-signer-wasm`: **951,724 B raw / 340,742 B gzip** (post-bindgen; 345 KB gzip as served by Vite).
+* Single-shot sorted `get_outs` **fails closed with 0 retries** (19 adversarial tests assert exactly one request; the plan is
+  consumed by signing and cannot be reused, proven by compile_fail doctests; the web orchestrator test also asserts one `/get_outs` and no retry).
+
+### Local → production deployment commands (documented, NOT executed)
+```bash
+# 0. gate
+./scripts/verify-all.sh
+
+# 1. xmr-ptlc program (≈ 0.0527 SOL deploy rent for 20,120 B; decide the upgrade authority first; external audit recommended)
+solana-keygen new -o ~/.config/xmr-sol-ptlc/secrets/xmr_ptlc-program.json   # program id keypair, outside the repo
+solana program deploy target/deploy/xmr_ptlc.so \
+  --program-id ~/.config/xmr-sol-ptlc/secrets/xmr_ptlc-program.json --url mainnet-beta
+
+# 2. memoless relay (Cloudflare Worker; thor-RELAY wallet only, never the owner)
+cd apps/memoless-relay
+npx wrangler secret put RELAY_MNEMONIC          # paste the thor-relay mnemonic
+npx wrangler secret put TURNSTILE_SECRET
+#   set AFFILIATE_THORNAME / AFFILIATE_BPS / CORS_ALLOWLIST / THORNODE_BASES / MAX_DAILY_RUNE in wrangler.toml [vars]
+npx wrangler deploy
+
+# 3. OTC board (Rust; serve same-origin behind the web app's reverse proxy, since it sends no CORS headers)
+cargo build --release -p otc-board
+./target/release/otc-board --bind 127.0.0.1:8787 --db /var/lib/otc-board/board.db \
+  --solana-rpc https://<your-rpc> --program-id <XMR_PTLC_PROGRAM_ID>
+#   (maker side) cargo build --release -p maker-daemon && ./target/release/maker-daemon --otc-board-url ... --solana-rpc ... \
+#                --monerod-url ... --keypair ... --offer "side=XMR_TO_SOL,..."   # dry-run unless --live
+
+# 4. web app
+cd apps/web
+VITE_AFFILIATE_THORNAME=<name> VITE_AFFILIATE_BPS=<bps> VITE_MEMOLESS_RELAY_URL=https://<relay> \
+VITE_OTC_BOARD_URL=https://<app-origin> VITE_XMR_PTLC_PROGRAM_ID=<id> VITE_TURNSTILE_SITEKEY=<key> \
+CSP_SOLANA_RPC=https://<rpc> CSP_THORNODE=https://gateway.liquify.com CSP_MONERO=https://<lws>,https://<monerod> \
+CSP_SERVICES=https://<relay> CSP_TURNSTILE=1 npm run build
+vercel --prod
+```
+
+### Updated go-live blockers (in order)
+1. THORChain `XMR.XMR` must exist and be Available (today: no pool, `HALTXMRCHAIN=1`). Until then only the P2P OTC rail can fill.
+2. Fund the owner with RUNE (`thor-bootstrap bridge-sol-to-rune`, owner runs `--execute`), register the THORName
+   (`register-thorname`, owner decides the multiplier), fund the relay (≤ 20 RUNE).
+3. Confirm on a live network that `REFERENCE:` deposits work with a 0 RUNE coin (relay default) and the memoless cost model.
+4. External audit of `xmr-ptlc` (+ the C1 co-sign change) and of the signer; a monerod regtest run of the signer (not possible here).
+5. Decide the locked-*spare* policy in the decoy selector (the strict default aborts an estimated ~10% of real sends).
+6. A real-wallet browser pass (Phantom/Solflare) of both rails.

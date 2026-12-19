@@ -1,0 +1,50 @@
+{
+  "cancel": {
+    "signature": "2Vz7ervFEdCDrykSJ7dxNXhyMKQa7WfGcAukpkEZjGZgWjgtACJxWdCnNNuGGAfTxwRQhAgtBzTwxgJSZkeu7ZZ",
+    "timestamp": 1800000020
+  },
+  "cancel_signing_hex": "786d722d736f6c2d70746c632f6f74632f63616e63656c2f76310102030405060708090a0b0c0d0e0f1014d2496b00000000",
+  "maker_pubkey": "F25s3DdjXdCxYBhh2z8FBusVEMT4b9bGNFVKJi3wFoF4",
+  "message": {
+    "body": "{\"spend_pub\":\"aa\",\"view_pub\":\"bb\"}",
+    "kind": "announce",
+    "round": 1,
+    "sender_sol_pubkey": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew",
+    "signature": "386JWQLxPtYWCURH2UfXU83paQRSiUEUbUpanPA8awSTdVuDJQkphWpS9rzyWMKfiPi3AC2Bb6JmLUhYczHqnAcM",
+    "timestamp": 1800000030
+  },
+  "message_signing_hex": "786d722d736f6c2d70746c632f6f74632f6d73672f76315a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f00108616e6e6f756e63651ed2496b00000000b0540ba5fc0354da72839e2a507a4e69005060936a00b412f3420b7cd05efdd7",
+  "offer": {
+    "expires_at_unix": 1800000600,
+    "maker_sol_pubkey": "F25s3DdjXdCxYBhh2z8FBusVEMT4b9bGNFVKJi3wFoF4",
+    "max_sol_lamports": 5000000000,
+    "min_sol_lamports": 100000000,
+    "offer_id": "0102030405060708090a0b0c0d0e0f10",
+    "rate_piconeros_per_sol": 412345678901,
+    "required_xmr_confs": 10,
+    "side": "XMR_TO_SOL",
+    "signature": "2RQQYg7Ty3cvpuiEwwMjxNJ1yApAvVG8yKbBFrCx2DRp7hoLpdif29VAf1ZgV6mbcms72JC7gQvXGgbUeksvYrRE",
+    "t1_window_slots": 1500,
+    "t2_window_slots": 18000
+  },
+  "offer_signing_hex": "786d722d736f6c2d70746c632f6f74632f6f666665722f76310102030405060708090a0b0c0d0e0f10d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370000e1f5050000000000f2052a0100000035bcb701600000000a000000dc05000000000000504600000000000058d4496b00000000",
+  "read": {
+    "pubkey": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew",
+    "signature": "c39nhTVK5Eg5doMVzVsBVdBfBqGurxdBBtXK7BbNeVSWm3WsiXzogcaUXVonxuMsnEgeg6HemkbcSyh94LU7jXT",
+    "timestamp": 1800000040
+  },
+  "read_signing_hex": "786d722d736f6c2d70746c632f6f74632f726561642f76315a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f028d2496b00000000",
+  "swap_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "take": {
+    "offer_id": "0102030405060708090a0b0c0d0e0f10",
+    "signature": "8qcT97LYsTKrmqREKGJAU49tv1HcVSZrXsMG5FkNQv9KQFbM8i5tyDce3uY8qRCmVDoQbzd8xQn7gMpdsMWoYfH",
+    "sol_lamports": 1000000000,
+    "swap_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "taker_sol_pubkey": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew",
+    "timestamp": 1800000010
+  },
+  "take_signing_hex": "786d722d736f6c2d70746c632f6f74632f74616b652f76315a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0102030405060708090a0b0c0d0e0f10a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000ca9a3b000000000ad2496b00000000",
+  "taker_pubkey": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew",
+  "xmr_for_0_123456789_sol": 50906873475,
+  "xmr_for_1_sol": 412345678901
+}

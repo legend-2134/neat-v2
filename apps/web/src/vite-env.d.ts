@@ -6,6 +6,10 @@ interface ImportMetaEnv {
   readonly VITE_MEMOLESS_RELAY_URL?: string;
   readonly VITE_TURNSTILE_SITEKEY?: string;
   readonly VITE_OTC_BOARD_URL?: string;
+  /** Monero network for P2P OTC locks: "mainnet" (default) | "stagenet". */
+  readonly VITE_OTC_XMR_NETWORK?: string;
+  /** Wallet Standard chain for OTC transactions: "solana:mainnet" (default) | "solana:devnet". */
+  readonly VITE_SOLANA_CHAIN?: string;
 }
 interface ImportMeta {
   readonly env: ImportMetaEnv;
