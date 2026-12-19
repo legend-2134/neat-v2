@@ -88,6 +88,49 @@ impl MoneroKeys {
     pub fn address(&self, network: Network) -> MoneroAddress {
         MoneroAddress::from_points(network, &self.spend_pub(), &self.view_pub())
     }
+
+    /// Monero subaddress derivation scalar `m = H_s("SubAddr\0" || a || major_le || minor_le)`.
+    /// Returns `0` for the primary address `(0, 0)`.
+    pub fn subaddress_scalar(&self, major: u32, minor: u32) -> Zeroizing<Scalar> {
+        if major == 0 && minor == 0 {
+            return Zeroizing::new(Scalar::ZERO);
+        }
+        Zeroizing::new(hash_to_scalar_parts(&[
+            b"SubAddr\0",
+            &self.view.to_bytes(),
+            &major.to_le_bytes(),
+            &minor.to_le_bytes(),
+        ]))
+    }
+
+    /// Subaddress spend secret `d = b + m` (zeroized on drop).
+    pub fn subaddress_spend_secret(&self, major: u32, minor: u32) -> Zeroizing<Scalar> {
+        let m = self.subaddress_scalar(major, minor);
+        Zeroizing::new(*self.spend + *m)
+    }
+
+    /// Subaddress public keys `(D, C)` where `D = B + m*G` and `C = a*D` (or `(B, A)` for `(0, 0)`).
+    pub fn subaddress_keys(&self, major: u32, minor: u32) -> (EdwardsPoint, EdwardsPoint) {
+        if major == 0 && minor == 0 {
+            return (self.spend_pub(), self.view_pub());
+        }
+        let m = self.subaddress_scalar(major, minor);
+        let d = self.spend_pub() + EdwardsPoint::mul_base(&m);
+        let c = *self.view * d;
+        (d, c)
+    }
+
+    /// Deterministic Monero subaddress for `(major, minor)` (`(0, 0)` yields the standard primary address).
+    pub fn subaddress(&self, network: Network, major: u32, minor: u32) -> ParsedAddress {
+        let (d, c) = self.subaddress_keys(major, minor);
+        ParsedAddress {
+            network,
+            kind: if major == 0 && minor == 0 { AddressType::Standard } else { AddressType::Subaddress },
+            spend_pub: d.compress().to_bytes(),
+            view_pub: c.compress().to_bytes(),
+            payment_id: None,
+        }
+    }
 }
 
 impl fmt::Debug for MoneroKeys {
@@ -433,5 +476,38 @@ mod tests {
         }
         let dbg = format!("{k:?}");
         assert!(!dbg.contains(&hex::encode(k.spend.to_bytes())));
+    }
+
+    #[test]
+    fn subaddress_matches_official_monero_functional_test_vectors() {
+        // Official Monero wallet.py vectors from tests/vectors/functional_tests_addresses.txt
+        let spend: [u8; 32] = hex::decode("148d78d2aba7dbca5cd8f6abcfb0b3c009ffbdbea1ff373d50ed94d78286640e")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let keys = MoneroKeys::from_seed(&spend);
+        assert_eq!(
+            hex::encode(keys.view.to_bytes()),
+            "49774391fa5e8d249fc2c5b45dadef13534bf2483dede880dac88f061e809100"
+        );
+        let acc1 = keys.subaddress(Network::Mainnet, 1, 0);
+        assert_eq!(acc1.kind, AddressType::Subaddress);
+        assert_eq!(
+            acc1.to_base58(),
+            "82pP87g1Vkd3LUMssBCumk3MfyEsFqLAaGDf6oxddu61EgSFzt8gCwUD4tr3kp9TUfdPs2CnpD7xLZzyC1Ei9UsW3oyCWDf"
+        );
+        let acc2 = keys.subaddress(Network::Mainnet, 2, 0);
+        assert_eq!(
+            acc2.to_base58(),
+            "8Bdb75y2MhvbkvaBnG7vYP6DCNneLWcXqNmfPmyyDkavAUUgrHQEAhTNK3jEq69kGPDrd3i5inPivCwTvvA12eQ4SJk9iyy"
+        );
+        // Account 0 churn subaddresses (0, 1) and (0, 2) are distinct valid mainnet subaddresses starting with '8'
+        let sub1 = keys.subaddress(Network::Mainnet, 0, 1);
+        let sub2 = keys.subaddress(Network::Mainnet, 0, 2);
+        assert_ne!(sub1.to_base58(), sub2.to_base58());
+        assert!(sub1.to_base58().starts_with('8'));
+        assert!(sub2.to_base58().starts_with('8'));
+        assert_eq!(ParsedAddress::from_base58(&sub1.to_base58()).unwrap(), sub1);
+        assert_eq!(keys.subaddress(Network::Mainnet, 0, 0).to_base58(), keys.address(Network::Mainnet).to_base58());
     }
 }

@@ -176,12 +176,12 @@ describe("input validation", () => {
     ["amount > u64", { amount_piconeros: "18446744073709551616" }, "invalid_number"],
     ["amount too small (< 0.05 XMR dust floor)", { amount_piconeros: "49999999999" }, "amount_too_small"],
     ["amount too large", { amount_piconeros: "100000000000001" }, "amount_too_large"],
-    ["affiliate_bps zero rejected", { affiliate_bps: 0 }, "invalid_affiliate_bps"],
+    ["affiliate_bps 20 rejected", { affiliate_bps: 20 }, "invalid_affiliate_bps"],
     ["affiliate_bps 15 rejected", { affiliate_bps: 15 }, "invalid_affiliate_bps"],
     ["affiliate_bps 25 rejected", { affiliate_bps: 25 }, "invalid_affiliate_bps"],
     ["affiliate_bps 50 rejected", { affiliate_bps: 50 }, "invalid_affiliate_bps"],
     ["affiliate_bps 1000 rejected", { affiliate_bps: 1000 }, "invalid_affiliate_bps"],
-    ["affiliate_bps string 0 rejected", { affiliate_bps: "0" }, "invalid_affiliate_bps"],
+    ["affiliate_bps string 20 rejected", { affiliate_bps: "20" }, "invalid_affiliate_bps"],
     ["affiliate_bps float rejected", { affiliate_bps: 20.5 }, "invalid_affiliate_bps"],
     ["limit not numeric", { limit_1e8: "abc" }, "invalid_number"],
     ["interval too big", { streaming_interval: 14_401 }, "invalid_number"],
@@ -199,13 +199,13 @@ describe("input validation", () => {
     });
   }
 
-  it("rejects user-supplied memo and any extra field; enforces affiliate_bps allowlist {20, 30} and 0.05 XMR dust floor", async () => {
+  it("rejects user-supplied memo and any extra field; enforces affiliate_bps allowlist {0, 30}, untagged exit memo, streaming 1/0, and 0.05 XMR dust floor", async () => {
     for (const [extra, code] of [
       [{ memo: "=:SOL.SOL:x:0:evil:1000" }, "memo_not_allowed"],
       [{ swap_memo: "x" }, "memo_not_allowed"],
       [{ affiliate: "evil" }, "unknown_field"],
       [{ affiliate_bps: 1000 }, "invalid_affiliate_bps"],
-      [{ affiliate_bps: 0 }, "invalid_affiliate_bps"],
+      [{ affiliate_bps: 20 }, "invalid_affiliate_bps"],
       [{ __proto__x: 1 }, "unknown_field"],
     ] as const) {
       const h = harness();
@@ -218,16 +218,28 @@ describe("input validation", () => {
     const { streaming_quantity: _q, ...missing } = VALID_BODY;
     const h = harness();
     expect((await body(await h.handle(req(missing)))).error).toBe("missing_field");
-    // Private Route (20 bps) and Standard Swap (30 bps) are both accepted at >= 0.05 XMR (50_000_000_000 piconeros)
+
+    // Untagged exit (affiliate_bps=0) with streaming 1/0 omits affiliate & bps completely (zero fingerprint!)
     const h2 = harness({ AFFILIATE_THORNAME: "ourname", AFFILIATE_BPS: "30" });
-    expect((await h2.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", affiliate_bps: 20 }))).status).toBe(200);
-    const memo20 = decodeBroadcast(h2.thor.broadcasts[0]!).msg.memo;
-    expect(memo20.endsWith(":ourname:20")).toBe(true);
-    expect(memo20.split(":").length).toBe(8);
+    expect((await h2.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", streaming_interval: 1, streaming_quantity: 0, affiliate_bps: 0 }))).status).toBe(200);
+    const memoUntagged = decodeBroadcast(h2.thor.broadcasts[0]!).msg.memo;
+    expect(memoUntagged).not.toContain("ourname");
+    expect(memoUntagged.endsWith("/1/0")).toBe(true);
+    expect(memoUntagged.split(":").length).toBe(6); // REFERENCE:XMR.XMR:=:SOL.SOL:dest/refund:lim/int/qty
+
+    // Standard Swap (30 bps) keeps affiliate=ourname and bps=30
     h2.thor.nextReference = "04243";
     expect((await h2.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", affiliate_bps: 30 }))).status).toBe(200);
     const memo30 = decodeBroadcast(h2.thor.broadcasts[1]!).msg.memo;
     expect(memo30.endsWith(":ourname:30")).toBe(true);
+    expect(memo30.split(":").length).toBe(8);
+
+    // Tight daily untagged RUNE spend cap blocks untagged exits once exhausted
+    const hCap = harness({ MAX_DAILY_RUNE_1E8: "100000000", MAX_DAILY_UNTAGGED_RUNE_1E8: "1000000" });
+    const cappedRes = await hCap.handle(req({ ...VALID_BODY, amount_piconeros: "50000000000", affiliate_bps: 0 }));
+    expect(cappedRes.status).toBe(503);
+    expect((await body(cappedRes)).error).toBe("daily_cap_reached");
+    expect(hCap.thor.broadcasts).toHaveLength(0);
   });
 
   it("rejects non-JSON, arrays, wrong content-type and oversized bodies", async () => {

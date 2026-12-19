@@ -7,7 +7,8 @@ describe("config", () => {
   it("loads defaults", () => {
     const c = loadConfig(BASE_ENV);
     expect(c.mode).toBe("production");
-    expect(c.maxDailyRune1e8).toBe(200_000_000n);
+    expect(c.maxDailyRune1e8).toBe(100_000_000n);
+    expect(c.maxDailyUntaggedRune1e8).toBe(100_000_000n);
     expect(c.rateLimitMax).toBe(5);
     expect(c.rateLimitWindowMs).toBe(600_000);
     expect(c.devBypassToken).toBeNull();
@@ -23,11 +24,12 @@ describe("config", () => {
       expect(() => loadConfig({ ...BASE_ENV, [k]: "  " }), k).toThrow(ConfigError);
     }
     expect(() => loadConfig({ ...BASE_ENV, AFFILIATE_THORNAME: "not a name" })).toThrow(ConfigError);
-    for (const badBps of ["0", "1", "19", "25", "31", "100", "1001"]) {
+    for (const badBps of ["0", "1", "19", "20", "25", "31", "100", "1001"]) {
       expect(() => loadConfig({ ...BASE_ENV, AFFILIATE_BPS: badBps }), badBps).toThrow(ConfigError);
     }
-    expect(loadConfig({ ...BASE_ENV, AFFILIATE_BPS: "20" }).affiliateBps).toBe(20);
     expect(loadConfig({ ...BASE_ENV, AFFILIATE_BPS: "30" }).affiliateBps).toBe(30);
+    expect(() => loadConfig({ ...BASE_ENV, MAX_DAILY_UNTAGGED_RUNE_1E8: "100000001" })).toThrow(ConfigError);
+    expect(loadConfig({ ...BASE_ENV, MAX_DAILY_UNTAGGED_RUNE_1E8: "50000000" }).maxDailyUntaggedRune1e8).toBe(50_000_000n);
     expect(loadConfig({ ...BASE_ENV, MIN_PICONEROS: undefined }).minPiconeros).toBe(50_000_000_000n);
     expect(() => loadConfig({ ...BASE_ENV, MIN_PICONEROS: "49999999999" })).toThrow(ConfigError);
     expect(() => loadConfig({ ...BASE_ENV, MIN_PICONEROS: "10000000000" })).toThrow(ConfigError);

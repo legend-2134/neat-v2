@@ -19,7 +19,15 @@ export interface MoneroIo {
   node(path: string, body: string): Promise<string>;
 }
 
-export interface Intent { network: "mainnet" | "stagenet"; kind: "thorchain" | "ptlc_lock"; destination: string; amount: string }
+export type Intent =
+  | { network: "mainnet" | "stagenet"; kind: "thorchain" | "ptlc_lock"; destination: string; amount: string }
+  | {
+      network: "mainnet" | "stagenet";
+      kind: "local_churn";
+      destination: string;
+      amount: string;
+      subaddress_index: number;
+    };
 
 /** Public data of a tx output (the signer reports the destination output of a PTLC lock). */
 export interface OutputPublic { tx_pubkey: string; index_in_tx: string; one_time_key: string; amount_xor: string; commitment: string; view_tag: number | null }
@@ -31,7 +39,7 @@ export interface RefundSweepResult extends SignedTx {
   alreadySpentOnChain?: boolean;
 }
 
-interface LwsOut { amount: string; public_key: string; index: number; global_index: number; rct: string; tx_pub_key: string; height: number; view_tag?: string }
+interface LwsOut { amount: string; public_key: string; index: number; global_index: number; rct: string; tx_pub_key: string; height: number; view_tag?: string; subaddress_index?: number }
 
 /** Greedy largest-first selection covering `amount` plus a fee margin. */
 export function selectInputs(outs: LwsOut[], amount: bigint, feeMargin: bigint): LwsOut[] {
@@ -53,6 +61,7 @@ function toSignerInput(o: LwsOut) {
     tx_pubkey: o.tx_pub_key, index_in_tx: String(o.index), one_time_key: o.public_key,
     commitment: o.rct.slice(0, 64), amount_xor: o.rct.slice(64), view_tag: o.view_tag ?? null,
     global_index: String(o.global_index), height: String(o.height),
+    ...(o.subaddress_index !== undefined && o.subaddress_index > 0 ? { subaddress_index: o.subaddress_index } : {}),
   };
 }
 
@@ -83,6 +92,79 @@ export async function sendXmr(opts: {
 
   opts.onSigned?.(signed);
   await broadcast(opts.io, signed, step);
+  return signed;
+}
+
+/**
+ * 1-hop local XMR self-transfer to a derived vault subaddress `(0, subaddressIndex >= 1)`
+ * with `is_key_image_spent` crash recovery: if a re-signed churn broadcast is rejected as a
+ * double spend after a reload, queries `is_key_image_spent` and returns `alreadySpentOnChain: true`
+ * if already confirmed on-chain so Leg 2 proceeds safely after 10 confirmations.
+ */
+export async function sendChurnXmr(opts: {
+  routeId: string;
+  network: "mainnet" | "stagenet";
+  subaddress: string;
+  subaddressIndex: number;
+  amountPiconeros: bigint;
+  sealedHex: string;
+  pin: string;
+  unspentRequest: string;
+  io: MoneroIo;
+  signer: SignerPort;
+  feeMargin?: bigint;
+  onStep?: (s: string) => void;
+  onSigned?: (signed: SignedTx) => void;
+}): Promise<RefundSweepResult> {
+  if (!Number.isInteger(opts.subaddressIndex) || opts.subaddressIndex < 1) {
+    throw new Error("local churn requires subaddress_index >= 1");
+  }
+  const step = opts.onStep ?? (() => {});
+  step("Fetching spendable outputs from your LWS for 1-hop local churn…");
+  const unspent = JSON.parse(await opts.io.lws("/get_unspent_outs", opts.unspentRequest));
+  const inputs = selectInputs(unspent.outputs ?? [], opts.amountPiconeros, opts.feeMargin ?? 100_000_000n).map(toSignerInput);
+
+  const { distribution, fee } = await opts.signer.requests();
+  step("Fetching output distribution from your node…");
+  const distResp = await opts.io.node("/json_rpc", distribution);
+  const id = `churn:${opts.routeId}:${opts.subaddressIndex}`;
+  const { get_outs_body } = await opts.signer.plan(id, JSON.stringify({ inputs, distribution: JSON.parse(distResp) }));
+
+  step("Fetching ring members (one sorted request)…");
+  const getOuts = await opts.io.node("/get_outs", get_outs_body);
+  const feeResp = await opts.io.node("/json_rpc", fee);
+
+  step("Signing 1-hop local XMR subaddress churn inside zero-network worker…");
+  const intent: Intent = {
+    network: opts.network,
+    kind: "local_churn",
+    destination: opts.subaddress,
+    amount: opts.amountPiconeros.toString(),
+    subaddress_index: opts.subaddressIndex,
+  };
+  const signed: SignedTx = JSON.parse(
+    await opts.signer.sign(id, {
+      get_outs_response: getOuts,
+      fee_estimate: feeResp,
+      sealed_hex: opts.sealedHex,
+      pin: opts.pin,
+      intent_json: JSON.stringify(intent),
+    }),
+  );
+  opts.onSigned?.(signed);
+
+  const sent = await postRawTx(opts.io, signed, step);
+  if (sent.status !== "OK" || sent.double_spend || sent.double_spend_seen || sent.not_relayed) {
+    if (isDoubleSpendRejection(sent) && signed.key_images.length > 0 && /^[0-9a-f]{64}$/i.test(signed.key_images[0])) {
+      step("Churn rejected as double spend; checking is_key_image_spent on your node…");
+      if (await isKeyImageSpentOnChain(opts.io, signed.key_images[0])) {
+        step("Key image already spent on-chain; 1-hop local churn already landed.");
+        return { ...signed, alreadySpentOnChain: true };
+      }
+      throw new Error(`node rejected churn tx: ${sent.reason || sent.status} (key image not yet spent on-chain)`);
+    }
+    throw new Error(`node rejected churn tx: ${sent.reason || sent.status}`);
+  }
   return signed;
 }
 

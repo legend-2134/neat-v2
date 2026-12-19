@@ -73,7 +73,7 @@ pub fn owned_output(rng: &mut ChaCha20Rng, keys: &MoneroKeys, amount: u64, globa
     let tx_secret = Scalar::from_bytes_mod_order_wide(&r);
     let height = distribution().height_of(global_index).unwrap();
     let output: TxOutput = l1::create_output(&tx_secret, &keys.spend_pub(), &keys.view_pub(), 1, amount, height);
-    OwnedInput { output, global_index }
+    OwnedInput { output, global_index, subaddress_index: None }
 }
 
 /// In-process monerod `/get_outs` that answers honestly unless `tamper` rewrites the reply.

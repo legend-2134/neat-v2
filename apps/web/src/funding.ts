@@ -1,3 +1,4 @@
+import { railName, type Rail } from "./shield";
 // Presentation only. No keys, transaction submission, persistence or background scheduling.
 const node = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const input = (id: string) => node<HTMLInputElement>(id);
@@ -266,6 +267,9 @@ export function mountFunding(changed: () => void, viewBook: () => void) {
   });
 }
 export interface PayoutLeg {
+  exitRail?: Rail;
+  churnConfs?: number;
+  routeGroup?: string;
   label: string;
   confirmations?: number;
   releaseAtUnix?: number;
@@ -292,6 +296,7 @@ export function setPayouts(legs: readonly PayoutLeg[]) {
   node("release-note").textContent = "";
   node("release-panel").hidden = !legs.length;
   if (!legs.length) return;
+  const groups = new Set<string>();
   const ticks = legs.map((leg, index) => {
     const card = document.createElement("section");
     card.dataset.leg = String(index + 1);
@@ -300,10 +305,32 @@ export function setPayouts(legs: readonly PayoutLeg[]) {
     const state = document.createElement("span");
     state.dataset.countdown = "";
     const line = document.createElement("span");
-    banner.append(line);
+    const group = leg.routeGroup ?? "current";
+    const churning = leg.churnConfs !== undefined && leg.churnConfs < 10;
+    if (leg.churnConfs !== undefined && !groups.has(group)) {
+      groups.add(group);
+      const milestone = document.createElement("div");
+      milestone.dataset.churn = churning ? "active" : "done";
+      milestone.textContent =
+        "Local XMR Churn (10 confs) · " + (churning ? leg.churnConfs + "/10" : "Confirmed");
+      body.append(milestone);
+      banner.append(milestone.cloneNode(true));
+    }
+    const row = document.createElement("span");
+    row.className = "banner-payout";
+    row.append(line);
+    if (leg.exitRail) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.dataset.exitRail = leg.exitRail;
+      badge.textContent = railName(leg.exitRail);
+      card.append(badge);
+      row.append(badge.cloneNode(true));
+    }
+    banner.append(row);
     const actions = document.createElement("div");
     actions.className = "leg-actions";
-    const confirmed = Number.isInteger(leg.confirmations) && (leg.confirmations ?? 0) >= 10;
+    const confirmed = !churning && Number.isInteger(leg.confirmations) && (leg.confirmations ?? 0) >= 10;
     for (const [name, caption, handler] of [
       ["release", leg.paused ? "Approve & Release" : "Release Now", leg.release],
       ["sweep", "Sweep Back to Vault", leg.sweep],
@@ -326,12 +353,14 @@ export function setPayouts(legs: readonly PayoutLeg[]) {
     return () => {
       const left = Math.ceil((leg.releaseAtUnix ?? 0) - Date.now() / 1000);
       const timer = left > 0 && !leg.manual ? (leg.auto ? "Releases in " : "Confirm in ") + time(left) : "";
-      const text = leg.paused
-        ? leg.status || "Paused: Review Quote"
-        : leg.status ||
-          (!confirmed
-            ? "Waiting for 10 XMR confs" + (timer ? " · " + timer : "")
-            : timer || "Ready to Release");
+      const text = churning
+        ? "Waiting for local churn"
+        : leg.paused
+          ? leg.status || "Paused: Review Quote"
+          : leg.status ||
+            (!confirmed
+              ? "Waiting for 10 XMR confs" + (timer ? " · " + timer : "")
+              : timer || "Ready to Release");
       if (state.textContent === text) return;
       state.textContent = text;
       line.textContent = leg.label + " · " + text;

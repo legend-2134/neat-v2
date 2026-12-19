@@ -34,6 +34,8 @@ pub struct InputJson {
     pub global_index: u64,
     #[serde(with = "dec_u64")]
     pub height: u64,
+    #[serde(default)]
+    pub subaddress_index: Option<u32>,
 }
 
 impl InputJson {
@@ -49,6 +51,7 @@ impl InputJson {
                 view_tag: self.view_tag,
             },
             global_index: self.global_index,
+            subaddress_index: self.subaddress_index,
         })
     }
 }
@@ -91,11 +94,14 @@ pub fn decoy_plan<R: RngCore + CryptoRng>(rng: &mut R, request_json: &str) -> Re
 #[serde(deny_unknown_fields)]
 struct IntentJson {
     network: String,
-    /// "thorchain" | "ptlc_lock"
+    /// "thorchain" | "ptlc_lock" | "local_churn"
     kind: String,
     destination: String,
     #[serde(with = "dec_u64")]
     amount: u64,
+    /// Required when kind == "local_churn" (account 0, minor >= 1).
+    #[serde(default)]
+    subaddress_index: Option<u32>,
     /// wallet2 priority 1..=4, default 2 (normal).
     #[serde(default)]
     fee_priority: Option<u8>,
@@ -183,6 +189,10 @@ pub fn build_and_sign_with_keys<R: RngCore + CryptoRng>(
         kind: match i.kind.as_str() {
             "thorchain" => PaymentKind::Thorchain,
             "ptlc_lock" => PaymentKind::PtlcLock,
+            "local_churn" => {
+                let idx = i.subaddress_index.ok_or_else(|| malformed("local_churn requires subaddress_index"))?;
+                PaymentKind::LocalChurn { subaddress_index: idx }
+            }
             other => return Err(malformed(format!("unknown kind {other:?}"))),
         },
         destination: i.destination,

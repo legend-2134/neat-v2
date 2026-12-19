@@ -2,7 +2,11 @@
 // Stores ONLY public route checkpoints (zero PINs, zero keys, zero secrets).
 // Every Private Route hops exclusively through native Monero (XMR) via the user's local
 // zero-network monero-oxide WASM XMR Vault — never ZEC or any transparent intermediate asset.
-// Fee tier: 20 bps per leg (0.40% total to neat), undercutting 1% custodial/transparent routers.
+//
+// Asymmetric Fee & Fingerprint Structure:
+//   - Leg 1 (Source -> XMR) & Standard Swap: affiliate=neat, affiliate_bps=30 (blends with normal 1-way XMR buyers)
+//   - Leg 2 (XMR -> SOL) & Vault Unlinked Exit: COMPLETELY UNTAGGED (no affiliate, 0 bps) + THORChain Streaming (1/0)
+//     OR disjoint P2P xmr-ptlc solver exit.
 
 import { ASSETS, validateAssetAddress, type AssetSymbol } from "./thor-assets";
 import {
@@ -10,24 +14,33 @@ import {
   type RelayRegistrationResponse,
   type VerifiedMemolessDeposit,
 } from "./relay-guard";
+import type { ExitPolicy, ExitRailKind } from "./exit-rail";
 
 export type RouteRailKind = "thorchain_xmr" | "otc_ptlc" | "unavailable";
 export type DelayPreset = "instant" | "short" | "medium" | "long" | "custom" | "park";
 export type ReleasePolicy = "confirm" | "auto";
 
-export const PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG = 20;
-export const PRIVATE_ROUTE_TOTAL_AFFILIATE_BPS = 40;
-export const PRIVATE_ROUTE_FEE_LABEL = "20 bps/leg (0.40% total)";
+/** Entry leg affiliate fee (30 bps, identical to normal 1-way SOL -> XMR swaps to prevent double-tagging). */
+export const PRIVATE_ROUTE_ENTRY_AFFILIATE_BPS = 30;
+/** Exit leg affiliate fee (0 bps / untagged — affiliate & bps omitted completely from THORChain memo). */
+export const PRIVATE_ROUTE_EXIT_AFFILIATE_BPS = 0;
+export const PRIVATE_ROUTE_FEE_LABEL = "0.30% Entry · 0% Untagged Exit";
 export const PRIVATE_ROUTE_WAITING_MESSAGE =
   "XMR-Only Private Route · THORChain XMR pool pending (HALTXMRCHAIN=1) & 0 live OTC makers";
+
+/** THORChain streaming swap parameters verified against live Liquify /thorchain/quote/swap (0/1/0 = optimal auto quantity at 1-block interval). */
+export const STREAMING_SWAP_INTERVAL = 1;
+export const STREAMING_SWAP_QUANTITY = 0;
 
 /** Minimum XMR per Leg 2 split enforced by neat-memoless-relay (0.05 XMR). */
 export const MIN_LEG_XMR_PICONEROS = 50_000_000_000n;
 /** Monero transaction fee safety margin per split leg (0.0001 XMR, matching sendXmr). */
 export const MONERO_FEE_BUFFER_PICONEROS = 100_000_000n;
+/** Monero transaction fee safety margin for optional 1-hop local XMR subaddress churn (0.0001 XMR). */
+export const CHURN_TX_FEE_BUFFER_PICONEROS = 100_000_000n;
 /** Conservative THORChain outbound dust / fee cushion (0.001 XMR) when live quote dust is absent. */
 export const DEFAULT_THOR_OUTBOUND_DUST_PICONEROS = 1_000_000_000n;
-/** Monero standard 10-block unlock maturity for both vault receipt and prior change outputs. */
+/** Monero standard 10-block unlock maturity for vault receipt, 1-hop churn, and prior change outputs. */
 export const REQUIRED_XMR_CONFIRMATIONS = 10;
 /** Minimum spacing between adjacent staggered multi-recipient payouts (25 minutes = 1500 seconds). */
 export const MIN_STAGGER_SPACING_SECS = 1500;
@@ -73,8 +86,16 @@ export interface RouteRecipientSplit {
   legId?: string;
   address: string;
   percent: number;
+  /** Exact share in basis points (`1..10000`, summing to `10_000` when uneven split jitter is enabled). */
+  shareBps?: number;
   amountUnits: string;
   amountXmrPiconeros?: string;
+  /** Assigned exit venue recorded in the route checkpoint (`"ptlc" | "thor"`). */
+  exitRail?: "ptlc" | "thor";
+  /** Detailed pluggable exit rail kind (`"ptlc-solver" | "thorchain-untagged"`). */
+  exitRailKind?: ExitRailKind;
+  /** Optional assigned verified OTC offer ID when exiting via `ptlc-solver`. */
+  solverOfferId?: string;
   releaseAtUnix?: number | null;
   manual?: boolean;
   paused?: boolean;
@@ -90,6 +111,7 @@ export type RouteStage =
   | "leg1_pending"
   | "leg1_sent"
   | "vault_confirmed"
+  | "churning"
   | "holding"
   | "leg2_sweeping"
   | "settled"
@@ -105,7 +127,26 @@ export interface RouteRecord {
   rail: RouteRailKind;
   railLabel: string;
   affiliate: string;
+  /** Entry leg affiliate bps (30 for tagged entry, 0 for unlinked vault exit). */
+  affiliateBpsEntry?: number;
+  /** Exit leg affiliate bps (always 0 for untagged exit). */
+  affiliateBpsExit?: number;
+  /** Legacy field preserved for backward compatibility with older persisted records. */
   affiliateBpsPerLeg: number;
+  /** True when created directly from the Vault Drawer ("Withdraw to SOL (Unlinked Exit)"). */
+  unlinkedVaultExit?: boolean;
+  exitPolicy?: ExitPolicy;
+  residualHoldPercent?: number;
+  residualHoldPiconeros?: string;
+  jitterEnabled?: boolean;
+  chunkSol?: number | null;
+  churnEnabled?: boolean;
+  churnSubaddressIndex?: number;
+  churnSubaddress?: string;
+  churnTxHash?: string;
+  churnKeyImage?: string;
+  churnConfs?: number;
+  churnConfirmed?: boolean;
   holdMinutes: number;
   holdUntilUnix: number;
   delayPreset?: DelayPreset;
@@ -164,6 +205,7 @@ export function routeVisualStep(stage: RouteStage): 0 | 1 | 2 | 3 {
     case "leg1_sent":
       return 1;
     case "vault_confirmed":
+    case "churning":
     case "holding":
       return 2;
     case "leg2_sweeping":
@@ -195,26 +237,167 @@ export function computeRecipientSplits(total: bigint, recipients: RouteRecipient
   return out;
 }
 
+/** Exact integer split of `total` across 1–4 recipients using basis points summing to 10,000. */
+export function computeSplitsFromBps(total: bigint, shareBps: readonly number[]): bigint[] {
+  if (shareBps.length < 1 || shareBps.length > 4) throw new Error("Private Route requires 1–4 recipients.");
+  const sumBps = shareBps.reduce((acc, b) => acc + b, 0);
+  if (sumBps !== 10_000 || shareBps.some((b) => !Number.isInteger(b) || b < 1)) {
+    throw new Error("Recipient basis points must be positive integers summing to 10,000.");
+  }
+  const out: bigint[] = [];
+  let allocated = 0n;
+  for (let i = 0; i < shareBps.length; i++) {
+    if (i === shareBps.length - 1) {
+      out.push(total - allocated);
+    } else {
+      const share = (total * BigInt(shareBps[i])) / 10_000n;
+      allocated += share;
+      out.push(share);
+    }
+  }
+  return out;
+}
+
 /**
- * Validates that EVERY individual split leg clears:
- *   `MIN_LEG_XMR_PICONEROS (0.05 XMR) + feeBufferPiconeros + outboundDustPiconeros`
- * so no split leg can ever get trapped in the vault below relay or THORChain dust limits.
+ * Computes residual XMR held back in the user's local vault (`0..15%`) and the remaining exitable XMR.
+ */
+export function computeResidualHold(
+  totalXmrPiconeros: bigint,
+  holdPercent: number,
+): { exitableXmr: bigint; residualXmr: bigint } {
+  if (!Number.isInteger(holdPercent) || holdPercent < 0 || holdPercent > 15) {
+    throw new Error("Residual XMR hold must be an integer percentage between 0 and 15.");
+  }
+  if (totalXmrPiconeros <= 0n) {
+    return { exitableXmr: 0n, residualXmr: 0n };
+  }
+  const residualXmr = (totalXmrPiconeros * BigInt(holdPercent)) / 100n;
+  return { exitableXmr: totalXmrPiconeros - residualXmr, residualXmr };
+}
+
+/**
+ * Samples a CSPRNG residual hold percentage in `[5, 15]` (rejection-sampled, zero modulo bias).
+ */
+export function sampleRandomHoldPercent(
+  getRandomValues: (arr: Uint32Array<ArrayBuffer>) => unknown = (a) => crypto.getRandomValues(a),
+): number {
+  return 5 + csprngUniformInt(11, getRandomValues);
+}
+
+/**
+ * Generates uneven split shares in basis points (10,000 total) from base whole percentages
+ * strictly via rejection-sampled CSPRNG, breaking round `50/50` / equal splits while preserving
+ * exact conservation and keeping every share >= 100 bps (1%).
+ */
+export function computeUnevenSplitBps(
+  basePercents: readonly number[],
+  getRandomValues: (arr: Uint32Array<ArrayBuffer>) => unknown = (a) => crypto.getRandomValues(a),
+): number[] {
+  const shares = basePercents.map((p) => p * 100);
+  if (shares.length < 2 || shares.reduce((a, b) => a + b, 0) !== 10_000) return shares;
+  const start = csprngUniformInt(shares.length, getRandomValues);
+  for (let k = 0; k < shares.length - 1; k++) {
+    const i = (start + k) % shares.length;
+    const j = (i + 1) % shares.length;
+    const maxShift = Math.max(10, Math.floor(Math.min(shares[i], shares[j]) * 0.25));
+    // Shift in 10-bps (0.1%) increments so the result stays crisp and non-round.
+    const steps = Math.max(1, Math.floor(maxShift / 10));
+    const delta = (1 + csprngUniformInt(steps, getRandomValues)) * 10;
+    if (shares[i] - delta >= 100) {
+      shares[i] -= delta;
+      shares[j] += delta;
+    }
+  }
+  return shares;
+}
+
+/**
+ * Floors each leg's SOL payout to a whole multiple of `chunkSol` (`5 | 10 | 25` SOL) and computes
+ * the exact XMR needed per leg plus leftover XMR retained safely in the user's local vault.
+ * Rate is expressed as exact rational `lamportsPerXmrNum / lamportsPerXmrDen` (no floats).
+ */
+export function applyRoundSolDenomination(
+  legXmrPiconeros: readonly bigint[],
+  lamportsPerXmrNum: bigint,
+  lamportsPerXmrDen: bigint,
+  chunkSol: number,
+): {
+  roundedLegXmr: bigint[];
+  roundedLegLamports: bigint[];
+  leftoverXmrPiconeros: bigint;
+} {
+  if (![5, 10, 25].includes(chunkSol)) throw new Error("Chunk size must be 5, 10, or 25 SOL.");
+  if (lamportsPerXmrNum <= 0n || lamportsPerXmrDen <= 0n) {
+    throw new Error("Exchange rate must be positive.");
+  }
+  const chunkLamports = BigInt(chunkSol) * 1_000_000_000n;
+  const roundedLegXmr: bigint[] = [];
+  const roundedLegLamports: bigint[] = [];
+  let leftover = 0n;
+  for (const xmr of legXmrPiconeros) {
+    const estLamports = (xmr * lamportsPerXmrNum) / lamportsPerXmrDen;
+    const flooredLamports = (estLamports / chunkLamports) * chunkLamports;
+    if (flooredLamports === 0n) {
+      roundedLegLamports.push(0n);
+      roundedLegXmr.push(0n);
+      leftover += xmr;
+    } else {
+      // Exact ceiling XMR needed to deliver `flooredLamports`, capped at `xmr`.
+      const neededXmr = (flooredLamports * lamportsPerXmrDen + lamportsPerXmrNum - 1n) / lamportsPerXmrNum;
+      const usedXmr = neededXmr <= xmr ? neededXmr : xmr;
+      roundedLegLamports.push(flooredLamports);
+      roundedLegXmr.push(usedXmr);
+      leftover += xmr - usedXmr;
+    }
+  }
+  return { roundedLegXmr, roundedLegLamports, leftoverXmrPiconeros: leftover };
+}
+
+/**
+ * Validates BEFORE Leg 1 starts that after deducting:
+ *   1. Residual XMR hold (`holdPercent`, 0..15%)
+ *   2. Optional 1-hop local XMR churn tx fee (`CHURN_TX_FEE_BUFFER_PICONEROS`)
+ * EVERY individual split leg clears:
+ *   `max(MIN_LEG_XMR_PICONEROS (0.05 XMR), solverMinXmrPiconeros) + feeBufferPiconeros + outboundDustPiconeros`
+ * so no split leg can ever get trapped in the vault.
  */
 export function validatePerLegMinimums(
   totalXmrPiconeros: bigint,
   recipients: RouteRecipientDraft[],
-  opts: { feeBufferPiconeros?: bigint; outboundDustPiconeros?: bigint } = {},
+  opts: {
+    holdPercent?: number;
+    churnEnabled?: boolean;
+    shareBps?: readonly number[];
+    feeBufferPiconeros?: bigint;
+    outboundDustPiconeros?: bigint;
+    solverMinXmrPiconeros?: bigint;
+  } = {},
 ): {
   ok: boolean;
   minRequiredPerLeg: bigint;
+  residualXmrPiconeros: bigint;
+  churnFeePiconeros: bigint;
+  exitableXmrPiconeros: bigint;
   legAmounts: bigint[];
   below: boolean[];
   error: string | null;
 } {
+  const holdPercent = opts.holdPercent ?? 0;
+  const churnFeePiconeros = opts.churnEnabled ? CHURN_TX_FEE_BUFFER_PICONEROS : 0n;
   const feeBuffer = opts.feeBufferPiconeros ?? MONERO_FEE_BUFFER_PICONEROS;
   const outboundDust = opts.outboundDustPiconeros ?? DEFAULT_THOR_OUTBOUND_DUST_PICONEROS;
-  const minRequiredPerLeg = MIN_LEG_XMR_PICONEROS + feeBuffer + outboundDust;
-  const legAmounts = computeRecipientSplits(totalXmrPiconeros, recipients);
+  const baseFloor =
+    opts.solverMinXmrPiconeros && opts.solverMinXmrPiconeros > MIN_LEG_XMR_PICONEROS
+      ? opts.solverMinXmrPiconeros
+      : MIN_LEG_XMR_PICONEROS;
+  const minRequiredPerLeg = baseFloor + feeBuffer + outboundDust;
+
+  const { exitableXmr, residualXmr } = computeResidualHold(totalXmrPiconeros, holdPercent);
+  const netAfterChurn = exitableXmr > churnFeePiconeros ? exitableXmr - churnFeePiconeros : 0n;
+  const legAmounts =
+    opts.shareBps && opts.shareBps.length === recipients.length
+      ? computeSplitsFromBps(netAfterChurn, opts.shareBps)
+      : computeRecipientSplits(netAfterChurn, recipients);
   const below = legAmounts.map((amt) => amt < minRequiredPerLeg);
   const failedIndices = below
     .map((isBelow, i) => (isBelow ? i + 1 : -1))
@@ -222,8 +405,17 @@ export function validatePerLegMinimums(
   const ok = failedIndices.length === 0;
   const error = ok
     ? null
-    : `Recipient ${failedIndices.join(", ")} below minimum (each split leg must clear 0.05 XMR + Monero fee buffer + THORChain outbound dust).`;
-  return { ok, minRequiredPerLeg, legAmounts, below, error };
+    : `Recipient ${failedIndices.join(", ")} below minimum after ${holdPercent}% hold${opts.churnEnabled ? " + 1-hop churn fee" : ""} (each leg must clear 0.05 XMR + Monero fee buffer + outbound dust).`;
+  return {
+    ok,
+    minRequiredPerLeg,
+    residualXmrPiconeros: residualXmr,
+    churnFeePiconeros,
+    exitableXmrPiconeros: netAfterChurn,
+    legAmounts,
+    below,
+    error,
+  };
 }
 
 /**
@@ -258,7 +450,6 @@ export function sampleDelaySchedule(
     const jitter = span > 0 ? csprngUniformInt(span + 1, getRandomValues) : 0;
     releaseAtUnix.push(lo + jitter);
   }
-  // Defense-in-depth postcondition for staggered payouts.
   if (plan.stagger && count > 1) {
     for (let i = 1; i < count; i++) {
       if (releaseAtUnix[i] - releaseAtUnix[i - 1] < MIN_STAGGER_SPACING_SECS) {
@@ -314,7 +505,7 @@ export function selectPrivateRail(opts: {
       label: "THORChain Native (XMR.XMR)",
       etaBase: "~15–25 min",
       availableNow: true,
-      note: "XMR-only 2-leg route via your local zero-network WASM XMR Vault: 20 bps/leg (0.40% total to neat).",
+      note: "XMR-only 2-leg route via your local zero-network WASM XMR Vault: 0.30% Entry · 0% Untagged Exit.",
     };
   }
   if (opts.liveOtcOfferCount > 0) {
@@ -352,9 +543,9 @@ export interface StorageLike {
 const inProcessLegLocks = new Set<string>();
 
 /**
- * Cross-tab exclusive lock wrapping any Leg 2 release/broadcast (`neat-leg2-<legId>`).
+ * Cross-tab exclusive lock wrapping any Leg 2 release or 1-hop churn (`neat-leg2-<legId>`).
  * Uses `navigator.locks.request(..., { ifAvailable: true })` when available, backed by an
- * atomic storage lease + in-process mutex so two open tabs or concurrent ticks can NEVER double-fire a leg.
+ * atomic storage lease + in-process mutex so two open tabs or concurrent ticks can NEVER double-fire.
  */
 export async function acquireLegExecutionLock<T>(
   legId: string,
@@ -404,7 +595,6 @@ export async function acquireLegExecutionLock<T>(
         }
         const token = JSON.stringify({ owner, expiresAt: now + ttlMs });
         storage.setItem(leaseKey, token);
-        // Verify ownership immediately after write to detect same-tick race.
         if (storage.getItem(leaseKey) !== token) {
           return { acquired: false };
         }
@@ -474,6 +664,131 @@ export function evaluateAutoSlippageGuard(opts: {
   return { allowed: true };
 }
 
+export type LocalChurnOutcome =
+  | { status: "not_enabled" }
+  | { status: "waiting_leg1_confirmations"; confirmations: number }
+  | { status: "waiting_churn_confirmations"; txHash: string; confirmations: number }
+  | { status: "churn_broadcast"; txHash: string; subaddress: string; subaddressIndex: number; recoveredFromSpentKeyImage?: boolean }
+  | { status: "churn_confirmed"; txHash: string; confirmations: number }
+  | { status: "locked_by_other_tab" };
+
+export interface ExecuteLocalChurnOptions {
+  routeId: string;
+  storage: StorageLike;
+  locks?: LockManagerLike | null;
+  nowUnix?: () => number;
+  /** Checks vault UTXO confirmations from Leg 1 (must be >= 10 before churning). */
+  getVaultConfirmations: () => Promise<number>;
+  /** Checks confirmations on an already-broadcast churn tx hash. */
+  getTxConfirmations: (txHash: string) => Promise<number>;
+  /** Allocates the next fresh account-0 subaddress `(0, index >= 1)` from the WASM vault + journal. */
+  allocateSubaddress: () => { index: number; address: string };
+  /** Builds, signs (in zero-network WASM worker), journals, and broadcasts the 1-hop churn tx with `is_key_image_spent` recovery. */
+  signAndBroadcastChurn: (args: {
+    subaddress: string;
+    subaddressIndex: number;
+    amountPiconeros: bigint;
+  }) => Promise<{ tx_hash: string; key_images: string[]; alreadySpentOnChain?: boolean }>;
+  /** Optional callback to re-sample per-leg release timestamps starting from churn confirmation time. */
+  onChurnConfirmedSchedule?: (rec: RouteRecord, confirmedUnix: number) => void;
+}
+
+/**
+ * 1-Hop Local XMR Subaddress Churn state machine:
+ *   1. Waits for Leg 1 vault receipt to reach `>= 10` Monero confirmations.
+ *   2. Under cross-tab lock `neat-leg2-churn-<routeId>`, allocates a fresh deterministic account-0
+ *      subaddress `(0, index >= 1)`, signs & broadcasts a local self-transfer inside the zero-network
+ *      WASM worker (with `is_key_image_spent` crash recovery), and persists `churnTxHash`.
+ *   3. Polls `churnTxHash` until `>= 10` Monero confirmations before unlocking Leg 2 release timing.
+ */
+export async function executeLocalChurn(opts: ExecuteLocalChurnOptions): Promise<LocalChurnOutcome> {
+  const loadRec = () => loadRoutes(opts.storage).find((r) => r.id === opts.routeId);
+  const initial = loadRec();
+  if (!initial) throw new Error(`Private route ${opts.routeId} not found.`);
+  if (!initial.churnEnabled) return { status: "not_enabled" };
+  if (initial.churnConfirmed && initial.churnTxHash) {
+    return { status: "churn_confirmed", txHash: initial.churnTxHash, confirmations: initial.churnConfs ?? REQUIRED_XMR_CONFIRMATIONS };
+  }
+
+  // If churn tx already broadcast (or recovered after reload), poll its confirmations directly.
+  if (initial.churnTxHash) {
+    const confs = await opts.getTxConfirmations(initial.churnTxHash);
+    initial.churnConfs = confs;
+    if (confs >= REQUIRED_XMR_CONFIRMATIONS) {
+      initial.churnConfirmed = true;
+      const nowSec = (opts.nowUnix ?? (() => Math.floor(Date.now() / 1000)))();
+      opts.onChurnConfirmedSchedule?.(initial, nowSec);
+      initial.stage = initial.holdUntilUnix > nowSec || initial.delayPreset === "park" ? "holding" : "vault_confirmed";
+      upsertRoute(opts.storage, initial);
+      return { status: "churn_confirmed", txHash: initial.churnTxHash, confirmations: confs };
+    }
+    initial.stage = "churning";
+    upsertRoute(opts.storage, initial);
+    return { status: "waiting_churn_confirmations", txHash: initial.churnTxHash, confirmations: confs };
+  }
+
+  const leg1Confs = await opts.getVaultConfirmations();
+  if (leg1Confs < REQUIRED_XMR_CONFIRMATIONS) {
+    return { status: "waiting_leg1_confirmations", confirmations: leg1Confs };
+  }
+
+  const locked = await acquireLegExecutionLock(
+    `churn-${opts.routeId}`,
+    async (): Promise<LocalChurnOutcome> => {
+      const rec = loadRec();
+      if (!rec) throw new Error(`Private route ${opts.routeId} disappeared.`);
+      if (rec.churnTxHash) {
+        const confs = await opts.getTxConfirmations(rec.churnTxHash);
+        rec.churnConfs = confs;
+        upsertRoute(opts.storage, rec);
+        return confs >= REQUIRED_XMR_CONFIRMATIONS
+          ? { status: "churn_confirmed", txHash: rec.churnTxHash, confirmations: confs }
+          : { status: "waiting_churn_confirmations", txHash: rec.churnTxHash, confirmations: confs };
+      }
+
+      const sub =
+        rec.churnSubaddress && rec.churnSubaddressIndex
+          ? { index: rec.churnSubaddressIndex, address: rec.churnSubaddress }
+          : opts.allocateSubaddress();
+      if (sub.index < 1) throw new Error("Local churn subaddress index must be >= 1.");
+
+      const totalExitXmr = rec.recipients.reduce((s, r) => s + BigInt(r.amountXmrPiconeros ?? "0"), 0n);
+      const churnAmount =
+        totalExitXmr > 0n
+          ? totalExitXmr + BigInt(rec.recipients.length) * MONERO_FEE_BUFFER_PICONEROS
+          : BigInt(rec.vaultConfirmedPiconeros ?? rec.expectedXmrPiconeros ?? "0") - CHURN_TX_FEE_BUFFER_PICONEROS;
+      if (churnAmount <= 0n) throw new Error("Insufficient confirmed XMR balance for 1-hop local churn.");
+
+      rec.churnSubaddressIndex = sub.index;
+      rec.churnSubaddress = sub.address;
+      rec.stage = "churning";
+      rec.churnConfs = 0;
+      upsertRoute(opts.storage, rec);
+
+      const signed = await opts.signAndBroadcastChurn({
+        subaddress: sub.address,
+        subaddressIndex: sub.index,
+        amountPiconeros: churnAmount,
+      });
+      rec.churnTxHash = signed.tx_hash;
+      rec.churnKeyImage = signed.key_images[0];
+      rec.churnConfs = signed.alreadySpentOnChain ? 1 : 0;
+      upsertRoute(opts.storage, rec);
+      return {
+        status: "churn_broadcast",
+        txHash: signed.tx_hash,
+        subaddress: sub.address,
+        subaddressIndex: sub.index,
+        recoveredFromSpentKeyImage: signed.alreadySpentOnChain,
+      };
+    },
+    { locks: opts.locks, storage: opts.storage },
+  );
+
+  if (!locked.acquired) return { status: "locked_by_other_tab" };
+  return locked.result!;
+}
+
 export interface LiveLeg2Quote {
   slippageBps: number;
   expectedOut1e8: bigint;
@@ -483,11 +798,12 @@ export type DeferredLeg2Outcome =
   | { status: "already_done" }
   | { status: "blocked_unverified_backup" }
   | { status: "awaiting_confirm" }
+  | { status: "waiting_churn"; churnConfirmations: number }
   | { status: "waiting_timer"; remainingSecs: number }
   | { status: "waiting_confirmations"; confirmations: number; priorChangeConfirmations?: number }
   | { status: "locked_by_other_tab" }
   | { status: "paused_review_quote"; reason: string }
-  | { status: "broadcast"; txHash: string; verified: VerifiedMemolessDeposit };
+  | { status: "broadcast"; txHash: string; rail: ExitRailKind; verified?: VerifiedMemolessDeposit };
 
 export interface ExecuteDeferredLeg2Options {
   routeId: string;
@@ -506,12 +822,14 @@ export interface ExecuteDeferredLeg2Options {
   maxRateDeviationBps?: number;
   /** Checks current vault UTXO confirmations (must be >= 10 before quoting/signing). */
   getVaultConfirmations: () => Promise<number>;
-  /** Checks prior leg's Monero change output confirmations (must be >= 10 when legIndex > 0). */
+  /** Checks prior leg's Monero change output (or 1-hop churn tx) confirmations (must be >= 10). */
   getTxConfirmations: (txHash: string) => Promise<number>;
-  /** Fetches a live Leg 2 quote ONLY after timer + 10-conf gates pass. */
+  /** Fetches a live Leg 2 quote ONLY after churn + timer + 10-conf gates pass. */
   fetchLiveLeg2Quote: (leg: RouteRecipientSplit, amountPiconeros: bigint) => Promise<LiveLeg2Quote>;
-  /** Registers a Memoless reference with apps/memoless-relay ONLY after quote/slippage passes. */
+  /** Registers an UNTAGGED Memoless streaming reference (affiliate_bps=0, interval=1, qty=0) with apps/memoless-relay. */
   registerMemoless: (leg: RouteRecipientSplit, amountPiconeros: bigint) => Promise<RelayRegistrationResponse>;
+  /** Optional pluggable PTLC solver exit handler when leg.exitRailKind === "ptlc-solver". */
+  executePtlcSolverExit?: (leg: RouteRecipientSplit, amountPiconeros: bigint) => Promise<{ tx_hash: string }>;
   /** Dual-THORNode endpoints + fetch for independent zero-trust verification. */
   thorNodes?: readonly string[];
   fetchImpl?: typeof fetch;
@@ -524,11 +842,14 @@ export interface ExecuteDeferredLeg2Options {
 /**
  * Deferred, zero-trust, cross-tab-locked Leg 2 execution engine.
  * Guarantees:
- *   1. ZERO quote/relay/WASM calls before `nowUnix >= leg.releaseAtUnix` (unless explicit `manualOverride`).
- *   2. ZERO quote/relay/WASM calls before BOTH vault receipt AND prior leg change output have `>= 10` Monero confs.
- *   3. Cross-tab lock (`neat-leg2-<legId>`) prevents duplicate firing across open tabs.
- *   4. Auto-release checks live quote slippage & reference-rate deviation; halts to `Paused: Review Quote` if exceeded.
- *   5. Independent dual-THORNode consensus verification (`verifyMemolessRegistrationZeroTrust`) hard-aborts before WASM signing on any relay hijack.
+ *   1. If 1-hop local churn is enabled, ZERO Leg 2 quote/relay/WASM calls until churn tx reaches `>= 10` confs.
+ *   2. ZERO quote/relay/WASM calls before `nowUnix >= leg.releaseAtUnix` (unless explicit `manualOverride`).
+ *   3. ZERO quote/relay/WASM calls before BOTH vault receipt AND prior leg change output have `>= 10` Monero confs.
+ *   4. Cross-tab lock (`neat-leg2-<legId>`) prevents duplicate firing across open tabs.
+ *   5. Auto-release checks live quote slippage & reference-rate deviation; halts to `Paused: Review Quote` if exceeded.
+ *   6. For THORChain Streaming exits: independent dual-THORNode consensus verification (`requireUntagged: true`,
+ *      `expectedStreamingInterval: 1`) hard-aborts with ZERO WASM calls if a compromised relay injects `:neat:30`
+ *      or swaps addresses/amounts!
  */
 export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Promise<DeferredLeg2Outcome> {
   const nowSec = (opts.nowUnix ?? (() => Math.floor(Date.now() / 1000)))();
@@ -543,6 +864,21 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
   }
   if (initialLeg.status === "broadcast" || initialLeg.status === "settled" || initialLeg.status === "cancelled") {
     return { status: "already_done" };
+  }
+
+  // Gate 0: 1-Hop Local XMR Churn maturity (>= 10 confirmations on churn tx before ANY Leg 2 activity).
+  if (initialRec.churnEnabled && !initialRec.churnConfirmed) {
+    if (!initialRec.churnTxHash) {
+      return { status: "waiting_churn", churnConfirmations: 0 };
+    }
+    const churnConfs = await opts.getTxConfirmations(initialRec.churnTxHash);
+    initialRec.churnConfs = churnConfs;
+    if (churnConfs < REQUIRED_XMR_CONFIRMATIONS) {
+      upsertRoute(opts.storage, initialRec);
+      return { status: "waiting_churn", churnConfirmations: churnConfs };
+    }
+    initialRec.churnConfirmed = true;
+    upsertRoute(opts.storage, initialRec);
   }
 
   // Gate A: Release policy & countdown timer (deferred execution ONLY — zero early quote/relay/WASM calls).
@@ -579,7 +915,6 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
   const locked = await acquireLegExecutionLock(
     legId,
     async (): Promise<DeferredLeg2Outcome> => {
-      // Re-read fresh checkpoint inside lock to guarantee idempotency across tab races.
       const rec = loadRec();
       if (!rec) throw new Error(`Private route ${opts.routeId} disappeared.`);
       const leg = rec.recipients[opts.legIndex];
@@ -592,6 +927,27 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
         throw new Error(`Leg ${opts.legIndex + 1} amount (${amountPiconeros}) is below the 0.05 XMR dust floor.`);
       }
 
+      const exitRailKind: ExitRailKind =
+        leg.exitRailKind ?? (leg.exitRail === "ptlc" ? "ptlc-solver" : "thorchain-untagged");
+
+      // Pluggable ExitRail Path 1: Disjoint xmr-ptlc Solver Exit
+      if (exitRailKind === "ptlc-solver") {
+        if (!opts.executePtlcSolverExit) {
+          throw new Error("PTLC solver exit executor not configured.");
+        }
+        const res = await opts.executePtlcSolverExit(leg, amountPiconeros);
+        leg.xmrTxHash = res.tx_hash;
+        leg.status = "broadcast";
+        leg.paused = false;
+        leg.note = undefined;
+        rec.stage = rec.recipients.every((r) => r.status === "broadcast" || r.status === "settled" || r.status === "cancelled")
+          ? "settled"
+          : "leg2_sweeping";
+        upsertRoute(opts.storage, rec);
+        return { status: "broadcast", txHash: res.tx_hash, rail: "ptlc-solver" };
+      }
+
+      // Pluggable ExitRail Path 2: Untagged THORChain Streaming Exit
       // Gate C: Deferred live quote + slippage ceiling (only in unattended auto-release mode).
       const liveQuote = await opts.fetchLiveLeg2Quote(leg, amountPiconeros);
       if (!opts.manualOverride) {
@@ -612,7 +968,8 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
         }
       }
 
-      // Gate D: Register with memoless-relay, then INDEPENDENTLY verify via dual THORNodes before WASM signing.
+      // Gate D: Register UNTAGGED streaming swap with memoless-relay, then INDEPENDENTLY verify via dual THORNodes
+      // asserting ZERO affiliate/bps tags (blocks any relay fingerprint injection) + streaming interval before WASM signing.
       const reg = await opts.registerMemoless(leg, amountPiconeros);
       const verified = await verifyMemolessRegistrationZeroTrust({
         relay: reg,
@@ -620,8 +977,8 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
         expectedDestination: leg.address,
         expectedRefundAddress: opts.refundAddress,
         intendedPiconeros: amountPiconeros,
-        expectedAffiliate: rec.affiliate || undefined,
-        expectedAffiliateBps: rec.affiliate ? rec.affiliateBpsPerLeg : undefined,
+        requireUntagged: true,
+        expectedStreamingInterval: STREAMING_SWAP_INTERVAL,
         thorNodes: opts.thorNodes,
         fetchImpl: opts.fetchImpl,
       });
@@ -647,7 +1004,7 @@ export async function executeDeferredLeg2(opts: ExecuteDeferredLeg2Options): Pro
         rec.stage = "leg2_sweeping";
       }
       upsertRoute(opts.storage, rec);
-      return { status: "broadcast", txHash: signed.tx_hash, verified };
+      return { status: "broadcast", txHash: signed.tx_hash, rail: "thorchain-untagged", verified };
     },
     { locks: opts.locks, storage: opts.storage },
   );
@@ -694,10 +1051,12 @@ export function formatRouteEntryLabel(r: RouteRecord): string {
     leg1_pending: "Leg 1 pending",
     leg1_sent: "Leg 1 confirming",
     vault_confirmed: "Vault confirmed",
+    churning: "1-Hop XMR churn",
     holding: "Hold delay",
     leg2_sweeping: "Leg 2 sweeping",
     settled: "Settled",
     failed: "Failed",
   };
-  return `${r.amountDisplay} ${r.source} → XMR → ${r.target} (${r.recipients.length} dest) · ${stageText[r.stage]} · ${ASSETS[r.source].symbol}`;
+  const prefix = r.unlinkedVaultExit ? "Vault Exit" : `${r.amountDisplay} ${r.source}`;
+  return `${prefix} → XMR → ${r.target} (${r.recipients.length} dest) · ${stageText[r.stage]}`;
 }

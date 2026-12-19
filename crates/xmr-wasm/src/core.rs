@@ -77,6 +77,14 @@ impl VaultState {
         Ok(self.vault.address(network(net)?).to_base58())
     }
 
+    pub fn subaddress(&self, net: &str, major: u32, minor: u32) -> R<String> {
+        Ok(self.vault.subaddress(network(net)?, major, minor).to_base58())
+    }
+
+    pub fn next_subaddress_index(&self) -> u32 {
+        self.journal.next_subaddress_index()
+    }
+
     pub fn export_recovery(&self) -> String {
         self.vault.export_recovery_hex().to_string()
     }
@@ -132,6 +140,7 @@ impl VaultState {
             .map(|en| match en {
                 Entry::Memoless(m) => serde_json::to_value(m).unwrap_or(Value::Null),
                 Entry::Ptlc(p) => ptlc_public_json(p),
+                Entry::Churn(c) => serde_json::to_value(c).unwrap_or(Value::Null),
             })
             .collect();
         Value::Array(v).to_string()

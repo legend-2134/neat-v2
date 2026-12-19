@@ -26,7 +26,8 @@ THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api,https://re
 THOR_CHAIN_ID = "thorchain-1"
 RATE_LIMIT_MAX = "5"
 RATE_LIMIT_WINDOW_SECONDS = "600"
-MAX_DAILY_RUNE_1E8 = "200000000"            # 2.0 RUNE
+MAX_DAILY_RUNE_1E8 = "100000000"            # 1.0 RUNE/day hard spend ceiling
+MAX_DAILY_UNTAGGED_RUNE_1E8 = "100000000"   # <= 1.0 RUNE/day cap for untagged exits
 MEMOLESS_DEPOSIT_RUNE_1E8 = "0"             # MsgDeposit coin (1e8 RUNE). Upstream charges MemolessTxnCost separately;
                                             # flip to "1" instantly if live CheckTx rejects empty coins.
 NATIVE_FEE_1E8_FALLBACK = "2000000"         # 0.02 RUNE; max(this, /thorchain/network native_tx_fee_rune)

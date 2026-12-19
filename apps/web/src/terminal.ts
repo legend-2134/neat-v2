@@ -1,3 +1,4 @@
+import * as shield from "./shield";
 import * as funding from "./funding";
 import { formatUnits, parseUnits } from "./amounts";
 
@@ -61,7 +62,7 @@ let sol = "";
 let reset = () => {};
 let onTabChange: (name: string) => void = () => {};
 let onDraftChange: () => void = () => {};
-let onReviewHandler: ((draft: ReturnType<typeof routeDraft>) => void) | null = null;
+let onReviewHandler: ((draft: ReturnType<typeof routeDraft>, standard: boolean) => void) | null = null;
 let onSendReviewHandler: ((req: { to: string; amount: string; sweep: boolean }) => void) | null = null;
 export function selectTab(name: string) {
   for (const tab of all('[role="tab"]')) {
@@ -133,7 +134,11 @@ export function setAccount(pubkey: string, balance?: string) {
   drawTokens();
 }
 export function setVault(exists: boolean, addr = "") {
-  if (address !== addr) funding.setBackupVault(addr);
+  if (address !== addr) {
+    funding.setBackupVault(addr);
+    shield.resetWithdrawal();
+    shield.setWithdrawBalance(undefined);
+  }
   address = addr;
   unlocked = !!addr;
   el("vault-state").textContent = unlocked ? "Unlocked" : exists ? "Locked" : "New";
@@ -151,6 +156,7 @@ export function setVault(exists: boolean, addr = "") {
 }
 export function setBalance(token: Token, value?: string) {
   balances[token] = value;
+  if (token === "XMR") shield.setWithdrawBalance(value);
   if (token === "XMR" && unlocked) setVault(true, address);
   else if (token === "SOL" && sol) setAccount(sol, value);
   else drawTokens();
@@ -186,21 +192,28 @@ export function setRoutes(
   funding.setPayouts(entries.length ? legs : []);
   activeStep = step;
   el("route-steps").hidden = !step;
-  Array.from(el("route-steps").children).forEach((li, i) =>
-    li.setAttribute("data-state", i + 1 < step ? "done" : i + 1 === step ? "active" : ""),
+  const churn =
+    legs.find((l) => l.churnConfs !== undefined && l.churnConfs < 10) ??
+    legs.find((l) => l.churnConfs !== undefined);
+  const churning = !!churn && churn.churnConfs! < 10 && step >= 2;
+  el("churn-step").hidden = !churn;
+  const visibleStep = churning ? 3 : step === 3 && churn ? 4 : step;
+  Array.from(el("route-steps").querySelectorAll("li:not([hidden])")).forEach((li, i) =>
+    li.setAttribute("data-state", i + 1 < visibleStep ? "done" : i + 1 === visibleStep ? "active" : ""),
   );
   el("review").hidden = !!step;
   for (const node of el("route-card").querySelectorAll<HTMLInputElement>("input,button"))
     node.disabled = !!step;
+  shield.lockShield(!!step);
   button("view-otc").disabled = false;
   button("backup-check").disabled = !!step || funding.backupVerified();
   funding.refreshTiming();
   setPending(pending);
 }
-export function setPreview(rail: string, eta: string, bps: number, feeLabel?: string) {
+export function setPreview(rail: string, eta: string, entry?: shield.Rail) {
   el("rail").textContent = rail;
   el("eta").textContent = eta;
-  el("bps").textContent = feeLabel ?? (bps / 100).toFixed(2) + "%";
+  shield.setEntry(entry);
 }
 function picker(slot: Slot) {
   const swap = slot === "pay" || slot === "receive";
@@ -303,12 +316,12 @@ function review() {
     el<HTMLDetailsElement>("timing").open = true;
     return;
   }
-  onReviewHandler?.(routeDraft());
+  onReviewHandler?.(routeDraft(), false);
 }
 export interface MountHooks {
   onTabChange?: (name: string) => void;
   onDraftChange?: () => void;
-  onReview?: (draft: ReturnType<typeof routeDraft>) => void;
+  onReview?: (draft: ReturnType<typeof routeDraft>, standard: boolean) => void;
   onSendReview?: (req: { to: string; amount: string; sweep: boolean }) => void;
 }
 export function mount(onReset: () => void, exists: boolean, hooks: MountHooks = {}) {
@@ -317,8 +330,10 @@ export function mount(onReset: () => void, exists: boolean, hooks: MountHooks = 
   onDraftChange = () => {
     funding.setLegMinimums([]);
     funding.refreshTiming();
+    shield.updateShield(routeDraft());
     hooks.onDraftChange?.();
   };
+  shield.mountShield(() => onReviewHandler?.(routeDraft(), true));
   funding.mountFunding(onDraftChange, () => selectTab("book"));
   onReviewHandler = hooks.onReview ?? null;
   onSendReviewHandler = hooks.onSendReview ?? null;

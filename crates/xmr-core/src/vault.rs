@@ -210,6 +210,11 @@ impl HotVault {
         self.keys().address(network)
     }
 
+    /// Deterministic Monero subaddress for `(major, minor)` (`(0, 0)` = primary address).
+    pub fn subaddress(&self, network: Network, major: u32, minor: u32) -> crate::monero::ParsedAddress {
+        self.keys().subaddress(network, major, minor)
+    }
+
     pub fn seal<R: RngCore + CryptoRng>(
         &self,
         creds: &VaultCredentials<'_>,

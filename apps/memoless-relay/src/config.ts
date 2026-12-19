@@ -9,12 +9,14 @@ export const DEFAULT_THORNODE_BASES = [
   "https://rest.cosmos.directory/thorchain",
 ];
 
-/** Server-side allowlist of affiliate fee tiers: 20 bps (Private Route leg) or 30 bps (Standard Swap). */
-export const ALLOWED_AFFILIATE_BPS = [20, 30] as const;
+/** Server-side allowlist of affiliate fee tiers: 0 bps (Untagged Exit) or 30 bps (Standard Swap). */
+export const ALLOWED_AFFILIATE_BPS = [0, 30] as const;
 export type AllowedAffiliateBps = (typeof ALLOWED_AFFILIATE_BPS)[number];
 
 /** Minimum XMR amount (0.05 XMR = 50,000,000,000 piconeros) so dust requests cannot bleed the relay's RUNE. */
 export const MIN_XMR_PICONEROS = 50_000_000_000n;
+/** Hard ceiling on daily RUNE budget for untagged exits (1.0 RUNE = 100,000,000 1e8). */
+export const MAX_UNTAGGED_DAILY_RUNE_CAP_1E8 = 100_000_000n;
 
 export function isAllowedAffiliateBps(n: number): n is AllowedAffiliateBps {
   return (ALLOWED_AFFILIATE_BPS as readonly number[]).includes(n);
@@ -38,6 +40,7 @@ export interface Env {
   RATE_LIMIT_MAX?: string;
   RATE_LIMIT_WINDOW_SECONDS?: string;
   MAX_DAILY_RUNE_1E8?: string;
+  MAX_DAILY_UNTAGGED_RUNE_1E8?: string;
   MEMOLESS_DEPOSIT_RUNE_1E8?: string;
   NATIVE_FEE_1E8_FALLBACK?: string;
   MEMOLESS_COST_MULTIPLIER_BPS?: string;
@@ -68,6 +71,7 @@ export interface Config {
   rateLimitMax: number;
   rateLimitWindowMs: number;
   maxDailyRune1e8: bigint;
+  maxDailyUntaggedRune1e8: bigint;
   deposit1e8: bigint;
   nativeFeeFallback1e8: bigint;
   memolessCostMultiplierBps: bigint;
@@ -136,8 +140,8 @@ export function loadConfig(env: Env): Config {
   if (!isValidThorName(affiliate)) throw new ConfigError("AFFILIATE_THORNAME is not a valid THORName");
   required(env, "AFFILIATE_BPS");
   const affiliateBps = small(env, "AFFILIATE_BPS", 30, 1, 1000);
-  if (!isAllowedAffiliateBps(affiliateBps)) {
-    throw new ConfigError("AFFILIATE_BPS must be 20 (Private Route) or 30 (Standard Swap)");
+  if (affiliateBps !== 30) {
+    throw new ConfigError("AFFILIATE_BPS must be 30 (Standard Swap; untagged exits use 0 per request)");
   }
 
   const corsOrigins = list(required(env, "CORS_ALLOWED_ORIGINS"));
@@ -165,6 +169,16 @@ export function loadConfig(env: Env): Config {
   const maxPiconeros = uint(env, "MAX_PICONEROS", 100_000_000_000_000n, MIN_XMR_PICONEROS, 0xffffffffffffffffn);
   if (minPiconeros > maxPiconeros) throw new ConfigError("MIN_PICONEROS > MAX_PICONEROS");
 
+  const maxDailyRune1e8 = uint(env, "MAX_DAILY_RUNE_1E8", 100_000_000n, 0n);
+  const rawUntaggedCap = uint(
+    env,
+    "MAX_DAILY_UNTAGGED_RUNE_1E8",
+    maxDailyRune1e8 < MAX_UNTAGGED_DAILY_RUNE_CAP_1E8 ? maxDailyRune1e8 : MAX_UNTAGGED_DAILY_RUNE_CAP_1E8,
+    0n,
+    MAX_UNTAGGED_DAILY_RUNE_CAP_1E8,
+  );
+  const maxDailyUntaggedRune1e8 = rawUntaggedCap < maxDailyRune1e8 ? rawUntaggedCap : maxDailyRune1e8;
+
   return {
     mode,
     mnemonic: required(env, "RELAY_MNEMONIC"),
@@ -181,7 +195,8 @@ export function loadConfig(env: Env): Config {
     gasLimit: uint(env, "THOR_GAS_LIMIT", 600_000_000n, 1n),
     rateLimitMax: small(env, "RATE_LIMIT_MAX", 5, 1, 10_000),
     rateLimitWindowMs: small(env, "RATE_LIMIT_WINDOW_SECONDS", 600, 1, 86_400) * 1000,
-    maxDailyRune1e8: uint(env, "MAX_DAILY_RUNE_1E8", 200_000_000n, 0n),
+    maxDailyRune1e8,
+    maxDailyUntaggedRune1e8,
     deposit1e8: uint(env, "MEMOLESS_DEPOSIT_RUNE_1E8", 0n, 0n),
     nativeFeeFallback1e8: uint(env, "NATIVE_FEE_1E8_FALLBACK", 2_000_000n, 0n),
     memolessCostMultiplierBps: uint(env, "MEMOLESS_COST_MULTIPLIER_BPS", 40_000n, 10_000n),

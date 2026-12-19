@@ -53,6 +53,21 @@ pub struct MemolessEntry {
     pub status: SwapStatus,
 }
 
+/// A local 1-hop XMR subaddress churn transaction recorded before broadcast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChurnEntry {
+    pub route_id: String,
+    pub subaddress_major: u32,
+    pub subaddress_minor: u32,
+    pub subaddress: String,
+    #[serde(default)]
+    pub churn_tx_hash: String,
+    #[serde(default)]
+    pub key_image: String,
+    pub amount_piconeros: u64,
+    pub status: SwapStatus,
+}
+
 /// An `xmr-ptlc` swap: this party's key shares and the escrow coordinates.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtlcEntry {
@@ -225,6 +240,7 @@ impl PtlcEntry {
 pub enum Entry {
     Memoless(MemolessEntry),
     Ptlc(PtlcEntry),
+    Churn(ChurnEntry),
 }
 
 impl Entry {
@@ -233,6 +249,7 @@ impl Entry {
         match self {
             Entry::Memoless(m) => format!("thor:{}", m.registration_hash),
             Entry::Ptlc(p) => format!("ptlc:{}", hex::encode(p.swap_id)),
+            Entry::Churn(c) => format!("churn:{}", c.route_id),
         }
     }
 }
@@ -261,12 +278,26 @@ impl Journal {
         self.entries.iter().find(|e| e.id() == id)
     }
 
+    /// Next unused account-0 subaddress minor index (`>= 1`) across all journaled churns.
+    pub fn next_subaddress_index(&self) -> u32 {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Churn(c) if c.subaddress_major == 0 => Some(c.subaddress_minor),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
     /// Entries that still need attention after a restart.
     pub fn pending(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| {
             let st = match e {
                 Entry::Memoless(m) => m.status,
                 Entry::Ptlc(p) => p.status,
+                Entry::Churn(c) => c.status,
             };
             matches!(st, SwapStatus::Prepared | SwapStatus::Broadcast)
         })

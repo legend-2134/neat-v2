@@ -50,6 +50,17 @@ impl Vault {
         js(self.0.address(network))
     }
 
+    /// Deterministic Monero subaddress for `(major, minor)` (`(0, 0)` = primary address).
+    pub fn subaddress(&self, network: &str, major: u32, minor: u32) -> Result<String, JsError> {
+        js(self.0.subaddress(network, major, minor))
+    }
+
+    /// Next unused account-0 subaddress index (`>= 1`) tracked in the encrypted journal.
+    #[wasm_bindgen(js_name = nextSubaddressIndex)]
+    pub fn next_subaddress_index(&self) -> u32 {
+        self.0.next_subaddress_index()
+    }
+
     /// Recovery export (hex + checksum). Show once; the user must store it offline.
     #[wasm_bindgen(js_name = exportRecoveryHex)]
     pub fn export_recovery_hex(&self) -> String {

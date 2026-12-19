@@ -1034,3 +1034,226 @@ dialog details {
     padding: 10px;
   }
 }
+
+/* Asymmetric routing and vault previews */
+#shield[open],
+#withdraw[open] {
+  background: #171b23;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  padding: 12px;
+}
+#shield-summary {
+  margin-left: auto;
+  text-align: right;
+  color: var(--muted);
+  font-size: 12px;
+}
+#shield summary:after {
+  margin-left: 4px;
+  flex: none;
+}
+.shield-body,
+#venue-options,
+#split-options {
+  display: grid;
+  gap: 10px;
+}
+.shield-body > div:not(.row, .hold-chips) {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.shield-body .inline {
+  font-weight: 550;
+  color: var(--ink);
+}
+.shield-body p,
+#withdraw p,
+#venue-options span,
+#venue-note,
+#standard-note {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.shield-body p:not(#hold-copy),
+#chunks {
+  margin-top: 6px;
+}
+.shield-body .churn-cost,
+#hold-value,
+#split-preview,
+#venue-note {
+  color: var(--amber);
+}
+.hold-chips {
+  display: flex;
+  gap: 5px;
+}
+.hold-chips button {
+  font: 500 12px var(--mono);
+  flex: 1;
+  padding: 5px 3px;
+  min-height: 33px;
+}
+.hold-chips button:last-child {
+  flex: 2.6;
+  font-family: inherit;
+}
+.hold-chips [aria-pressed="true"],
+#chunks [aria-pressed="true"],
+#venue-options [aria-pressed="true"],
+#withdraw-venues [aria-pressed="true"] {
+  border-color: #f268225e;
+  background: #f2682212;
+  color: var(--amber);
+}
+#reroll {
+  font-size: 12px;
+  min-height: 32px;
+  padding: 5px 9px;
+}
+#venue-options button {
+  display: grid;
+  justify-items: start;
+  text-align: left;
+  padding: 13px;
+  gap: 4px;
+}
+#venue-options span {
+  color: var(--muted);
+  font-weight: 400;
+}
+#venue-options [aria-pressed="true"] strong {
+  color: var(--amber);
+}
+#exit-rail {
+  font-size: 12px;
+  min-height: 34px;
+  padding: 6px 10px;
+  background: #282e39;
+  border-color: #393f4c;
+}
+#venue-path,
+.banner-payout {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+}
+#venue-path {
+  font-size: 12px;
+  color: #c2c9d4;
+  margin-bottom: 12px;
+}
+#exit-venue {
+  text-align: right;
+}
+#venue-path i {
+  color: var(--amber);
+}
+.fee-row {
+  border-top: 1px solid var(--line);
+  padding: 10px 0 5px;
+}
+#bps {
+  color: var(--ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#preview-mode {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+#venue-note:not(:empty) {
+  margin-top: 7px;
+}
+#withdraw summary {
+  color: var(--amber);
+}
+#withdraw-note,
+#shield-body,
+#standard-note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#withdraw-venues button {
+  font-size: 12px;
+}
+[data-churn] {
+  border-left: 2px solid var(--orange);
+  padding-left: 8px;
+  color: var(--amber);
+  font-size: 12px;
+}
+[data-churn="done"] {
+  color: var(--green);
+  border-color: var(--green);
+}
+.banner-payout {
+  flex-wrap: wrap;
+  font-size: 11px;
+  padding: 3px 0;
+}
+[data-exit-rail] {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+[data-exit-rail="thor"] {
+  background: #262e43;
+  color: #b6c9ff;
+}
+#shield-review details {
+  text-align: left;
+}
+#standard-review {
+  width: 100%;
+}
+@media (max-width: 430px) {
+  .venue-row strong,
+  #exit-rail {
+    font-size: 11px;
+  }
+  #venue-path {
+    font-size: 11px;
+  }
+  .hold-chips {
+    flex-wrap: wrap;
+  }
+  .hold-chips button {
+    font-size: 11px;
+  }
+  .hold-chips button:last-child {
+    min-width: 100px;
+  }
+  #split-options .row {
+    flex-wrap: wrap;
+  }
+  #shield-summary {
+    font-size: 11px;
+  }
+}
+
+#effective-split {
+  color: var(--amber);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 5px;
+}
+.recipients:has(+ #shield[open]) #effective-split {
+  display: none;
+}
+#shield summary {
+  flex-wrap: nowrap;
+}
+#shield-summary {
+  max-width: 48%;
+}
+#hold-copy,
+#round-note,
+#withdraw-note {
+  overflow-wrap: anywhere;
+}
+#banner-legs [data-churn] {
+  display: block;
+}

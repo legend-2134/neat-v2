@@ -27,6 +27,8 @@ use crate::{Error, Result};
 pub struct OwnedInput {
     pub output: TxOutput,
     pub global_index: u64,
+    /// Optional account-0 subaddress minor index (`None` or `Some(0)` = primary address).
+    pub subaddress_index: Option<u32>,
 }
 
 impl OwnedInput {
@@ -46,6 +48,8 @@ pub enum PaymentKind {
     Thorchain,
     /// xmr-ptlc lock: exact amount to the shared (P_swap, V_swap) standard address.
     PtlcLock,
+    /// 1-hop local XMR churn to this vault's own account-0 subaddress `(0, minor >= 1)`.
+    LocalChurn { subaddress_index: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +91,9 @@ pub fn destination(intent: &TxIntent) -> Result<MoneroAddress> {
             }
             a
         }
+        PaymentKind::LocalChurn { .. } => {
+            return Err(Error::Address("local churn uses derived vault subaddress".into()));
+        }
     };
     if intent.amount == 0 {
         return Err(Error::Send("zero amount".into()));
@@ -118,10 +125,13 @@ struct Spendable {
 /// Re-scans `input` with the vault keys and serializes it with its ring into monero-wallet's
 /// `OutputWithDecoys` encoding (`key || key_offset || mask || amount || decoys`).
 fn spendable(keys: &MoneroKeys, input: &OwnedInput, ring: &Ring) -> Result<Spendable> {
-    let scanned = l1::scan_output(&keys.view, &keys.spend_pub(), &input.output)
+    let minor = input.subaddress_index.unwrap_or(0);
+    let (spend_pub, _) = keys.subaddress_keys(0, minor);
+    let sub_spend = keys.subaddress_spend_secret(0, minor);
+    let scanned = l1::scan_output(&keys.view, &spend_pub, &input.output)
         .map_err(|e| Error::Ownership(format!("output {}: {e}", input.global_index)))?;
     let x = scanned
-        .one_time_spend_key(&keys.spend)
+        .one_time_spend_key(&sub_spend)
         .map_err(|e| Error::Ownership(format!("output {}: {e}", input.global_index)))?;
     let key_offset = Zeroizing::new(*x - *keys.spend);
 
@@ -200,9 +210,12 @@ fn sign_verified<R: RngCore + CryptoRng>(
 fn check_key_images(keys: &MoneroKeys, inputs: &[OwnedInput], got: &[[u8; 32]]) -> Result<()> {
     let mut expected = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let scanned = l1::scan_output(&keys.view, &keys.spend_pub(), &input.output)
+        let minor = input.subaddress_index.unwrap_or(0);
+        let (spend_pub, _) = keys.subaddress_keys(0, minor);
+        let sub_spend = keys.subaddress_spend_secret(0, minor);
+        let scanned = l1::scan_output(&keys.view, &spend_pub, &input.output)
             .map_err(|e| Error::Ownership(e.to_string()))?;
-        let x = scanned.one_time_spend_key(&keys.spend).map_err(|e| Error::Ownership(e.to_string()))?;
+        let x = scanned.one_time_spend_key(&sub_spend).map_err(|e| Error::Ownership(e.to_string()))?;
         let p = xmr_core::crypto::decode_point(&input.output.one_time_key).ok_or(Error::Verify("input key"))?;
         expected.push(xmr_core::crypto::key_image(&x, &p).compress().to_bytes());
     }
@@ -226,6 +239,71 @@ pub fn build_and_sign<R: RngCore + CryptoRng>(
 ) -> Result<SignedTx> {
     if inputs.is_empty() || inputs.len() != rings.len() {
         return Err(Error::Send("inputs and rings must be non-empty and aligned".into()));
+    }
+    if let PaymentKind::LocalChurn { subaddress_index } = intent.kind {
+        if subaddress_index == 0 {
+            return Err(Error::Address("local churn requires subaddress_index >= 1".into()));
+        }
+        if intent.amount == 0 {
+            return Err(Error::Send("zero amount".into()));
+        }
+        let derived = keys.subaddress(intent.network, 0, subaddress_index);
+        if intent.destination != derived.to_base58() {
+            return Err(Error::Address("local churn destination does not match derived vault subaddress".into()));
+        }
+        let (sub_d, sub_c) = keys.subaddress_keys(0, subaddress_index);
+        let ox_sub = OxAddress::new(
+            ox_network(intent.network),
+            AddressType::Subaddress,
+            Point::from(sub_d),
+            Point::from(sub_c),
+        );
+        let view_pair = ViewPair::new(Point::from(keys.spend_pub()), Zeroizing::new(OxScalar::from(*keys.view)))
+            .map_err(|e| Error::Send(e.to_string()))?;
+        let (raw, v, total_in) = sign_verified(
+            rng,
+            keys,
+            inputs,
+            rings,
+            vec![(ox_sub, intent.amount)],
+            Change::new(view_pair, None),
+            fee_rate,
+        )?;
+        if v.outputs.len() != 2 {
+            return Err(Error::Verify("expected churn payment + change"));
+        }
+        let mut change = None;
+        let mut payment = None;
+        for out in &v.outputs {
+            if let Ok(s) = l1::scan_output(&keys.view, &sub_d, out) {
+                if s.amount != intent.amount {
+                    return Err(Error::Verify("churn output amount mismatch"));
+                }
+                payment = Some(*out);
+            } else if let Ok(s) = l1::scan_output(&keys.view, &keys.spend_pub(), out) {
+                if change.replace(s.amount).is_some() {
+                    return Err(Error::Verify("more than one change output"));
+                }
+            }
+        }
+        let payment = payment.ok_or(Error::Verify("churn output not scannable by derived subaddress"))?;
+        let change = change.ok_or(Error::Verify("change output not scannable by the vault"))?;
+        let expected = total_in
+            .checked_sub(intent.amount)
+            .and_then(|r| r.checked_sub(v.fee))
+            .ok_or(Error::Verify("amounts underflow"))?;
+        if change != expected {
+            return Err(Error::Verify("change amount != inputs - churn - fee"));
+        }
+        return Ok(SignedTx {
+            tx: raw,
+            tx_hash: v.tx_hash,
+            key_images: v.key_images,
+            fee: v.fee,
+            weight: v.weight as u64,
+            change,
+            payment_output: Some(payment),
+        });
     }
     let dest = destination(intent)?;
     let own = keys.address(intent.network);

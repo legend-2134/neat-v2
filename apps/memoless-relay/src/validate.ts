@@ -29,7 +29,7 @@ export interface RegisterInput {
   limit1e8: bigint;
   streamingInterval: number;
   streamingQuantity: number;
-  affiliateBps: 20 | 30;
+  affiliateBps: 0 | 30;
   turnstileToken: string;
 }
 
@@ -74,19 +74,19 @@ export function parseRegisterBody(body: unknown, cfg: Pick<Config, "minPiconeros
   const streamingQuantity = Number(parseUintField(obj.streaming_quantity, "streaming_quantity", BigInt(MAX_STREAMING_QUANTITY)));
 
   let affiliateBps = cfg.affiliateBps;
-  if ("affiliate_bps" in obj) {
+  if ("affiliate_bps" in obj && obj.affiliate_bps !== undefined && obj.affiliate_bps !== null) {
     const rawBps = obj.affiliate_bps;
     let parsedBps: number;
     if (typeof rawBps === "number" && Number.isInteger(rawBps)) parsedBps = rawBps;
     else if (typeof rawBps === "string" && /^\d{1,4}$/.test(rawBps)) parsedBps = Number(rawBps);
-    else throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+    else throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 0 (Untagged Exit) or 30 (Standard Swap)");
     if (!isAllowedAffiliateBps(parsedBps)) {
-      throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+      throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 0 (Untagged Exit) or 30 (Standard Swap)");
     }
     affiliateBps = parsedBps;
   }
   if (!isAllowedAffiliateBps(affiliateBps)) {
-    throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 20 (Private Route) or 30 (Standard Swap)");
+    throw badRequest("invalid_affiliate_bps", "affiliate_bps must be 0 (Untagged Exit) or 30 (Standard Swap)");
   }
 
   return {

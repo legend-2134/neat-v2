@@ -60,24 +60,35 @@ export interface XmrToSolMemoParams {
   limit1e8: bigint;
   streamingInterval: number;
   streamingQuantity: number;
-  affiliate: string;
+  affiliate?: string;
   affiliateBps: number;
 }
 
-/** `=:SOL.SOL:<sol_dest>/<xmr_refund>:<limit>/<interval>/<qty>:<AFFILIATE>:<BPS>` */
+/**
+ * Tagged swap:  `=:SOL.SOL:<sol_dest>/<xmr_refund>:<limit>/<interval>/<qty>:<AFFILIATE>:<BPS>`
+ * Untagged exit (`affiliateBps === 0`): `=:SOL.SOL:<sol_dest>/<xmr_refund>:<limit>/<interval>/<qty>`
+ * (omits affiliate THORName and bps entirely so Midgard/indexers cannot fingerprint the exit).
+ */
 export function buildSwapMemo(p: XmrToSolMemoParams): string {
   for (const [name, v] of [
     ["sol_destination", p.solDestination],
     ["xmr_refund_address", p.xmrRefund],
-    ["affiliate", p.affiliate],
   ] as const) {
     if (!v || /[:/\s]/.test(v)) throw badRequest("memo_invalid", `${name} contains a reserved character`);
   }
-  if (!isValidThorName(p.affiliate)) throw badRequest("memo_invalid", "affiliate THORName is invalid");
   if (!Number.isInteger(p.affiliateBps) || p.affiliateBps < 0 || p.affiliateBps > MAX_AFFILIATE_BPS) {
     throw badRequest("memo_invalid", `affiliate bps must be 0..${MAX_AFFILIATE_BPS}`);
   }
-  const memo = `=:${SOL_ASSET}:${p.solDestination}/${p.xmrRefund}:${p.limit1e8}/${p.streamingInterval}/${p.streamingQuantity}:${p.affiliate}:${p.affiliateBps}`;
+  const base = `=:${SOL_ASSET}:${p.solDestination}/${p.xmrRefund}:${p.limit1e8}/${p.streamingInterval}/${p.streamingQuantity}`;
+  let memo: string;
+  if (p.affiliateBps === 0) {
+    memo = base;
+  } else {
+    const aff = p.affiliate ?? "";
+    if (!aff || /[:/\s]/.test(aff)) throw badRequest("memo_invalid", "affiliate contains a reserved character");
+    if (!isValidThorName(aff)) throw badRequest("memo_invalid", "affiliate THORName is invalid");
+    memo = `${base}:${aff}:${p.affiliateBps}`;
+  }
   validateMemo(memo);
   return memo;
 }

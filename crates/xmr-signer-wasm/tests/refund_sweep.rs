@@ -59,7 +59,7 @@ fn world(seed: u64, journal_lock: bool) -> World {
     let global_index = 26_000_042;
     let height = distribution().height_of(global_index).unwrap();
     let output = l1::create_output(&tx_secret, &p_swap, &v_pub, 0, AMOUNT, height);
-    let lock = OwnedInput { output, global_index };
+    let lock = OwnedInput { output, global_index, subaddress_index: None };
 
     let mut resume = PtlcResume::default();
     resume.local_sol = "Alice1111111111111111111111111111111111111".into();

@@ -27,10 +27,17 @@ export interface ZeroTrustVerifyOptions {
   expectedRefundAddress: string;
   /** User's intended send amount in piconeros BEFORE Memoless reference encoding. */
   intendedPiconeros: bigint;
-  /** Optional expected affiliate THORName (e.g. "neat"). */
+  /** Optional expected affiliate THORName (e.g. "neat") for tagged swaps. */
   expectedAffiliate?: string;
-  /** Optional expected affiliate basis points (e.g. 20 for Private Route, 30 for Swap). */
+  /** Optional expected affiliate basis points (e.g. 30 for Standard Swap). */
   expectedAffiliateBps?: number;
+  /**
+   * When true (Private Route Leg 2 & Vault Unlinked Exit), hard-aborts if the on-chain memo
+   * carries ANY affiliate name or bps tag (blocks relay fingerprinting injection).
+   */
+  requireUntagged?: boolean;
+  /** Optional expected streaming interval (e.g. 1) verified in the `<lim>/<int>/<qty>` memo field. */
+  expectedStreamingInterval?: number;
   /** At least two independent THORNode base URLs (defaults to Liquify + Cosmos Directory). */
   thorNodes?: readonly string[];
   fetchImpl?: typeof fetch;
@@ -131,6 +138,7 @@ export function assertSwapMemoMatchesUser(
   expectedRefundAddress: string,
   expectedAffiliate?: string,
   expectedAffiliateBps?: number,
+  opts: { requireUntagged?: boolean; expectedStreamingInterval?: number } = {},
 ): void {
   if (typeof memo !== "string" || !memo.trim()) {
     throw new Error("Zero-trust memo check failed: on-chain memo is empty.");
@@ -153,6 +161,24 @@ export function assertSwapMemoMatchesUser(
     throw new Error(
       "Zero-trust memo check failed: on-chain destination/refund does not match your exact addresses.",
     );
+  }
+  if (opts.expectedStreamingInterval !== undefined) {
+    const limParts = (parts[3] ?? "").split("/");
+    if (limParts.length < 3 || limParts[1] !== String(opts.expectedStreamingInterval)) {
+      throw new Error(
+        `Zero-trust memo check failed: streaming interval mismatch (on-chain "${parts[3] ?? ""}", expected interval ${opts.expectedStreamingInterval}).`,
+      );
+    }
+  }
+  if (opts.requireUntagged) {
+    const aff = (parts[4] ?? "").trim();
+    const bps = (parts[5] ?? "").trim();
+    if (parts.length > 4 || aff.length > 0 || bps.length > 0) {
+      throw new Error(
+        `Zero-trust memo check failed: untagged exit must contain NO affiliate or bps tag (got "${parts.slice(4).join(":")}"). Possible relay fingerprint injection — aborting before signing.`,
+      );
+    }
+    return;
   }
   if (expectedAffiliate && expectedAffiliateBps && expectedAffiliateBps > 0) {
     const aff = parts[4] ?? "";
@@ -316,7 +342,7 @@ export async function verifyMemolessRegistrationZeroTrust(
     throw new Error("Zero-trust memo check failed: on-chain registration_hash mismatch.");
   }
 
-  // 4. Assert the on-chain memo literally binds the user's exact destination, refund, target asset, and affiliate.
+  // 4. Assert the on-chain memo literally binds the user's exact destination, refund, target asset, streaming, and tag policy.
   assertSwapMemoMatchesUser(
     memoRefA.memo,
     opts.expectedToAsset,
@@ -324,6 +350,10 @@ export async function verifyMemolessRegistrationZeroTrust(
     opts.expectedRefundAddress,
     opts.expectedAffiliate,
     opts.expectedAffiliateBps,
+    {
+      requireUntagged: opts.requireUntagged,
+      expectedStreamingInterval: opts.expectedStreamingInterval,
+    },
   );
 
   const expiresA = Number(memoChkA.expires_at ?? 0);

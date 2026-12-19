@@ -75,7 +75,51 @@
               ><button id="equal" hidden></button>
             </div>
             <div id="total" role="status"></div>
+            <p id="effective-split" hidden></p>
           </div>
+          <details id="shield">
+            <summary>
+              <i data-icon="shield"></i>Privacy Shield<span id="shield-summary">10% hold</span>
+            </summary>
+            <div class="shield-body">
+              <div class="row"><strong>Residual XMR Hold</strong><span id="hold-value">10%</span></div>
+              <div class="hold-chips" role="group" aria-label="Residual XMR hold">
+                <button data-hold="0" aria-pressed="false">0%</button>
+                <button data-hold="5" aria-pressed="false">5%</button>
+                <button data-hold="10" aria-pressed="true">10%</button>
+                <button data-hold="15" aria-pressed="false">15%</button>
+                <button data-hold="random" aria-pressed="false">Random 5–15%</button>
+              </div>
+              <p id="hold-copy" aria-live="polite"></p>
+              <div id="split-options" hidden>
+                <div class="row">
+                  <label class="inline"
+                    ><input id="jitter" type="checkbox" checked />Uneven Split Jitter</label
+                  ><button id="reroll">Re-roll split</button>
+                </div>
+                <p id="split-preview"></p>
+              </div>
+              <div id="round-options">
+                <label class="inline"><input id="round" type="checkbox" />Round SOL denominations</label>
+                <div id="chunks" hidden>
+                  <div class="choices" role="group" aria-label="SOL chunk size">
+                    <button data-chunk="5" aria-pressed="true">5 SOL</button>
+                    <button data-chunk="10" aria-pressed="false">10 SOL</button>
+                    <button data-chunk="25" aria-pressed="false">25 SOL</button>
+                  </div>
+                  <p id="round-note">Each payout rounds down. The remainder stays in your XMR vault.</p>
+                </div>
+              </div>
+              <div>
+                <label class="inline"><input id="churn" type="checkbox" />1-Hop Local XMR Churn</label>
+                <p class="churn-cost">+$0.01 XMR fee · +~20m</p>
+                <p>
+                  Move XMR once to a fresh subaddress in this vault. The release timer starts after 10
+                  confirmations.
+                </p>
+              </div>
+            </div>
+          </details>
           <details id="timing">
             <summary><i data-icon="clock"></i>Funding Delay<span id="delay-label">Instant</span></summary>
             <div id="delays" role="group" aria-label="Funding delay">
@@ -124,12 +168,17 @@
               <p id="minimum-hint">Per-leg limits depend on the live payout quote.</p>
             </div>
             <p id="window-error" role="status" class="bad"></p>
-            <p class="preview-note">Payouts defer quotes and signing until 10 Monero confirmations and your selected delay.</p>
+            <p class="preview-note">
+              Payouts defer quotes and signing until 10 Monero confirmations and your selected delay.
+            </p>
           </details>
           <div id="minimum-warning" role="status" hidden></div>
           <div class="preview">
-            <div class="row">
-              <strong>Route preview</strong><span class="meta" id="rail">THORChain Native</span>
+            <div class="row venue-row">
+              <strong>Asymmetric Exit Rail</strong>
+              <button id="exit-rail" data-panel="venue-picker" aria-haspopup="dialog">
+                <span id="venue-label">Auto Asymmetric</span><i data-icon="down"></i>
+              </button>
             </div>
             <div class="path" role="img" aria-label="Source → Local Neat XMR Vault → Destination(s)">
               <div id="from-hop"></div>
@@ -138,9 +187,17 @@
               <i data-icon="right"></i>
               <div id="to-hop"></div>
             </div>
-            <div class="row">
-              <span class="badge" id="bps">0.20% / leg (0.40% total)</span><span id="eta">ETA at quote</span>
+            <div id="venue-path">
+              <span id="entry-venue"></span><i data-icon="right"></i><span id="exit-venue"></span>
             </div>
+            <div class="row fee-row">
+              <span id="bps">0.30% Entry · 0% Untagged Exit</span><span id="eta"></span>
+            </div>
+            <div class="row">
+              <span id="preview-mode">Preview only</span
+              ><span id="disjoint" class="badge" hidden>Disjoint Venues · No Exit Tag</span>
+            </div>
+            <p id="venue-note" role="status"></p>
           </div>
           <div id="rail-wait" hidden>
             <strong id="wait-title">Waiting for XMR liquidity</strong>
@@ -153,9 +210,10 @@
           <ol id="route-steps" class="steps" hidden aria-live="polite">
             <li>Lock Source</li>
             <li>Confirmed in Local Vault</li>
+            <li id="churn-step" hidden>Local XMR Churn (10 confs)</li>
             <li>CLSAG Sweep to Destination(s)</li>
           </ol>
-          <button class="primary" id="review">Review private route <i data-icon="right"></i></button>
+          <button class="primary" id="review">Preview private route <i data-icon="right"></i></button>
           <div role="status" id="route-status"></div>
         </section>
         <section role="tabpanel" id="swap-card" aria-labelledby="swap-tab" hidden>
@@ -265,6 +323,32 @@
       <button id="vault-unlock" class="primary" hidden>Unlock vault</button>
       <div id="vault-tools" hidden>
         <div class="row">Received (LWS)<span id="xmr-received">—</span></div>
+        <details id="withdraw">
+          <summary>Withdraw to SOL (Unlinked Exit)</summary>
+          <p>
+            Choose any available XMR amount independently of past deposits. This does not guarantee
+            unlinkability.
+          </p>
+          <div class="row">
+            <label for="withdraw-amount">Amount in XMR</label
+            ><span class="balance" id="withdraw-balance"></span>
+          </div>
+          <input inputmode="decimal" autocomplete="off" id="withdraw-amount" placeholder="0.00" />
+          <label
+            >Solana recipient<input
+              autocomplete="off"
+              spellcheck="false"
+              id="withdraw-to"
+              placeholder="SOL wallet address"
+          /></label>
+          <div role="group" aria-label="Withdrawal venue" id="withdraw-venues" class="choices">
+            <button data-withdraw="ptlc" aria-pressed="true">PTLC Solvers</button>
+            <button data-withdraw="thor" aria-pressed="false">Untagged THORChain Streaming</button>
+          </div>
+          <button class="primary" id="withdraw-review">Review unlinked exit</button>
+          <button class="primary" id="withdraw-execute" hidden>Start unlinked exit</button>
+          <p role="status" id="withdraw-note"></p>
+        </details>
         <h3>Receive XMR</h3>
         <pre id="xmr-address"></pre>
         <button id="copy">Copy address</button>
@@ -347,9 +431,54 @@
       </div>
       <div id="token-list"></div>
     </dialog>
+    <dialog id="venue-picker" aria-labelledby="venue-picker-title">
+      <div class="row">
+        <h2 id="venue-picker-title">Asymmetric Exit Rail</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div id="venue-options">
+        <button data-venue="auto" aria-pressed="true">
+          <strong>Auto Asymmetric (Recommended)</strong
+          ><span
+            >Exit through a different venue from entry. Streaming in pairs with a PTLC solver out, and vice
+            versa.</span
+          >
+        </button>
+        <button data-venue="ptlc" aria-pressed="false">
+          <strong>PTLC Solvers Only</strong
+          ><span>Use independent Solana xmr-ptlc solvers for all payouts. No THORChain exit.</span>
+        </button>
+        <button data-venue="mixed" aria-pressed="false">
+          <strong>Mixed Venues</strong
+          ><span
+            >Split payouts across PTLC solvers and untagged THORChain streaming. Requires two or more SOL
+            recipients.</span
+          >
+        </button>
+      </div>
+      <span class="meta" id="rail"></span>
+      <p id="venue-help">Exit policies are previews. Availability depends on quotes and liquidity.</p>
+    </dialog>
+    <dialog id="shield-review" aria-labelledby="shield-review-title">
+      <div class="row">
+        <h2 id="shield-review-title">Private route preview</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="shield-body"></pre>
+      <p id="shield-warning" role="status"></p>
+      <p id="shield-note">Different venues, amounts, and timing improve privacy but cannot guarantee unlinkability.</p>
+      <button id="shield-execute" class="primary" hidden>Continue to backup &amp; execution</button>
+      <button id="shield-allow-same-venue" hidden>Allow same-venue untagged streaming</button>
+      <button data-close>Edit route</button>
+      <details>
+        <summary>Use existing route instead</summary>
+        <p id="standard-note"></p>
+        <button id="standard-review">Review standard route</button>
+      </details>
+    </dialog>
     <dialog id="summary" aria-labelledby="summary-title" class="">
       <div class="row">
-        <h2 id="summary-title">Review private route</h2>
+        <h2 id="summary-title">Review standard route</h2>
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
       <pre id="review-body"></pre>
@@ -358,7 +487,7 @@
         affiliate fee before signing.
       </p>
       <p id="preflight" role="status"></p>
-      <button disabled id="route-execute" class="primary">Start private route</button>
+      <button disabled id="route-execute" class="primary">Start standard route</button>
       <button data-close>Edit route</button>
     </dialog>
     <dialog id="legacy-review" aria-labelledby="legacy-review-title">

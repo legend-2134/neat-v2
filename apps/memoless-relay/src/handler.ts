@@ -160,14 +160,16 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       turnstileFetch,
     );
 
-    // The memo is built here and only here; the affiliate always comes from config and bps from {20, 30}.
+    // The memo is built here and only here. Standard swaps tag affiliate=neat (30 bps);
+    // untagged exits (affiliate_bps=0) omit affiliate & bps entirely with zero Leg-1 correlation state.
+    const untaggedExit = input.affiliateBps === 0;
     const swapMemo = buildSwapMemo({
       solDestination: input.solDestination,
       xmrRefund: input.xmrRefundAddress,
       limit1e8: input.limit1e8,
       streamingInterval: input.streamingInterval,
       streamingQuantity: input.streamingQuantity,
-      affiliate: cfg.affiliate,
+      affiliate: untaggedExit ? undefined : cfg.affiliate,
       affiliateBps: input.affiliateBps,
     });
     const depositMemo = buildRegistrationMemo(swapMemo);
@@ -197,7 +199,8 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     }
 
     const reservationId = randomId();
-    const res = await deps.limits.reserve(reservationId, cost.total, cfg.maxDailyRune1e8, now());
+    const dailyCap = untaggedExit ? cfg.maxDailyUntaggedRune1e8 : cfg.maxDailyRune1e8;
+    const res = await deps.limits.reserve(reservationId, cost.total, dailyCap, now());
     if (!res.ok) {
       throw new RelayError(503, "daily_cap_reached", "the relay's daily RUNE budget is exhausted; try again tomorrow (UTC)", {
         "retry-after": String(secondsUntilUtcMidnight(now())),
