@@ -316,7 +316,7 @@ describe("daily RUNE cap", () => {
   });
 
   it("counts a higher upstream native fee and the configured deposit", async () => {
-    const h = harness({ REGISTRATION_DEPOSIT_1E8: "1000000" });
+    const h = harness({ MEMOLESS_DEPOSIT_RUNE_1E8: "1000000" });
     h.thor.nativeFee = "3000000";
     expect((await h.handle(req(VALID_BODY))).status).toBe(200);
     expect(await h.limits.spentOn(utcDay(h.clock.now))).toBe(1_000_000n + 3_000_000n + 8_000_000n);

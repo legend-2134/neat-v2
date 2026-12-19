@@ -365,29 +365,37 @@ impl DecoyRequest {
             if o.height != height {
                 return Err(Error::HeightMismatch { index, expected: height, got: o.height });
             }
-            if !o.unlocked {
-                return Err(Error::LockedOutput { index });
-            }
+            // every entry is point-validated, locked or not: a malformed reply aborts
             let key = valid_point(&o.key, index, "key")?;
             let mask = valid_point(&o.mask, index, "commitment")?;
-            members.push([key, mask]);
+            members.push(([key, mask], o.unlocked));
         }
-        let lookup = |i: u64| -> [[u8; 32]; 2] {
+        let lookup = |i: u64| -> ([[u8; 32]; 2], bool) {
             let p = self.indices.binary_search(&i).expect("every pick is in the batch");
             members[p]
         };
 
         let mut rings = Vec::with_capacity(self.reals.len());
         for (real, order) in self.reals.iter().zip(&self.picks) {
-            let [key, commitment] = lookup(real.global_index);
+            let ([key, commitment], real_unlocked) = lookup(real.global_index);
+            if !real_unlocked {
+                return Err(Error::LockedOutput { index: real.global_index });
+            }
             if key != real.key || commitment != real.commitment {
                 return Err(Error::RealOutputMismatch { index: real.global_index });
             }
-            let mut ring: Vec<u64> = order[..RING_SIZE].to_vec();
+            // Locked spares (e.g. young coinbase) are discarded, as wallet2 does; the ring
+            // takes the first 15 unlocked decoys in secret picking order. No refetch.
+            let mut ring: Vec<u64> = Vec::with_capacity(RING_SIZE);
+            ring.push(real.global_index);
+            ring.extend(order[1..].iter().copied().filter(|&i| lookup(i).1).take(DECOYS_PER_RING));
+            if ring.len() < RING_SIZE {
+                return Err(Error::InsufficientDecoys { index: real.global_index, unlocked: ring.len() - 1 });
+            }
             ring.sort_unstable();
             let real_index = ring.binary_search(&real.global_index).expect("real is in its ring");
             rings.push(Ring {
-                members: ring.iter().map(|&i| lookup(i)).collect(),
+                members: ring.iter().map(|&i| lookup(i).0).collect(),
                 positions: ring,
                 real_index: u8::try_from(real_index).expect("ring of 16"),
             });

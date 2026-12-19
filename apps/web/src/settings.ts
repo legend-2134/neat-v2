@@ -25,7 +25,7 @@ export const THORNODE: Record<ThorNet, string[]> = {
 const KEY = "xmr-sol-settings-v1";
 
 export function defaults(): Settings {
-  const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? "0");
+  const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? "30");
   return {
     thorNet: "mainnet",
     solanaRpc: "https://api.mainnet-beta.solana.com",

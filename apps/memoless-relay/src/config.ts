@@ -24,7 +24,7 @@ export interface Env {
   RATE_LIMIT_MAX?: string;
   RATE_LIMIT_WINDOW_SECONDS?: string;
   MAX_DAILY_RUNE_1E8?: string;
-  REGISTRATION_DEPOSIT_1E8?: string;
+  MEMOLESS_DEPOSIT_RUNE_1E8?: string;
   NATIVE_FEE_1E8_FALLBACK?: string;
   MEMOLESS_COST_MULTIPLIER_BPS?: string;
   MAX_REGISTRATION_COST_1E8?: string;
@@ -165,7 +165,7 @@ export function loadConfig(env: Env): Config {
     rateLimitMax: small(env, "RATE_LIMIT_MAX", 5, 1, 10_000),
     rateLimitWindowMs: small(env, "RATE_LIMIT_WINDOW_SECONDS", 600, 1, 86_400) * 1000,
     maxDailyRune1e8: uint(env, "MAX_DAILY_RUNE_1E8", 200_000_000n, 0n),
-    deposit1e8: uint(env, "REGISTRATION_DEPOSIT_1E8", 0n, 0n),
+    deposit1e8: uint(env, "MEMOLESS_DEPOSIT_RUNE_1E8", 0n, 0n),
     nativeFeeFallback1e8: uint(env, "NATIVE_FEE_1E8_FALLBACK", 2_000_000n, 0n),
     memolessCostMultiplierBps: uint(env, "MEMOLESS_COST_MULTIPLIER_BPS", 40_000n, 10_000n),
     maxRegistrationCost1e8: uint(env, "MAX_REGISTRATION_COST_1E8", 20_000_000n, 1n),

@@ -15,6 +15,7 @@ describe("--write-public", () => {
     const s = readFileSync(p, "utf8");
     expect(s).toContain("OTHER=1");
     expect(s).toContain(`THOR_OWNER_PUBADDR=${OWNER}`);
+    expect(s).toContain("VITE_AFFILIATE_BPS=30");
     expect(s).not.toContain("=old");
     writePublicEnv({ VITE_AFFILIATE_THORNAME: "xmr-sol", THOR_OWNER_PUBADDR: OWNER, THOR_RELAY_PUBADDR: RELAY }, p);
     expect(readFileSync(p, "utf8")).toBe(s); // idempotent
@@ -24,5 +25,6 @@ describe("--write-public", () => {
     const words = Array(24).fill("abandon").join(" ");
     expect(() => writePublicEnv({ VITE_AFFILIATE_THORNAME: "x", THOR_OWNER_PUBADDR: words, THOR_RELAY_PUBADDR: RELAY }, p)).toThrow();
     expect(() => writePublicEnv({ VITE_AFFILIATE_THORNAME: "a b", THOR_OWNER_PUBADDR: OWNER, THOR_RELAY_PUBADDR: RELAY }, p)).toThrow();
+    expect(() => writePublicEnv({ VITE_AFFILIATE_THORNAME: "xmr-sol", THOR_OWNER_PUBADDR: OWNER, THOR_RELAY_PUBADDR: RELAY, VITE_AFFILIATE_BPS: "1001" }, p)).toThrow();
   });
 });

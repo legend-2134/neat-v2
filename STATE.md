@@ -610,3 +610,16 @@ vercel --prod
 4. External audit of `xmr-ptlc` (+ the C1 co-sign change) and of the signer; a monerod regtest run of the signer (not possible here).
 5. Decide the locked-*spare* policy in the decoy selector (the strict default aborts an estimated ~10% of real sends).
 6. A real-wallet browser pass (Phantom/Solflare) of both rails.
+
+## Owner decisions applied (2026-12-19)
+1. **Decoys: locked spares are discarded, not fatal.** Still 1 request / 0 retries. Every `get_outs` entry is still point-validated
+   (any invalid / non-canonical / identity / torsioned point aborts, locked or not); a locked REAL input aborts (`LockedOutput`); the
+   ring takes the first 15 unlocked decoys in secret picking order, and fewer than 15 aborts (`InsufficientDecoys`). New tests:
+   `locked_spares_are_discarded_not_fatal` (every 3rd spare locked → 16-member ring, no locked member, 1 request),
+   `too_few_unlocked_decoys_abort` (60 of 74 spares locked → 14 left → abort), `locked_spare_with_invalid_point_still_aborts`,
+   `locked_real_output_aborts` (kept). Signer adversarial suite: 21 tests.
+2. **Memoless deposit:** env renamed to `MEMOLESS_DEPOSIT_RUNE_1E8` (default `"0"` in `wrangler.toml`; set `"1"` to flip instantly if
+   live CheckTx requires non-empty coins).
+3. **THORName config:** preferred-asset outbound fee multiplier stays **50** (`register-thorname` default); default affiliate fee
+   **30 bps**: relay `AFFILIATE_BPS = "30"` in `wrangler.toml`, web `VITE_AFFILIATE_BPS` default 30, and `thor-bootstrap --write-public`
+   now also writes `VITE_AFFILIATE_BPS=30` (validated 0..1000).

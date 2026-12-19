@@ -12,12 +12,20 @@ export interface PublicValues {
   VITE_AFFILIATE_THORNAME: string;
   THOR_OWNER_PUBADDR: string;
   THOR_RELAY_PUBADDR: string;
+  /** Affiliate fee for the web build, 0..1000 bps (default 30). */
+  VITE_AFFILIATE_BPS?: string;
 }
+
+export const DEFAULT_AFFILIATE_BPS = 30;
 
 /** Merge the public keys into the env file, preserving any other lines. Values are validated
  * so that nothing but a THORName and two thor1 addresses can ever be written. */
 export function writePublicEnv(values: PublicValues, path: string = ENV_EXAMPLE_PATH): string {
   assertValidName(values.VITE_AFFILIATE_THORNAME);
+  values = { ...values, VITE_AFFILIATE_BPS: values.VITE_AFFILIATE_BPS ?? String(DEFAULT_AFFILIATE_BPS) };
+  if (!/^\d{1,4}$/.test(values.VITE_AFFILIATE_BPS!) || Number(values.VITE_AFFILIATE_BPS) > 1000) {
+    throw new Error("VITE_AFFILIATE_BPS must be an integer 0..1000");
+  }
   for (const k of ["THOR_OWNER_PUBADDR", "THOR_RELAY_PUBADDR"] as const) {
     if (!isThorAddress(values[k], THOR_PREFIX)) throw new Error(`${k} is not a thor1 address`);
   }

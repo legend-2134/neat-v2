@@ -1,5 +1,5 @@
 //! Hostile `/get_outs` replies: every one must abort the whole transaction, after exactly one
-//! request, with a typed error. `DecoyRequest::select` consumes the request, so there is no API to
+//! request, with a typed error (locked *spares* are the one tolerated case: they are discarded). `DecoyRequest::select` consumes the request, so there is no API to
 //! try again with another response (see the `compile_fail` doctest on `DecoyRequest`).
 
 mod common;
@@ -149,8 +149,57 @@ fn explicit_wrong_index_aborts() {
 }
 
 #[test]
-fn locked_decoy_aborts() {
-    assert_aborts(28, |outs, _, idx, real| { let p = decoy_pos(idx, real); outs[p]["unlocked"] = json!(false); }, |e| matches!(e, Error::LockedOutput { .. }));
+fn locked_spares_are_discarded_not_fatal() {
+    // Lock every 3rd non-real entry: rings must still form from ONE request and contain no
+    // locked member (wallet2 behaviour; previously this aborted the whole send).
+    let mut locked: Vec<u64> = Vec::new();
+    let (res, requests) = run(28, |outs, _, idx, real| {
+        for (p, &i) in idx.iter().enumerate() {
+            if i != real && p % 3 == 0 {
+                outs[p]["unlocked"] = json!(false);
+                locked.push(i);
+            }
+        }
+    });
+    let rings = res.expect("locked spares are skipped");
+    assert_eq!(requests, 1, "exactly one request, no refetch");
+    let ring = &rings[0];
+    assert_eq!(ring.positions.len(), 16);
+    assert!(ring.positions.windows(2).all(|w| w[0] < w[1]));
+    assert!(!locked.is_empty());
+    assert!(ring.positions.iter().all(|i| !locked.contains(i)), "no locked output may enter a ring");
+}
+
+#[test]
+fn too_few_unlocked_decoys_abort() {
+    // 74 spares, 60 locked -> 14 unlocked decoys remain: abort, no retry.
+    assert_aborts(
+        29,
+        |outs, _, idx, real| {
+            let mut n = 0;
+            for (p, &i) in idx.iter().enumerate() {
+                if i != real && n < 60 {
+                    outs[p]["unlocked"] = json!(false);
+                    n += 1;
+                }
+            }
+        },
+        |e| matches!(e, Error::InsufficientDecoys { unlocked: 14, .. }),
+    );
+}
+
+#[test]
+fn locked_spare_with_invalid_point_still_aborts() {
+    // Discarding locked spares never skips point validation.
+    assert_aborts(
+        30,
+        |outs, _, idx, real| {
+            let p = decoy_pos(idx, real);
+            outs[p]["unlocked"] = json!(false);
+            outs[p]["key"] = json!("00".repeat(32));
+        },
+        |e| matches!(e, Error::InvalidPoint { .. }),
+    );
 }
 
 #[test]

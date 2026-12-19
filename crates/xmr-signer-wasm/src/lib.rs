@@ -51,8 +51,10 @@ pub enum Error {
     IndexMismatch { position: usize, expected: u64, got: u64 },
     #[error("get_outs entry for index {index} has height {got}, distribution places it at {expected}")]
     HeightMismatch { index: u64, expected: u64, got: u64 },
-    #[error("get_outs entry for index {index} is locked")]
+    #[error("our real input {index} is reported locked")]
     LockedOutput { index: u64 },
+    #[error("only {unlocked} unlocked decoys remain for input {index} after discarding locked spares (need 15)")]
+    InsufficientDecoys { index: u64, unlocked: usize },
     #[error("get_outs entry for index {index} has an invalid {field}")]
     InvalidPoint { index: u64, field: &'static str },
     #[error("node returned a different key/commitment for our real output {index}")]
