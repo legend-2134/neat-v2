@@ -3,11 +3,22 @@
 export async function rpc<T>(url: string, method: string, params: unknown[] = [], fetchImpl: typeof fetch = fetch): Promise<T> {
   const r = await fetchImpl(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
-  const j = await r.json();
-  if (j.error) throw new Error(`${method}: ${j.error.message}`);
+  const text = await r.text();
+  if (!r.ok) {
+    let detail = "";
+    try {
+      const parsed = JSON.parse(text) as { error?: string | { message?: string } };
+      detail = typeof parsed.error === "string" ? parsed.error : (parsed.error?.message ?? "");
+    } catch {
+      detail = text.slice(0, 120);
+    }
+    throw new Error(`${method}: HTTP ${r.status}${detail ? ` (${detail})` : ""}`);
+  }
+  const j = JSON.parse(text);
+  if (j.error) throw new Error(`${method}: ${j.error.message ?? JSON.stringify(j.error)}`);
   return j.result as T;
 }
 

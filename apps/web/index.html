@@ -277,6 +277,7 @@
               <thead>
                 <tr>
                   <th>Side</th>
+                  <th>You receive</th>
                   <th>XMR/SOL</th>
                   <th>Min–Max SOL</th>
                   <th>Confs</th>
@@ -502,6 +503,16 @@
       </p>
       <button data-close>Go back</button
       ><button id="legacy-continue" class="primary">Resume original route</button>
+    </dialog>
+    <dialog id="otc-fill-confirm" aria-labelledby="otc-fill-title">
+      <div class="row">
+        <h2 id="otc-fill-title">Confirm P2P OTC Fill</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="otc-fill-body"></pre>
+      <p id="otc-fill-note" role="status"></p>
+      <button id="otc-fill-go" class="primary">Confirm &amp; Fill</button>
+      <button data-close>Cancel</button>
     </dialog>
     <dialog id="seed-check" aria-labelledby="seed-check-title">
       <div class="row">

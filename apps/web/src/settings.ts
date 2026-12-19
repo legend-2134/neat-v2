@@ -45,13 +45,32 @@ function defaultOtcBoard(): string {
   return "";
 }
 
-export const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
+export const LEGACY_PUBLIC_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
+export const DEFAULT_SOLANA_RPC_URL = LEGACY_PUBLIC_SOLANA_RPC_URL;
+
+function defaultSolanaRpc(): string {
+  if (import.meta.env.VITE_SOLANA_RPC_URL) return import.meta.env.VITE_SOLANA_RPC_URL;
+  if (
+    typeof location !== "undefined" &&
+    location.protocol === "https:" &&
+    location.hostname !== "localhost" &&
+    location.hostname !== "127.0.0.1"
+  ) {
+    return `${location.origin}/api/rpc`;
+  }
+  return DEFAULT_SOLANA_RPC_URL;
+}
+
+export function isLegacyPublicSolanaRpc(url: string): boolean {
+  const normalized = url.trim().replace(/\/+$/, "").toLowerCase();
+  return normalized === "" || normalized === LEGACY_PUBLIC_SOLANA_RPC_URL;
+}
 
 export function defaults(): Settings {
   const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? String(DEFAULT_AFFILIATE_BPS));
   return {
     thorNet: "mainnet",
-    solanaRpc: import.meta.env.VITE_SOLANA_RPC_URL || DEFAULT_SOLANA_RPC_URL,
+    solanaRpc: defaultSolanaRpc(),
     moneroLws: "",
     moneroNode: import.meta.env.VITE_MONERO_NODE ?? DEFAULT_MONERO_MAINNET_NODE,
     affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? DEFAULT_AFFILIATE_THORNAME,
@@ -87,11 +106,21 @@ export function validate(s: Settings): string | null {
 }
 
 export function load(): Settings {
+  const defs = defaults();
   try {
     const raw = localStorage.getItem(KEY);
-    return raw ? { ...defaults(), ...JSON.parse(raw) } : defaults();
+    if (!raw) return defs;
+    const parsed = JSON.parse(raw) as Partial<Settings>;
+    const merged: Settings = { ...defs, ...parsed };
+    // Auto-migrate stale public mainnet-beta RPC saved in localStorage from earlier deploys
+    // to our production same-origin /api/rpc proxy (public mainnet-beta returns 403/429 in Chrome).
+    if (isLegacyPublicSolanaRpc(merged.solanaRpc) && !isLegacyPublicSolanaRpc(defs.solanaRpc)) {
+      merged.solanaRpc = defs.solanaRpc;
+      save(merged);
+    }
+    return merged;
   } catch {
-    return defaults();
+    return defs;
   }
 }
 

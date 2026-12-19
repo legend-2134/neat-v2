@@ -5,8 +5,11 @@ import {
   DEFAULT_MEMOLESS_RELAY_URL,
   DEFAULT_MONERO_MAINNET_NODE,
   DEFAULT_XMR_PTLC_PROGRAM_ID,
+  LEGACY_PUBLIC_SOLANA_RPC_URL,
   MONERO_STAGENET_NODE_PRESET,
   THORNODE,
+  isLegacyPublicSolanaRpc,
+  load,
   sameHost,
   validate,
   defaults,
@@ -56,6 +59,44 @@ describe("settings", () => {
     expect(MONERO_STAGENET_NODE_PRESET).toBe("https://stagenet.xmr.kernal.eu:38089");
     expect(validate(d)).toBeNull();
     expect(validate({ ...d, moneroNode: MONERO_STAGENET_NODE_PRESET })).toBeNull();
+    expect(isLegacyPublicSolanaRpc(LEGACY_PUBLIC_SOLANA_RPC_URL)).toBe(true);
+    expect(isLegacyPublicSolanaRpc("https://api.mainnet-beta.solana.com/")).toBe(true);
+    expect(isLegacyPublicSolanaRpc("https://neat-web-gules.vercel.app/api/rpc")).toBe(false);
+  });
+
+  it("auto-migrates stale api.mainnet-beta.solana.com in localStorage to https origin /api/rpc while keeping custom RPCs", () => {
+    const store = new Map<string, string>();
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    const prevLocation = (globalThis as { location?: Location }).location;
+    (globalThis as unknown as { localStorage: Pick<Storage, "getItem" | "setItem"> }).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+    (globalThis as unknown as { location: { protocol: string; hostname: string; origin: string } }).location = {
+      protocol: "https:",
+      hostname: "neat-web-gules.vercel.app",
+      origin: "https://neat-web-gules.vercel.app",
+    };
+    try {
+      // Stale public RPC saved in localStorage gets migrated automatically and persisted.
+      store.set(
+        "xmr-sol-settings-v1",
+        JSON.stringify({ solanaRpc: "https://api.mainnet-beta.solana.com", moneroNode: DEFAULT_MONERO_MAINNET_NODE }),
+      );
+      const migrated = load();
+      expect(migrated.solanaRpc).toBe("https://neat-web-gules.vercel.app/api/rpc");
+      expect(JSON.parse(store.get("xmr-sol-settings-v1")!).solanaRpc).toBe("https://neat-web-gules.vercel.app/api/rpc");
+
+      // Custom user-configured RPC URL is preserved untouched.
+      store.set(
+        "xmr-sol-settings-v1",
+        JSON.stringify({ solanaRpc: "https://my-private-rpc.example/sol" }),
+      );
+      expect(load().solanaRpc).toBe("https://my-private-rpc.example/sol");
+    } finally {
+      (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+      (globalThis as { location?: Location }).location = prevLocation;
+    }
   });
 });
 
@@ -142,6 +183,15 @@ describe("/api/rpc proxy guard", () => {
     });
     expect(ok.status).toBe(200);
     expect(ok.body.result).toBe(483568187);
+
+    // Same-origin Referer fallback succeeds when privacy extension strips Origin
+    const refOk = await invoke({
+      method: "POST",
+      headers: { referer: "https://neat-web-gules.vercel.app/", "content-type": "application/json" },
+      body: { jsonrpc: "2.0", id: 1, method: "getSlot", params: [] },
+    });
+    expect(refOk.status).toBe(200);
+    expect(refOk.body.result).toBe(483568187);
 
     // Upstream error never echoes API key
     const err = await invoke({

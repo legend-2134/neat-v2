@@ -796,3 +796,14 @@ All four layers shipped live end-to-end (no secrets committed; `thor-owner.json`
   * `/api/rpc`: `getSlot` → `HTTP 200` (live Helius slot); `getProgramAccounts` → `HTTP 403 rpc_method_not_allowed`; foreign `Origin` → `HTTP 403 origin_forbidden`.
   * `/api/otc/health` & `/api/otc/offers`: `HTTP 200`, live signed offer from `GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j` pinned to `69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`.
   * Headless Chrome Playwright audit: `P2P OTC` renders live solver offer (`0.158903176271 XMR/SOL`, `0.314027707–0.4 SOL`, `10` confs, `Fill` enabled); `Private Route` detects `P2P OTC (xmr-ptlc · 1 live)` (`1 live OTC offers`); Privacy Shield + 25-word seed backup gate + live `SOL → ETH` Swap quote (`neat · 30 bps`) all pass with **0 broken `<img>`, 0 console errors, 0 page errors, 0 CSP violations**.
+
+## Chrome SOL Balance Visibility, Stale RPC Auto-Migration & OTC SOL Payout UI (2026-12-19)
+
+* **Stale `localStorage` Solana RPC Auto-Migration (`apps/web/src/settings.ts`, `apps/web/api/rpc.js`):**
+  * Returning browsers with legacy `"solanaRpc": "https://api.mainnet-beta.solana.com"` persisted in `localStorage["xmr-sol-settings-v1"]` are automatically migrated and saved to the production `/api/rpc` default (custom user RPC URLs are preserved untouched).
+  * `apps/web/api/rpc.js` now also accepts a matching same-origin `Referer` header fallback when `Origin` is stripped by Chrome privacy extensions while still rejecting foreign origins and non-allowlisted methods.
+  * `apps/web/src/solana-rpc.ts` checks `r.ok` before `JSON.parse()` so HTTP 403/429/5xx errors surface clear diagnostics instead of opaque parse failures.
+* **SOL Amount Visibility Across Every Surface (`apps/web/src/terminal.ts`, `apps/web/src/main.ts`, `apps/web/index.html`):**
+  * Connected wallet pill (`#sol-label`) displays `<short> · <amount> SOL`, balance labels (`#route-balance`, `#pay-balance`, `#receive-balance`) display `Balance: <amount> SOL` (or explicit inline `Balance: RPC error` + `#sol-status` error when RPC fails instead of silently swallowing errors), and `bindSettings()` now persists the updated RPC URL before re-fetching SOL balance.
+  * `P2P OTC` table (`#otc-offers`) displays an explicit live-computed **`You receive`** SOL payout column for every offer (updating live on `#size` input), and clicking `Fill` opens a native `<dialog id="otc-fill-confirm">` confirmation panel displaying exact `You receive · <X> SOL`, `You sell · <Y> XMR`, rate, confs, maker, program ID, and receiving SOL address before handshake execution.
+* **Verification:** `./scripts/verify-all.sh` → **ALL GATES GREEN, 0 failures, 0 warnings** (`apps/web` 58 unit tests + 1 OTC smoke, `clippy: 0 warnings`).

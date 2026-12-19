@@ -56,8 +56,12 @@ export function createRpcProxyHandler({
 } = {}) {
   return async function handler(req, res) {
     const origin = getHeader(req, "origin") || "";
+    const referer = getHeader(req, "referer") || "";
     const secFetchSite = getHeader(req, "sec-fetch-site") || "";
-    const originAllowed = origin === allowedOrigin || (!origin && secFetchSite === "same-origin");
+    const refererMatches = referer === allowedOrigin || referer.startsWith(allowedOrigin + "/");
+    const originAllowed =
+      origin === allowedOrigin ||
+      (!origin && (secFetchSite === "same-origin" || refererMatches));
 
     if (req.method === "OPTIONS") {
       if (origin !== allowedOrigin) {

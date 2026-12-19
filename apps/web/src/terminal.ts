@@ -40,7 +40,15 @@ type Slot = "source" | "target" | "pay" | "receive";
 const pair: Record<Slot, Token> = { source: "SOL", target: "SOL", pay: "SOL", receive: "XMR" };
 export const supported = () => pair.pay !== pair.receive;
 const balances: Partial<Record<Token, string>> = {};
+const balanceErrors: Partial<Record<Token, string>> = {};
 let pool = "Checking";
+
+function formatBalanceDisplay(val: string, maxFrac = 4): string {
+  const [whole, frac = ""] = val.split(".");
+  if (!frac) return whole;
+  const trimmed = frac.slice(0, maxFrac).replace(/0+$/, "");
+  return trimmed ? `${whole}.${trimmed}` : whole;
+}
 let ready = false;
 let activeStep = 0;
 
@@ -91,8 +99,24 @@ function drawTokens() {
     ["route", pair.source],
     ["pay", pair.pay],
     ["receive", pair.receive],
-  ] as const)
-    el(id + "-balance").textContent = "Balance " + (balances[t] ?? "—");
+  ] as const) {
+    const target = el(id + "-balance");
+    const bal = balances[t];
+    const err = balanceErrors[t];
+    if (bal !== undefined) {
+      target.textContent = "Balance: " + formatBalanceDisplay(bal, 4) + " " + t;
+      target.classList.remove("bad");
+      target.title = bal + " " + t;
+    } else if (err) {
+      target.textContent = "Balance: RPC error";
+      target.classList.add("bad");
+      target.title = err;
+    } else {
+      target.textContent = "Balance: —";
+      target.classList.remove("bad");
+      target.title = "";
+    }
+  }
   for (const b of all("[data-part]")) b.disabled = executing || !balances[pair.pay];
   el("vault-option").hidden = pair.receive !== "XMR";
   el("external-option").hidden = pair.pay !== "XMR";
@@ -125,13 +149,29 @@ export function setBoard(state: string) {
 export function setAccount(pubkey: string, balance?: string) {
   sol = pubkey;
   balances.SOL = balance;
-  el("sol-label").textContent =
-    pubkey.slice(0, 4) + "…" + pubkey.slice(-4) + " · " + (balance ?? "—") + " SOL";
+  if (balance !== undefined) delete balanceErrors.SOL;
+  const tag =
+    balance !== undefined
+      ? formatBalanceDisplay(balance, 4) + " SOL"
+      : balanceErrors.SOL
+        ? "RPC err"
+        : "— SOL";
+  el("sol-label").textContent = pubkey.slice(0, 4) + "…" + pubkey.slice(-4) + " · " + tag;
   if (pair.receive === "SOL" && !field("dest").value) {
     field("dest").value = sol;
     reset();
   }
   drawTokens();
+}
+export function setBalanceError(token: Token, err?: string) {
+  if (err) {
+    balanceErrors[token] = err;
+    delete balances[token];
+  } else {
+    delete balanceErrors[token];
+  }
+  if (token === "SOL" && sol) setAccount(sol, balances.SOL);
+  else drawTokens();
 }
 export function setVault(exists: boolean, addr = "") {
   if (address !== addr) {

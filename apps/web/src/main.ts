@@ -142,10 +142,24 @@ function row(label: string, value: string): HTMLElement {
 
 // ---------------------------------------------------------------- wallets (Solana Wallet Standard only; zero MetaMask)
 
+let solBalanceRequest = 0;
 function refreshSolBalance(pubkey: string) {
+  const req = ++solBalanceRequest;
+  ui.setBalanceError("SOL");
   void balanceLamports(settings.solanaRpc, pubkey).then((n) => {
-    if (account?.address === pubkey) ui.setBalance("SOL", formatUnits(n, SOL_DECIMALS));
-  }).catch(() => {});
+    if (req !== solBalanceRequest || account?.address !== pubkey) return;
+    const exact = formatUnits(n, SOL_DECIMALS);
+    ui.setBalance("SOL", exact);
+    $("sol-account").textContent = `${pubkey}\nBalance: ${exact} SOL`;
+    $("sol-status").textContent = "";
+    $("sol-status").classList.remove("bad");
+  }).catch((e) => {
+    if (req !== solBalanceRequest || account?.address !== pubkey) return;
+    const msg = (e as Error).message || "Solana RPC balance fetch failed";
+    ui.setBalanceError("SOL", msg);
+    $("sol-status").textContent = `SOL balance error: ${msg}`;
+    $("sol-status").classList.add("bad");
+  });
 }
 
 function renderWallets(ws: StdWallet[]) {
@@ -549,6 +563,47 @@ function hideOtc() {
 
 const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 
+let pendingOtcFill: Fill | null = null;
+
+function openOtcFillConfirm(f: Fill) {
+  pendingOtcFill = f;
+  const solReceive = formatUnits(f.solLamports, SOL_DECIMALS);
+  const xmrSell = formatUnits(f.xmrPiconeros, XMR_DECIMALS);
+  const rate = formatUnits(BigInt(f.offer.rate_piconeros_per_sol), XMR_DECIMALS);
+  $("otc-fill-body").textContent = [
+    `You receive · ${solReceive} SOL`,
+    `You sell · ${xmrSell} XMR`,
+    `Rate · ${rate} XMR/SOL`,
+    `Required XMR confs · ${f.offer.required_xmr_confs}`,
+    `Maker · ${f.offer.maker_sol_pubkey}`,
+    `Escrow program · ${PROGRAM_ID_ENV}`,
+    `Receiving SOL wallet · ${account?.address ?? "Connect Solana wallet first"}`,
+  ].join("\n");
+  $("otc-fill-note").textContent = !account
+    ? "Connect your Solana wallet before confirming."
+    : !vault
+      ? "Unlock your local Neat XMR Vault before confirming."
+      : "Atomic PTLC escrow: maker funds SOL first; XMR locks only after escrow verification.";
+  $<HTMLDialogElement>("otc-fill-confirm").showModal();
+}
+
+async function confirmAndRunOtcFill() {
+  const f = pendingOtcFill;
+  if (!f || otcBusy) return;
+  pendingOtcFill = null;
+  $<HTMLDialogElement>("otc-fill-confirm").close();
+  resetQuote();
+  ui.setOtcActive(true);
+  $("otc-steps").replaceChildren();
+  $("otc-steps").hidden = false;
+  for (const action of document.querySelectorAll<HTMLButtonElement>("#otc-offers button,#refresh,#size,#quote")) action.disabled = true;
+  await takeOtc(f);
+  hideOtc();
+  ui.field("size").disabled = ui.field("refresh").disabled = false;
+  resetQuote();
+  ui.setOtcActive(false);
+}
+
 function showOtc(fills: Fill[], why: string, fromSwap = true) {
   ui.setBoard("Live");
   if (fromSwap) {
@@ -569,7 +624,8 @@ function showOtc(fills: Fill[], why: string, fromSwap = true) {
     const cell = (t: string) => { const td = document.createElement("td"); td.textContent = t; return td; };
     const rate = formatUnits(BigInt(f.offer.rate_piconeros_per_sol), XMR_DECIMALS);
     const size = `${formatUnits(BigInt(f.offer.min_sol_lamports), SOL_DECIMALS)}–${formatUnits(BigInt(f.offer.max_sol_lamports), SOL_DECIMALS)}`;
-    const get = `${formatUnits(f.solLamports, SOL_DECIMALS)} SOL for ${formatUnits(f.xmrPiconeros, XMR_DECIMALS)} XMR`;
+    const solOut = `${formatUnits(f.solLamports, SOL_DECIMALS)} SOL`;
+    const get = `${solOut} for ${formatUnits(f.xmrPiconeros, XMR_DECIMALS)} XMR`;
     const td = document.createElement("td");
     const b = document.createElement("button");
     b.textContent = "Fill";
@@ -577,24 +633,15 @@ function showOtc(fills: Fill[], why: string, fromSwap = true) {
     b.dataset.offer = f.offer.offer_id;
     b.className = i === 0 ? "primary" : "";
     b.disabled = otcBusy;
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       if (otcBusy) return;
-      resetQuote();
-      ui.setOtcActive(true);
-      $("otc-steps").replaceChildren();
-      $("otc-steps").hidden = false;
-      for (const action of document.querySelectorAll<HTMLButtonElement>("#otc-offers button,#refresh,#size,#quote")) action.disabled = true;
-      await takeOtc(f);
-      hideOtc();
-      ui.field("size").disabled = ui.field("refresh").disabled = false;
-      resetQuote();
-      ui.setOtcActive(false);
+      openOtcFillConfirm(f);
     });
     td.append(b);
-    tr.append(cell("Sell XMR"), cell(rate), cell(size), cell(String(f.offer.required_xmr_confs)), td);
+    tr.append(cell("Sell XMR"), cell(solOut), cell(rate), cell(size), cell(String(f.offer.required_xmr_confs)), td);
     const info = document.createElement("tr");
     const terms = cell(get + " · " + short(f.offer.maker_sol_pubkey));
-    terms.colSpan = 5;
+    terms.colSpan = 6;
     info.append(terms);
     const group = document.createDocumentFragment();
     group.append(tr, info);
@@ -2180,6 +2227,8 @@ function bindSettings() {
     if (!err) {
       const rpcChanged = next.solanaRpc !== settings.solanaRpc;
       const otcChanged = next.otcBoard !== settings.otcBoard;
+      settings = next;
+      settingsMod.save(settings);
       if (rpcChanged) {
         ui.setBalance("SOL");
         if (account) refreshSolBalance(account.address);
@@ -2191,8 +2240,6 @@ function bindSettings() {
         liveOtcOfferCount = 0;
         ui.setBoard(next.otcBoard ? "Configured" : "Off");
       }
-      settings = next;
-      settingsMod.save(settings);
       void refreshReceived();
       if (otcChanged) updateRoutePreview();
       if (otcChanged && next.otcBoard) void refreshOtcBook(false);
@@ -2275,6 +2322,8 @@ async function main() {
   });
   window.addEventListener("pagehide", zeroizeVolatileSession);
   window.addEventListener("beforeunload", zeroizeVolatileSession);
+  $("otc-fill-go").addEventListener("click", () => void confirmAndRunOtcFill());
+  $("otc-fill-confirm").addEventListener("close", () => { pendingOtcFill = null; });
   $("send-confirm").addEventListener("click", () => void executeVaultSend());
   $("route-execute").addEventListener("click", () => {
     if (!pendingRouteDraft) return;
@@ -2319,7 +2368,34 @@ $("wallet-card").addEventListener("close", () => {
   pendingVaultSend = null;
   $("send-confirm").hidden = true;
 });
-$("size").oninput = () => { hideOtc(); };
+$("size").oninput = () => {
+  const raw = $<HTMLInputElement>("size").value.trim();
+  if (!raw) {
+    if (lastVerifiedOffers.length) {
+      const now = nowUnix();
+      const fills: Fill[] = lastVerifiedOffers
+        .filter((o) => o.expires_at_unix > now)
+        .map((offer) => {
+          const solLamports = BigInt(offer.min_sol_lamports);
+          const xmrPiconeros = (solLamports * BigInt(offer.rate_piconeros_per_sol) + 999_999_999n) / 1_000_000_000n;
+          return { offer, solLamports, xmrPiconeros };
+        });
+      showOtc(fills, "Live signed offers", false);
+    } else {
+      hideOtc();
+    }
+    return;
+  }
+  try {
+    const xmr = parseUnits(raw, XMR_DECIMALS);
+    if (xmr > 0n && lastVerifiedOffers.length) {
+      const fills = rankFills(lastVerifiedOffers, xmr, nowUnix());
+      showOtc(fills, fills.length ? `Live payout for ${raw} XMR` : `No offer matches ${raw} XMR`, false);
+      return;
+    }
+  } catch { /* fall through */ }
+  hideOtc();
+};
 $("refresh").addEventListener("click", () => void refreshOtcBook(true));
 
 ui.mount(
