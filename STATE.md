@@ -429,3 +429,26 @@ Test totals: Lean 22 theorems / 96 vectors; program host 3; xmr-core 87 (54 + 21
    authority decision. Re-run `./scripts/verify-all.sh` before deploying, and get an external audit first (the program and protocol
    had one internal audit pass; C1 was found and fixed).
 7. A Monero transaction builder (or wallet integration) for the embedded vault, before advertising one-click XMR→SOL from the vault.
+
+## thor-bootstrap CLI (`scripts/thor-bootstrap`, owner directive 2026-12-19)
+
+Node/TS (cosmjs, hand-built Solana tx byte-identical to @solana/web3.js v3). `npm test` → 72 passed (+6 live tests, which pass with
+`LIVE=1`); `npm run typecheck` clean. Commands: `init-wallets`, `check-name`, `bridge-sol-to-rune` (dry-run default, hard cap
+0.40 SOL = 400,000,000 lamports enforced before any network call), `register-thorname` (dry-run default; 3 sequential txs),
+`write-public`, `stagenet-address`. Secrets are ONLY in `~/.config/xmr-sol-ptlc/secrets/` (dir 700, files 600, re-checked on every read,
+refused if inside the repo). The repo `.gitignore` gained defense-in-depth entries, and the CLI refuses to run if they are removed.
+
+Executed 2026-12-19 (public values only):
+* `init-wallets` → owner `thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp`, relay `thor1ede6r0xgfgclygmaychkex2v3y3uq90xamtkwx`.
+* `bridge-sol-to-rune --amount-sol 0.32 --sol-pubkey 2iVcXi6…opak` (default Solana CLI key): **aborted, balance 0.00457653 SOL**.
+  Re-run with `--offline-sol` (quote only): 32,000,000 (1e8) in → expected **41.3765727 RUNE** to the owner, fees 0.04141799 RUNE
+  (9 bps), vault `DrFFyFJt6v2t3HYkejrXGXQjeZZSpUG2wPCogmQonHrA` (matched fresh inbound), memo `=:r:thor1x94m…tqp:4054904124`,
+  quote expiry 889 s. Nothing signed or broadcast.
+
+Upstream discrepancies vs the directive (from `scripts/thor-bootstrap/SOURCES.md`):
+* THORName memo field 7 `<MULTIPLIER>` is `PreferredAssetOutboundFeeMultiplier` (−1..10000; live mimir default 200): it controls
+  how much affiliate RUNE accrues before auto-swapping to SOL. It is **not** an affiliate fee (bps come from swap memos).
+* TNS fees live: 10 RUNE registration + 20 base units/block (1.0512 RUNE/year) plus one free year; `(10+years)` RUNE ≈ 2.9 years.
+  The alias-only update can carry amount 0 (the 0.02 native fee is charged anyway).
+* Live SOL inbound/quote has no `router` field (direct transfer + SPL Memo); the tool aborts if one ever appears.
+* `--execute` paths (Solana broadcast; THORNode `POST /cosmos/tx/v1beta1/txs` via liquify) are untested by design.

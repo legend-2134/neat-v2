@@ -1,0 +1,52 @@
+// Generates the strict security headers (Vercel vercel.json + Cloudflare/Netlify _headers)
+// from explicit origin allowlists. No wildcards, no third-party scripts or CDNs.
+//   CSP_SOLANA_RPC   comma-separated Solana RPC origins
+//   CSP_THORNODE     comma-separated THORNode API origins
+//   CSP_MONERO       comma-separated Monero node / LWS origins (kept separate from Solana)
+//   CSP_SERVICES     comma-separated relay / OTC board origins
+import { writeFileSync, mkdirSync } from "node:fs";
+
+const list = (v, d) => (process.env[v] ?? d).split(",").map((s) => s.trim()).filter(Boolean);
+const origin = (u) => {
+  const x = new URL(u);
+  if (x.protocol !== "https:" && x.hostname !== "localhost" && x.hostname !== "127.0.0.1") throw new Error(`${u}: https required`);
+  return x.origin;
+};
+const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map(origin);
+const thor = list("CSP_THORNODE", "https://thornode.ninerealms.com,https://gateway.liquify.com,https://stagenet-thornode.ninerealms.com").map(origin);
+const monero = list("CSP_MONERO", "").map(origin);
+const services = list("CSP_SERVICES", "").map(origin);
+const overlap = monero.filter((m) => solana.some((s) => new URL(s).host === new URL(m).host));
+if (overlap.length) throw new Error(`Monero origins must not share a host with Solana RPC: ${overlap.join(", ")}`);
+
+export const csp = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  `connect-src 'self' ${[...solana, ...thor, ...monero, ...services].join(" ")}`.trim(),
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "object-src 'none'",
+].join("; ");
+
+const headers = {
+  "Content-Security-Policy": csp,
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Embedder-Policy": "require-corp",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+};
+
+if (process.argv[1]?.endsWith("headers.mjs")) {
+  mkdirSync("public", { recursive: true });
+  writeFileSync("public/_headers", "/*\n" + Object.entries(headers).map(([k, v]) => `  ${k}: ${v}`).join("\n") + "\n");
+  writeFileSync("vercel.json", JSON.stringify({ headers: [{ source: "/(.*)", headers: Object.entries(headers).map(([key, value]) => ({ key, value })) }] }, null, 2) + "\n");
+  console.log("wrote public/_headers and vercel.json");
+}

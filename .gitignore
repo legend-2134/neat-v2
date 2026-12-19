@@ -1,3 +1,10 @@
 /target
 /programs/xmr-ptlc/target
 /formal/.lake
+
+# thor-bootstrap (secrets never live in the repo; these entries are defense-in-depth and are
+# verified by scripts/thor-bootstrap before it runs)
+/scripts/thor-bootstrap/node_modules/
+thor-owner.json
+thor-relay.json
+.env

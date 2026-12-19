@@ -1,0 +1,39 @@
+{
+  "name": "thor-bootstrap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "THORChain affiliate THORName bootstrap CLI (wallets, SOL->RUNE bridge, THORName registration). Dry-run by default.",
+  "bin": {
+    "thor-bootstrap": "./src/cli.ts"
+  },
+  "scripts": {
+    "cli": "tsx src/cli.ts",
+    "test": "vitest run",
+    "test:live": "LIVE=1 vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cosmjs/amino": "^0.39.0",
+    "@cosmjs/crypto": "^0.39.0",
+    "@cosmjs/encoding": "^0.39.0",
+    "@cosmjs/proto-signing": "^0.39.0",
+    "@noble/curves": "^2.5.1",
+    "@noble/hashes": "^2.5.1",
+    "@scure/base": "2.2.0",
+    "@scure/bip39": "^2.5.0",
+    "cosmjs-types": "^0.11.0"
+  },
+  "devDependencies": {
+    "@solana/web3.js": "^3.2.1",
+    "@types/node": "^26.6.12",
+    "protobufjs": "^8.8.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "@scure/base": "2.2.0"
+  },
+  "//": "@scure/base pinned to 2.2.0: >=2.3.0 rejects the limit=Infinity that @cosmjs/encoding 0.39 fromBech32 passes (RangeError: limit: expected safe integer)."
+}
