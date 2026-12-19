@@ -78,7 +78,63 @@ Command: `./formal/check.sh` → exit 0.
   creates a brand-new escrow funded by Bob, which hurts nobody. Clients must never reuse
   `swap_id`.
 
-## Phase 2 — program — pending
+## Phase 2 — Pinocchio SBPFv3 program — GATE 2 GREEN
+
+Commands:
+```
+./scripts/build-program.sh          # cargo build-sbf --tools-version v1.59 --arch v3 --sbf-out-dir ../../target/deploy
+(cd programs/xmr-ptlc && cargo test)   # host unit tests: 3 passed, 0 warnings
+cargo test -p swap-sim --test differential --test constants -- --nocapture
+```
+
+| Metric | Value |
+|---|---|
+| `target/deploy/xmr_ptlc.so` | **19,720 bytes** (< 25,600 hard; stretch < 16,384 not reached) |
+| ELF | EM_BPF, e_flags 0x3 (SBPFv3), 3 program headers: R @ 0x0, X @ 0x1_0000_0000 |
+| Deploy rent (SIMD-0437 step 3) | (19,720 + 173) × 2,575 + 422,300 = **51,646,775 lamports** (≈ 0.0516 SOL) |
+| Escrow rent-exempt minimum (232 B, Rent sysvar) | 2,505,600 lamports, read dynamically on-chain |
+| Compiler warnings | 0 (SBF build), 0 (host build/test) |
+| Lean differential replay | **94/94 steps, 11/11 scenarios exact** (verdict, error code, balances, escrow state/lamports/amount/revealed secret) under `LiteSVM::with_mainnet_features()` (snapshot 2026-09-27, SBPFv3 active) |
+| On-chain deps (`programs/xmr-ptlc/Cargo.lock`) | five8, five8_const, five8_core, pinocchio 0.10.2, pinocchio-system 0.5.0, solana-account-view, solana-address 2.5.0, solana-define-syscall, solana-instruction-view, solana-program-error. **No curve25519-dalek, no borsh** (script fails if either appears) |
+
+CU per instruction (successful steps of the vector replay, `target/cu_report.json`):
+
+| instruction | CU |
+|---|---|
+| init_escrow | 10,337 – 14,837 (varies with the PDA bump search in `try_find_program_address`; includes 2× subgroup checks + System CreateAccount CPI) |
+| lock_claim | 301 |
+| finalize_claim | 2,623 – 2,902 |
+| expire_claim_lock | 304 |
+| lock_cancel | 308 |
+| execute_refund | 2,629 |
+| slash_grief | 326 |
+| close_escrow | 232 – 233 |
+
+### Implementation notes
+* `#![no_std]`, `no_allocator!()`, `nostd_panic_handler!()` (location-only `sol_panic_`, no `core::fmt` in our code), no `msg!`, explicit `ProgramError::Custom(n)` codes identical to Lean.
+* Profile: opt-level "z", lto "fat", codegen-units 1, panic "abort", strip "symbols".
+* Curve checks use only `sol_curve_validate_point` / `sol_curve_group_op` (ADD, MUL) on CURVE25519_EDWARDS.
+* Rent: raw `sol_get_sysvar(Rent)` read + integer math (threshold 2.0 or 1.0/SIMD-0194). Pinocchio's
+  `try_minimum_balance` was avoided: it links a soft-float fallback.
+* PDA `[b"ptlc", swap_id, bob]` with canonical bump (`try_find_program_address`) so there is exactly one escrow per (swap, maker).
+* Pre-funded-PDA griefing: if the PDA already holds lamports, init uses Transfer + Allocate + Assign instead of CreateAccount.
+* Payouts move exactly `amount`; the escrow keeps its rent reserve until `close_escrow` zeroes data, pays all lamports to the authorised closer and closes the account.
+
+### Edge cases discovered
+1. **Non-canonical point encodings (found while implementing, not in the Lean abstraction).** `validate_point` (dalek
+   `decompress`) accepts y ≥ p aliases and the sign-bit-set identity `[1,0,…,0,0x80]`. The latter decodes to 𝒪, differs
+   from the `[1,0,…,0]` byte check, and *passes* `(L−1)·P + P = 𝒪`. Separately, a non-canonical `S_a` makes `MUL(s,G) == S_a`
+   byte-equality unsatisfiable, so a malicious Bob could brick Alice's claim. Fix: a pure-byte canonical-encoding check
+   (masked y < p and y ≠ 1) runs before the subgroup check. Byte equality of stored points is then exactly point equality.
+   Covered by red-team tests (Phase 5).
+2. **Toolchain: platform-tools v1.48 (cargo-build-sbf 2.3.13 default) emits a pre-final SBPFv3 ELF** (EM_SBPF=263, text @0,
+   6 segments). Mainnet's strict v3 loader (solana-sbpf 0.21) rejects it ("invalid file header"). v1.52 dropped the
+   `sbpfv3-solana-solana` triple. **v1.59 (2026-12-17) emits the final layout** and works with cargo-build-sbf 2.3.13 via
+   `--tools-version v1.59`. The global Solana CLI was left at 2.3.13 (other projects depend on it).
+3. Host test toolchain: LiteSVM 0.17/0.18 pull agave 4.3+/4.4 (rustc ≥ 1.97.1); pinned **LiteSVM 0.16.0** (agave 4.2.2,
+   solana-sbpf 0.21.1, still carries the mainnet feature snapshot with SBPFv3). `.cargo/config.toml` sets
+   `incompatible-rust-versions = "fallback"` with workspace `rust-version = "1.96"`.
+4. `solana-address` pinned to 2.5.0 in the program lockfile (2.6+ needs rustc 1.89; kept after moving to v1.59 for lockfile stability).
 ## Phase 3 — xmr-core — pending
 ## Phase 4 — rfq-engine — pending
 ## Phase 5 — red team + simulator — pending

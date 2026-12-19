@@ -1,0 +1,28 @@
+[package]
+name = "xmr-ptlc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Standalone workspace: built by platform-tools rustc 1.84 with its own lockfile,
+# which is audited to contain no curve25519-dalek / borsh.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+pinocchio = { version = "=0.10.2", default-features = false, features = ["cpi"] }
+pinocchio-system = "=0.5.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
