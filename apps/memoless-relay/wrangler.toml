@@ -1,0 +1,49 @@
+# memoless-relay — NOT deployed. Do not run `wrangler deploy` / `wrangler secret put` without
+# the owner's sign-off.
+#
+# Secrets (set with `wrangler secret put`, never in this file):
+#   RELAY_MNEMONIC     relay hot wallet, 24-word BIP-39; HD path m/44'/931'/0'/0/0, prefix thor
+#   TURNSTILE_SECRET   Cloudflare Turnstile secret key
+#
+# Required vars (the Worker refuses to serve with HTTP 500 relay_misconfigured if unset):
+#   AFFILIATE_THORNAME, AFFILIATE_BPS, CORS_ALLOWED_ORIGINS
+#
+# Dev-only Turnstile bypass: RELAY_MODE="dev" AND TURNSTILE_DEV_BYPASS="1" AND
+# TURNSTILE_DEV_BYPASS_TOKEN (>= 16 chars, put it in .dev.vars). Setting either bypass var while
+# RELAY_MODE is "production" makes the Worker refuse to start.
+
+name = "memoless-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[vars]
+RELAY_MODE = "production"
+# AFFILIATE_THORNAME = ""          # REQUIRED: our THORName (set before deploy)
+# AFFILIATE_BPS = ""               # REQUIRED: 0..1000
+# CORS_ALLOWED_ORIGINS = ""        # REQUIRED: comma-separated https origins
+THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api"
+THOR_CHAIN_ID = "thorchain-1"
+RATE_LIMIT_MAX = "5"
+RATE_LIMIT_WINDOW_SECONDS = "600"
+MAX_DAILY_RUNE_1E8 = "200000000"            # 2.0 RUNE
+REGISTRATION_DEPOSIT_1E8 = "0"              # MsgDeposit coin; the memoless cost is charged separately
+NATIVE_FEE_1E8_FALLBACK = "2000000"         # 0.02 RUNE; max(this, /thorchain/network native_tx_fee_rune)
+MEMOLESS_COST_MULTIPLIER_BPS = "40000"      # budget 4x MemolessTxnCost when a cost slope is set
+MAX_REGISTRATION_COST_1E8 = "20000000"      # refuse when native fee + memoless estimate > 0.2 RUNE
+MAX_BODY_BYTES = "4096"
+MIN_PICONEROS = "10000000000"               # 0.01 XMR
+MAX_PICONEROS = "100000000000000"           # 100 XMR
+MIN_TTL_SECONDS = "1800"
+POLL_INTERVAL_MS = "3000"
+POLL_MAX_ATTEMPTS = "20"
+# TURNSTILE_EXPECTED_HOSTNAMES = ""
+# TURNSTILE_EXPECTED_ACTION = "memoless_register"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "RelayLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayLimiter"]

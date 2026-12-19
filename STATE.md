@@ -452,3 +452,52 @@ Upstream discrepancies vs the directive (from `scripts/thor-bootstrap/SOURCES.md
   The alias-only update can carry amount 0 (the 0.02 native fee is charged anyway).
 * Live SOL inbound/quote has no `router` field (direct transfer + SPL Memo); the tool aborts if one ever appears.
 * `--execute` paths (Solana broadcast; THORNode `POST /cosmos/tx/v1beta1/txs` via liquify) are untested by design.
+
+## Phase 10 — in-browser Monero signer + memoless RUNE relay — GATE 10 GREEN
+
+### 10.1 `crates/xmr-signer-wasm`
+`cargo test -p xmr-signer-wasm` → **34 tests + 2 compile_fail doctests** (5 unit, 2 distribution, 19 adversarial decoy, 6 signing);
+wasm32 check clean; clippy 0 warnings; xmr-core still green. Library: **monero-wallet =0.2.0** (monero-oxide: monero-oxide 0.1,
+monero-clsag 0.1, monero-bulletproofs 0.1), `default-features = false, features = ["std"]` (no RPC client, generators built lazily
+at runtime). No networking crates in the wasm tree. The only JS import is the crypto RNG.
+* **Sizes** (release, no wasm-opt): after wasm-bindgen `xmr_signer_wasm_bg.wasm` **951,724 B raw / 340,742 B gzip -9**
+  (+ JS glue 17,106 / 4,127). Raw cargo artefact 1,519,149 / 449,406.
+* **Decoys:** wallet2 `gamma_picker` (monero @ ac5ef17, `src/wallet/wallet2.cpp` l.1091–1156, 75-count l.9958/9999): gamma shape
+  19.28, **scale 1/1.61** (the directive's "rate = 1/1.61" is wallet2's scale; implemented as wallet2), exp, 1200 s unlock shift or
+  1800 s recent window, average output time over the last year, 10-block spendable rule. 75 candidates per input (incl. the real one),
+  all inputs merged + deduplicated + **sorted ascending into ONE `/get_outs` body** that the caller sends verbatim.
+* **Fail-closed, 0 retries:** `DecoyRequest` is not `Clone` and `select(self, …)` consumes it (the compile_fail doctests prove reuse
+  cannot compile; in JS the plan is consumed by `buildAndSign`). Typed abort on empty / short / long / reordered (checked via
+  per-index block heights) / non-OK / `untrusted` / any `unlocked:false` / any non-canonical, identity or torsioned key or mask /
+  a real output whose key or commitment differs from the wallet's record. Every adversarial test asserts the mock node saw **exactly 1 request**.
+* **Signing:** `SignableTransaction` (CLSAG + Bulletproofs+, ring 16), payment + change to the vault primary address; THORChain intent
+  requires a Monero mainnet standard address, PTLC lock a standard address on the intent network. Fee from `get_fee_estimate` (priority
+  1–4, rate cap). Key material `Zeroizing` / `ZeroizeOnDrop`. The spend key exists only inside the WASM call (vault unsealed from
+  sealed blob + PIN). Output `{tx_hex, tx_hash, key_images, fee, weight, change}`.
+* **Verification:** each signed tx is re-parsed with monero-oxide and checked directly against the library: CLSAG per input,
+  Bulletproofs+, commitment balance `Σpseudo == ΣoutPk + fee·H`, key images == xmr-core `key_image` (itself checked against the
+  official vectors), and recipient and change scanned with xmr-core l1. Bit-flip and wrong-ring-member tampering fails verification.
+  Distribution check over 50,000 draws: recent fraction 0.0570 vs 0.0572 theory; CDF at the theoretical median 0.4983.
+* **Limits:** no monerod → no regtest/consensus acceptance, synthetic rings, wallet2 `tx_sanity_check` not exercised. **Zero tolerance
+  for locked entries is per the directive, but locked *spares* (never placed in a ring) also abort, which is estimated at ~10% of real
+  attempts; owner decision.** No subaddress inputs/change; no payment proofs (random per-signing outgoing view key); production-cost
+  Argon2 inside the worker not timed.
+
+### 10.2 `apps/memoless-relay` (Cloudflare Worker, not deployed)
+`npm test` → **81 passed** (6 files); `tsc --noEmit` clean. Every refusal happens before RUNE is spent:
+* CORS allowlist → per-IP sliding window (5 / 10 min, Durable Object `RelayLimiter`, sqlite migration) → 4 KB strict JSON
+  (any memo field → `memo_not_allowed`, unknown fields rejected) → SOL (32-byte base58) and XMR (mainnet standard only, Keccak checksum,
+  distinct errors per class, prime-order key check) validation → Turnstile siteverify (dev bypass only with
+  `RELAY_MODE=dev` + `TURNSTILE_DEV_BYPASS=1` + ≥ 16-char constant-time token; refuses to start if either is set in prod).
+* Server-built memo with OUR affiliate + bps from env (refuses to start if unset), ≤ 250 bytes incl. `REFERENCE:XMR.XMR:`.
+* Availability gate (halt mimirs, XMR inbound, `XMR.XMR` pool Available, TTL) → clean 503 before spending. Live check via
+  `wrangler dev --local` (read-only GETs to liquify) returned `503 xmr_unavailable (HALTXMRCHAIN=1)`; the 6th request got 429.
+* Atomic daily RUNE cap (2.0 RUNE default) with reservation refund on every pre-acceptance failure; per-registration cost =
+  deposit + native fee + memoless cost (live `MEMOLESSTXNCOST=2000000` with a slope, budgeted at 4× base ≈ 0.10 RUNE).
+* Signs MsgDeposit with `RELAY_MNEMONIC` (`wrangler secret`; the thor-relay wallet only, never the owner) → polls `/memo/{hash}` →
+  encodes the largest amount ≤ requested → waits for a strictly later block → preflight (`memo/check`, `memo/XMR.XMR/{ref}`,
+  HaltMemoless) → fresh XMR inbound → `{registration_hash, reference, inbound_address, exact_piconeros, amount_1e8, expiry_height, ttl_seconds}`.
+* MsgDeposit and TxRaw are byte-identical to protobufjs built from the upstream .proto and to the cosmjs `signDirect` pipeline.
+* **Owner decision:** upstream (`handler_reference_memo.go`) charges `MemolessTxnCost` from the signer's balance separately, and a
+  `REFERENCE:` deposit's own coin appears to go to Asgard, so `REGISTRATION_DEPOSIT_1E8 = 0` by default (configurable). Confirm on a live network
+  before go-live. No sequence manager yet: two concurrent registrations can collide (the second refunds its reservation and returns 502).
