@@ -3,4 +3,5 @@
 
 pub mod chain;
 pub mod points;
+pub mod sim;
 pub mod vectors;

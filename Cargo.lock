@@ -3738,6 +3738,7 @@ name = "swap-sim"
 version = "0.1.0"
 dependencies = [
  "curve25519-dalek",
+ "ed25519-dalek",
  "litesvm",
  "num-bigint 0.4.8",
  "rand_core 0.6.4",
@@ -3753,6 +3754,7 @@ dependencies = [
  "solana-transaction-error",
  "xmr-core",
  "xmr-ptlc",
+ "zeroize",
 ]
 
 [[package]]

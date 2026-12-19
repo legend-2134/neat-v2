@@ -34,8 +34,9 @@ Command: `./formal/check.sh` → exit 0.
 
 * Source audit: no `sorry` / `admit` / `axiom` in any Lean source.
 * `lake build`: 0 errors, 0 warnings.
-* `#print axioms` on all 20 theorems: only `propext`, `Classical.choice`, `Quot.sound`.
-* `vectors.json`: 11 scenarios, 94 steps (valid + invalid transitions).
+* `#print axioms` on all **22** theorems: only `propext`, `Classical.choice`, `Quot.sound`.
+* `vectors.json`: 11 scenarios, **96** steps (valid + invalid transitions).
+* (Numbers updated after the audit remediation: `lock_claim` now takes Bob's co-signature; see **Audit remediation**.)
 
 ### Model
 * Subgroup ⟨G⟩ ≅ ℤ/L, `Point.sub k` = k·G with k < L (canonical encoding). Torsion
@@ -59,6 +60,7 @@ Command: `./formal/check.sh` → exit 0.
 | Directive name | Lean theorem(s) |
 |---|---|
 | claim_cancel_mutual_exclusion | `claim_cancel_mutual_exclusion`, `finalize_requires_claim_lock`, `refund_requires_cancel_lock`, `lock_cancel_blocked_after_claim_lock` |
+| (added, audit C1) Bob's approval gate | `claim_requires_bob_approval`, `claimed_implies_approved_lock` |
 | no_secret_before_lock | `no_secret_before_lock` (lock_claim / lock_cancel / expire take no scalar, change no secret and no balance), `slash_reveals_nothing` |
 | anti_griefing_liveness | `anti_griefing_liveness` (≥ t2: Alice slashes, paid exactly `amount`, rent stays; < t2: Bob reaches `Refunded` revealing s_b from Open/ClaimLocked/CancelLocked within the windows) |
 | close_escrow_preserves_secret_availability | `close_escrow_preserves_secret_availability`, `close_requires_terminal`, `close_pays_only_rent`, `closed_is_dead` |
@@ -89,26 +91,26 @@ cargo test -p swap-sim --test differential --test constants -- --nocapture
 
 | Metric | Value |
 |---|---|
-| `target/deploy/xmr_ptlc.so` | **19,720 bytes** (< 25,600 hard; stretch < 16,384 not reached) |
+| `target/deploy/xmr_ptlc.so` | **20,112 bytes** after the co-sign gate (19,720 before) — < 25,600 hard; stretch < 16,384 not reached |
 | ELF | EM_BPF, e_flags 0x3 (SBPFv3), 3 program headers: R @ 0x0, X @ 0x1_0000_0000 |
-| Deploy rent (SIMD-0437 step 3) | (19,720 + 173) × 2,575 + 422,300 = **51,646,775 lamports** (≈ 0.0516 SOL) |
+| Deploy rent (SIMD-0437 step 3) | (20,112 + 173) × 2,575 + 422,300 = **52,656,175 lamports** (≈ 0.0527 SOL) |
 | Escrow rent-exempt minimum (232 B, Rent sysvar) | 2,505,600 lamports, read dynamically on-chain |
 | Compiler warnings | 0 (SBF build), 0 (host build/test) |
-| Lean differential replay | **94/94 steps, 11/11 scenarios exact** (verdict, error code, balances, escrow state/lamports/amount/revealed secret) under `LiteSVM::with_mainnet_features()` (snapshot 2026-09-27, SBPFv3 active) |
+| Lean differential replay | **96/96 steps, 11/11 scenarios exact** (verdict, error code, balances, escrow state/lamports/amount/revealed secret) under `LiteSVM::with_mainnet_features()` (snapshot 2026-09-27, SBPFv3 active) |
 | On-chain deps (`programs/xmr-ptlc/Cargo.lock`) | five8, five8_const, five8_core, pinocchio 0.10.2, pinocchio-system 0.5.0, solana-account-view, solana-address 2.5.0, solana-define-syscall, solana-instruction-view, solana-program-error. **No curve25519-dalek, no borsh** (script fails if either appears) |
 
 CU per instruction (successful steps of the vector replay, `target/cu_report.json`):
 
 | instruction | CU |
 |---|---|
-| init_escrow | 10,337 – 14,837 (varies with the PDA bump search in `try_find_program_address`; includes 2× subgroup checks + System CreateAccount CPI) |
-| lock_claim | 301 |
-| finalize_claim | 2,623 – 2,902 |
-| expire_claim_lock | 304 |
+| init_escrow | 10,335 – 14,835 (varies with the PDA bump search in `try_find_program_address`; includes 2× subgroup checks + System CreateAccount CPI) |
+| lock_claim (Alice + Bob co-sign) | 348 |
+| finalize_claim | 2,626 – 2,905 |
+| expire_claim_lock | 306 |
 | lock_cancel | 308 |
-| execute_refund | 2,629 |
-| slash_grief | 326 |
-| close_escrow | 232 – 233 |
+| execute_refund | 2,632 |
+| slash_grief | 331 |
+| close_escrow | 236 – 237 |
 
 ### Implementation notes
 * `#![no_std]`, `no_allocator!()`, `nostd_panic_handler!()` (location-only `sol_panic_`, no `core::fmt` in our code), no `msg!`, explicit `ProgramError::Custom(n)` codes identical to Lean.
@@ -137,7 +139,7 @@ CU per instruction (successful steps of the vector replay, `target/cu_report.jso
 4. `solana-address` pinned to 2.5.0 in the program lockfile (2.6+ needs rustc 1.89; kept after moving to v1.59 for lockfile stability).
 ## Phase 3 — xmr-core (Monero crypto, vault, LWS, Split & Sweep) — GATE 3 GREEN
 
-Commands: `cargo test -p xmr-core` → **41 passed**; `cargo check -p xmr-core --target wasm32-unknown-unknown` → ok;
+Commands: `cargo test -p xmr-core` → **45 passed** (41 + 4 remediation tests); `cargo check -p xmr-core --target wasm32-unknown-unknown` → ok;
 `cargo build` / `cargo clippy --all-targets` → 0 warnings.
 
 | Module | Contents | Tests |
@@ -160,7 +162,7 @@ Caveats (honest):
 * LWS `rct` field layout is a documented local format; the API is a subset of monero-lws. No concrete HTTP transport is bundled.
 ## Phase 4 — rfq-engine (Maker RFQ, fast-fill tiers) — GATE 4 GREEN
 
-Commands: `cargo test -p rfq-engine` → **16 passed**; 0 rustc / clippy warnings. Deps: ed25519-dalek 2.2 (`verify_strict`), sha2 0.10.
+Commands: `cargo test -p rfq-engine` → **22 passed** (16 + 6 remediation tests); 0 rustc / clippy warnings. Deps: ed25519-dalek 2.2 (`verify_strict`), sha2 0.10.
 
 * `QuoteRequest { direction, base_amount, max_slippage_bps, desired_tier, request_id }` carries **no addresses** (a test destructures
   every field, so adding one fails to compile).
@@ -175,4 +177,79 @@ Commands: `cargo test -p rfq-engine` → **16 passed**; 0 rustc / clippy warning
 
 Design choices to note: `fee_bps` is capped but not re-derived from a router mid (an honest maker with a slightly different mid
 would otherwise be rejected); the taker is protected by the all-in slippage bound.
-## Phase 5 — red team + simulator — pending
+## Audit remediation (independent security review after Gates 3/4)
+
+A read-only security-auditor pass over the program, xmr-core and rfq-engine found the following. All fixed, with tests:
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| **C1** | **Critical** | **Alice could claim Bob's SOL without ever locking XMR.** The directive's `lock_claim` is signed by Alice alone and gated only by `t1_cancel_start`; nothing tied the claim path to the XMR lock. With Bob funding first (the order the refund path assumes), Alice could `lock_claim` + `finalize_claim(s_a)` with no XMR, or with an unconfirmed lock she then double-spends. Alice locking first instead lets Bob ransom her XMR with no recourse. The Lean proofs held because the model has no XMR side. (Also found independently while building Split & Sweep.) | **Deviation from the directive's instruction list:** `lock_claim` now requires **Bob's co-signature** (accounts `[alice, escrow, bob]`). Bob co-signs only after verifying the XMR lock (exact amount via shared view key, required confirmations). No new state; the 5-state machine, timelocks and every other arm are unchanged. Alice stays protected: if Bob never approves, he must `lock_cancel` + `execute_refund` (revealing `s_b`, so she recovers her XMR) or she slashes at t2. Lean: `Ix.lockClaim signer cosigner`, theorems `claim_requires_bob_approval`, `claimed_implies_approved_lock`; vectors add no-approval / wrong-co-signer cases; red-team `alice_cannot_claim_without_bobs_approval`. |
+| H1 | High | Late or failed reveals leak secrets: a `finalize_claim` landing at ≥ t1r (or a bundled `lock_claim`+`finalize_claim` landing at ≥ t1c) fails yet publishes `s_a` in instruction data, and RPC preflight shows it to the RPC operator. The Bob-side mirror is at t2. | Client guards in `rfq-engine::TimelockPlan`: `ALICE_REVEAL_GUARD_SLOTS = 300`, `alice_finalize_cutoff`, `alice_may_broadcast_finalize(slot, claim_lock_finalized)`, `alice_may_broadcast_lock_claim`, plus the existing `bob_refund_cutoff = t2 − 1,500`. Rules documented: never bundle a lock with a reveal; reveal only after the lock is FINALIZED; use your own RPC for reveals. e2e `late_reveal_guards_close_the_failed_tx_leak` demonstrates the leak and the guard. |
+| M1 | Medium | The second mover in round 2 could choose `v_b = c − v_a` and force a known shared view key (privacy). | `Announcement {S, V}` in round 1; `verify_counterparty` requires round 2 to match it (`Error::AnnouncementMismatch`); `derive_shared` rejects `v_swap = 0`. |
+| M2 | Medium | LWS re-verification did not dedupe one-time keys and cannot prove on-chain inclusion. | Dedupe by one-time key; doc: Bob's approval must check inclusion/depth against an independent node or headers, not LWS alone. |
+| M3 | Medium | `select_disjoint` backtracking was exponential (makers can sign many quotes). | Keep each maker's best quote per leg; lexicographic-greedy with a Kuhn bipartite-matching feasibility check (polynomial). Checked against brute force on 400 random instances; 9 legs × 8 makers × 10 quotes returns in < 1 s. |
+| L1 | Low | Router fee not counted in the all-in slippage check. | Taker output net of router fee is used. |
+| L2 | Low | Split amounts sum to the leg-1 output, so subset-sum linkage by a chain observer is possible. | **Documented, not fixed** (inherent to exact conservation with public escrow amounts). Per-maker disjointness holds; Sybil makers are out of scope. |
+| L3 | Low | Vault accepted weak seal params; hostile headers could request 4 GiB × 64 passes; test params were public. | `seal` requires m ≥ 19,456 KiB, t ≥ 2; headers capped at 256 MiB / t ≤ 10 / p ≤ 4 before Argon2; low-cost params behind the `insecure-test-kdf` feature (enabled only by swap-sim). |
+| L4 | Low | A torsioned tx pubkey (valid in Monero) aborted the stub scan. | `scan_output` accepts canonical non-identity R (8·v·R clears torsion); the stub skips bad outputs. |
+
+## Phase 5 — red team + end-to-end simulator — GATE 5 GREEN
+
+Command: `./scripts/verify-all.sh` → `ALL GATES GREEN` (Lean check + no Lean warnings, SBPFv3 build + size/lockfile audit,
+program host tests, `cargo test --workspace`, wasm32 check, `cargo clippy --workspace --all-targets` with 0 warnings).
+
+Monero side: no `monerod` locally, so L1 is the deterministic CryptoNote/RingCT output crypto in `xmr-core::l1`, served
+through `LocalLwsStub` and verified with the shared view key (exact Pedersen amount + confirmation depth).
+
+### Red-team suite (`apps/swap-sim/tests/redteam.rs`, 14 tests, all attacks fail)
+| Attack | Result |
+|---|---|
+| Rogue key `S_b = s'G − S_a`: no PoK / forged PoK with s' / replayed honest proof | `MissingPok` / `InvalidPok` / `InvalidPok` in the handshake (bare-sum attack shown to work first) |
+| **Claim without XMR lock (C1)**: lock_claim alone, Bob listed unsigned, sock-puppet co-signer, self co-sign; finalize from Open | `WrongSigner` ×4, `BadState`; Bob cancels + refunds safely |
+| Cofactor torsion: `S_a+T` and `S_b+T` for all 7 non-trivial T ∈ E[8], pure torsion, identity | `BadPoint` on-chain |
+| Non-canonical encodings: sign-bit identity `[1,0…,0x80]` (shown to decode to 𝒪 and be torsion-free in dalek), every decodable `y+p` alias, off-curve | `BadPoint` on-chain |
+| Degenerate pairs: `S_a = S_b`, `S_b = −S_a` | `DegeneratePair` |
+| Scalars `0`, `s_a + L` (same point mod L, shown), `L`, `2^256−1`; canonical wrong secret | `NonCanonicalScalar` ×4, `SecretMismatch`; escrow untouched |
+| Boundary races: refund from Open, lock_claim at t1c, lock_cancel/refund after ClaimLocked at 4 slots up to t2−1, expire at t1r−1 | `BadState` / `TooLate` / `BadState` / `TooEarly` |
+| Secret-erasure closes: Open/ClaimLocked/CancelLocked by anyone; Claimed by Alice/Mallory; Refunded by Bob/Mallory; Slashed by Bob | `BadState` / `WrongSigner`; revealed secret still readable |
+| Alice lock-and-vanish | Bob `expire_claim_lock` + `execute_refund`; Alice reconstructs her one-time key from `s_b`, closes |
+| Bob passive-Open and CancelLocked ransom | slash at t2 (`TooEarly` at t2−1, `WrongSigner` for Bob); `revealed_secret` stays zero; Alice paid `amount`, closes |
+| Terminal replay / double payout / re-init over terminal / double close / ops on dead account | `BadState` ×6, then `InvalidAccount` ×3 |
+| Account substitution: forged escrow copy owned by system program, read-only escrow, unsigned Alice, malformed data ×4 | `InvalidAccount` ×2, `WrongSigner`, `InvalidInstruction` ×4 |
+| init with another maker's PDA | `InvalidAccount` |
+| Pre-funded PDA grief | init still succeeds (Transfer + Allocate + Assign); closer receives rent + dust; exact conservation |
+
+### End-to-end (`tests/e2e.rs`, 6 tests; `tests/split_sweep.rs`, 1 test)
+* **Happy claim:** signed RFQ quote (FastTrack, 2 confs, ≤ 35 bps) → `init_escrow` → Alice verifies escrow bytes → Alice locks
+  1 XMR → both watch it via LWS with the shared view key (1 conf rejected, 2 accepted) → Bob co-signs `lock_claim` → `finalize_claim(s_a)`
+  → Bob reads `s_a` on-chain, reconstructs `x = (s_a + s_b) mod L` with `x·G = P_swap`, derives the one-time key with `x_out·G = P_out` →
+  Bob `close_escrow`. **Net rent burned: 0** (Bob is down exactly `amount`).
+* **Two-step refund:** `lock_cancel` at t1c → `execute_refund(s_b)` → Alice reconstructs the key and the one-time key → Alice closes.
+* **Anti-griefing slash:** from passive Open and from stalled CancelLocked (refund at t2 → `TooLate`); no secret revealed; Alice closes.
+* **Late-reveal guard (H1)** and exact `(s_a + s_b) mod L` reconstruction / mainnet address checks.
+* **Split & Sweep:** 5 makers quote; leg-1 SOL→XMR to the best maker; plan 3 randomized splits (dust floor 0.05 XMR, jitter
+  30–600 s); leg-2 quotes per split; `select_disjoint` picks makers; the plan is re-bound and re-audited; all 4 PTLCs run on the real
+  escrow; the user sweeps leg-1 XMR into a sealed/unsealed `HotVault` and funds 3 leg-2 locks from it. Verified on-chain: **4 distinct
+  makers, each saw exactly one user address** (leg-1 maker only `sol_in`, each leg-2 maker only its fresh `sol_out_k`); **SOL conserved
+  exactly** across all participants, `sol_in` down exactly 10 SOL (all rent returned); **XMR conserved exactly** (leg-1 output =
+  sweep fee + Σ splits + 3 lock fees). Sample run: 10 SOL in → 9.949 SOL out over 3 wallets; per-leg fees 20 bps (leg 1) and 30–32 bps
+  (leg 2). Each leg is within the 20–35 bps target, so the two-leg round trip costs ≈ 51 bps.
+
+## Final verification report
+
+| Item | Result |
+|---|---|
+| Lean | 22 theorems, 0 `sorry`/`admit`/`axiom`, axioms ⊆ {propext, Classical.choice, Quot.sound}, 0 warnings, 96 vectors |
+| Program | `xmr_ptlc.so` 20,112 B (SBPFv3, final ELF layout, EM_BPF), deploy rent 52,656,175 lamports, no dalek/borsh on-chain |
+| Differential | 96/96 Lean steps exact on the real program under the mainnet feature set |
+| Tests | xmr-core 45, rfq-engine 22, swap-sim 26 (constants 4, differential 1, e2e 6, redteam 14, split_sweep 1), program host 3 → **96 tests, 0 failures** |
+| Warnings | 0 (rustc, clippy `--all-targets`, Lean, SBF build) |
+| wasm32 | `cargo check -p xmr-core --target wasm32-unknown-unknown` clean |
+| Remote | none: no GitHub remote, no devnet/mainnet deploy |
+
+### Open items / honest limits
+* **Directive deviation (C1):** `lock_claim` takes Bob's co-signature. Reverting to Alice-only reintroduces a theft vector.
+* No external seed → address vector and no real-transaction check for Monero output crypto (offline; no monerod). `H` is not re-derived via hash-to-point.
+* LWS answers are not proof of inclusion. Before co-signing, a production Bob must check the lock against his own node or verified headers.
+* Stretch binary target (< 16 KB) not reached: 20,112 B. Remaining weight is mostly Pinocchio CPI glue and two inlined subgroup checks.
+* Split & Sweep amounts are subset-sum linkable by a chain observer (L2); maker disjointness is ID-based (Sybil makers out of scope).
