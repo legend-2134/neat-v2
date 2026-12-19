@@ -33,8 +33,8 @@ cargo check -q -p xmr-signer-wasm --target wasm32-unknown-unknown
 (cd apps/memoless-relay && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
 (cd apps/memoless-relay && npx tsc --noEmit && npx vitest run 2>&1 | grep -E "Tests ")
 
-echo "### Gate 11: otc-board (anti-spam, secret rejection) + maker-daemon E2E handshake on LiteSVM"
-cargo test -q -p otc-board -p maker-daemon 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
+echo "### Gate 11: otc-board (anti-spam, secret rejection) + maker-daemon + ptlc-solver E2E on LiteSVM"
+cargo test -q -p otc-board -p maker-daemon -p ptlc-solver 2>&1 | grep -E "test result: ok. [1-9]|FAILED|panicked"
 echo "(smoke: real otc-board binary + web client, signed offer/take/R1/R2/reads)"
 (cd apps/web && [ -d node_modules ] || npm ci --no-fund --no-audit >/dev/null)
 (cd apps/web && npm run -s wasm >/dev/null 2>&1 && OTC_SMOKE=1 npx vitest run src/__tests__/otc.smoke.test.ts 2>&1 | grep -E "Tests ")

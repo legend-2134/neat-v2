@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/xmr-core", "crates/rfq-engine", "crates/thorchain-router", "crates/xmr-wasm", "crates/xmr-signer-wasm", "apps/swap-sim", "apps/otc-board", "apps/maker-daemon"]
+members = ["crates/xmr-core", "crates/rfq-engine", "crates/thorchain-router", "crates/xmr-wasm", "crates/xmr-signer-wasm", "apps/swap-sim", "apps/otc-board", "apps/maker-daemon", "apps/ptlc-solver"]
 # The on-chain program is a separate workspace (own Cargo.lock) so it is built by the
 # platform-tools rustc (1.84) without resolving host-only crates, and so the lockfile
 # can be audited to prove curve25519-dalek / borsh are never linked on-chain.

@@ -2699,6 +2699,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "ptlc-solver"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "axum",
+ "base64",
+ "bincode",
+ "bs58",
+ "clap",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "hex",
+ "litesvm",
+ "maker-daemon",
+ "otc-board",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-address 2.6.1",
+ "solana-clock",
+ "solana-hash 4.5.0",
+ "solana-instruction",
+ "solana-keypair",
+ "solana-message 4.4.1",
+ "solana-signature",
+ "solana-signer",
+ "solana-transaction",
+ "swap-sim",
+ "thiserror 2.0.21",
+ "tokio",
+ "ureq",
+ "xmr-core",
+ "xmr-signer-wasm",
+ "zeroize",
+]
+
+[[package]]
 name = "qstring"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
