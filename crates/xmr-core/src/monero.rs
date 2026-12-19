@@ -1,0 +1,338 @@
+//! Keccak-256, `H_s`, Monero key derivation, Base58 and standard addresses.
+
+use core::fmt;
+
+use curve25519_dalek::edwards::EdwardsPoint;
+use curve25519_dalek::scalar::Scalar;
+use sha3::{Digest, Keccak256};
+use zeroize::Zeroizing;
+
+use crate::scalar::decode_prime_order_point;
+use crate::{Error, Result};
+
+/// Original Keccak-256 (Monero's `cn_fast_hash`), not SHA3-256.
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    Keccak256::digest(data).into()
+}
+
+/// Keccak-256 over the concatenation of `parts`.
+pub fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+/// `H_s(data) = keccak256(data) mod l`.
+pub fn hash_to_scalar(data: &[u8]) -> Scalar {
+    Scalar::from_bytes_mod_order(keccak256(data))
+}
+
+/// `H_s` over the concatenation of `parts`.
+pub fn hash_to_scalar_parts(parts: &[&[u8]]) -> Scalar {
+    Scalar::from_bytes_mod_order(keccak256_parts(parts))
+}
+
+/// Monero varint (LEB128).
+pub fn write_varint(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push((n as u8 & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Reads a varint, returning `(value, bytes_consumed)`.
+pub fn read_varint(data: &[u8]) -> Option<(u64, usize)> {
+    let mut v: u64 = 0;
+    for (i, &b) in data.iter().enumerate().take(10) {
+        let part = u64::from(b & 0x7f);
+        if i == 9 && part > 1 {
+            return None;
+        }
+        v |= part << (7 * i);
+        if b & 0x80 == 0 {
+            // reject non-minimal encodings
+            if i > 0 && b == 0 {
+                return None;
+            }
+            return Some((v, i + 1));
+        }
+    }
+    None
+}
+
+/// Monero private spend/view keys.
+pub struct MoneroKeys {
+    pub spend: Zeroizing<Scalar>,
+    pub view: Zeroizing<Scalar>,
+}
+
+impl MoneroKeys {
+    /// Standard derivation: `b = sc_reduce32(seed)`, `a = H_s(b)`.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let spend = Zeroizing::new(Scalar::from_bytes_mod_order(*seed));
+        let view = Zeroizing::new(hash_to_scalar(spend.as_bytes()));
+        Self { spend, view }
+    }
+
+    pub fn spend_pub(&self) -> EdwardsPoint {
+        EdwardsPoint::mul_base(&self.spend)
+    }
+
+    pub fn view_pub(&self) -> EdwardsPoint {
+        EdwardsPoint::mul_base(&self.view)
+    }
+
+    pub fn address(&self, network: Network) -> MoneroAddress {
+        MoneroAddress::from_points(network, &self.spend_pub(), &self.view_pub())
+    }
+}
+
+impl fmt::Debug for MoneroKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoneroKeys")
+            .field("spend_pub", &hex::encode(self.spend_pub().compress().as_bytes()))
+            .field("view_pub", &hex::encode(self.view_pub().compress().as_bytes()))
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------- base58
+
+const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const FULL_BLOCK: usize = 8;
+const FULL_ENCODED: usize = 11;
+/// Encoded length for a block of `i` bytes.
+const ENCODED_SIZES: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
+
+fn encode_block(block: &[u8], out: &mut Vec<u8>) {
+    let mut num: u64 = 0;
+    for &b in block {
+        num = (num << 8) | u64::from(b);
+    }
+    let size = ENCODED_SIZES[block.len()];
+    let start = out.len();
+    out.resize(start + size, ALPHABET[0]);
+    let mut i = size;
+    while num > 0 {
+        i -= 1;
+        out[start + i] = ALPHABET[(num % 58) as usize];
+        num /= 58;
+    }
+}
+
+fn decode_block(chars: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let size = ENCODED_SIZES
+        .iter()
+        .position(|&s| s == chars.len())
+        .ok_or(Error::InvalidBase58)?;
+    let mut num: u128 = 0;
+    for &c in chars {
+        let d = ALPHABET.iter().position(|&a| a == c).ok_or(Error::InvalidBase58)?;
+        num = num * 58 + d as u128;
+    }
+    if size < 8 && num >> (8 * size) != 0 || num > u128::from(u64::MAX) {
+        return Err(Error::InvalidBase58);
+    }
+    let be = (num as u64).to_be_bytes();
+    out.extend_from_slice(&be[8 - size..]);
+    Ok(())
+}
+
+/// Monero block Base58 encoding.
+pub fn base58_encode(data: &[u8]) -> String {
+    let mut out = Vec::with_capacity(data.len().div_ceil(FULL_BLOCK) * FULL_ENCODED);
+    for chunk in data.chunks(FULL_BLOCK) {
+        encode_block(chunk, &mut out);
+    }
+    String::from_utf8(out).expect("alphabet is ascii")
+}
+
+/// Monero block Base58 decoding.
+pub fn base58_decode(s: &str) -> Result<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / FULL_ENCODED * FULL_BLOCK + FULL_BLOCK);
+    for chunk in bytes.chunks(FULL_ENCODED) {
+        decode_block(chunk, &mut out)?;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- addresses
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Network {
+    Mainnet,
+    Testnet,
+    Stagenet,
+}
+
+impl Network {
+    /// Network byte for a standard (primary) address.
+    pub const fn standard_prefix(self) -> u64 {
+        match self {
+            Network::Mainnet => 18,
+            Network::Testnet => 53,
+            Network::Stagenet => 24,
+        }
+    }
+
+    fn from_standard_prefix(p: u64) -> Option<Self> {
+        match p {
+            18 => Some(Network::Mainnet),
+            53 => Some(Network::Testnet),
+            24 => Some(Network::Stagenet),
+            _ => None,
+        }
+    }
+}
+
+/// Standard Monero address (public spend key, public view key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MoneroAddress {
+    pub network: Network,
+    pub spend_pub: [u8; 32],
+    pub view_pub: [u8; 32],
+}
+
+impl MoneroAddress {
+    pub fn from_points(network: Network, spend: &EdwardsPoint, view: &EdwardsPoint) -> Self {
+        Self {
+            network,
+            spend_pub: spend.compress().to_bytes(),
+            view_pub: view.compress().to_bytes(),
+        }
+    }
+
+    pub fn spend_point(&self) -> Result<EdwardsPoint> {
+        decode_prime_order_point(&self.spend_pub)
+    }
+
+    pub fn view_point(&self) -> Result<EdwardsPoint> {
+        decode_prime_order_point(&self.view_pub)
+    }
+
+    /// `base58(varint(netbyte) || spend || view || keccak(..)[..4])`.
+    pub fn to_base58(&self) -> String {
+        let mut raw = Vec::with_capacity(69);
+        write_varint(self.network.standard_prefix(), &mut raw);
+        raw.extend_from_slice(&self.spend_pub);
+        raw.extend_from_slice(&self.view_pub);
+        let ck = keccak256(&raw);
+        raw.extend_from_slice(&ck[..4]);
+        base58_encode(&raw)
+    }
+
+    /// Decodes and verifies checksum, network byte, and that both keys are prime-order points.
+    pub fn from_base58(s: &str) -> Result<Self> {
+        let raw = base58_decode(s)?;
+        if raw.len() < 4 {
+            return Err(Error::InvalidAddressLength);
+        }
+        let (body, ck) = raw.split_at(raw.len() - 4);
+        if keccak256(body)[..4] != *ck {
+            return Err(Error::BadChecksum);
+        }
+        let (prefix, n) = read_varint(body).ok_or(Error::InvalidAddressLength)?;
+        let network = Network::from_standard_prefix(prefix).ok_or(Error::UnsupportedAddress(prefix))?;
+        let keys = &body[n..];
+        if keys.len() != 64 {
+            return Err(Error::InvalidAddressLength);
+        }
+        let mut spend_pub = [0u8; 32];
+        let mut view_pub = [0u8; 32];
+        spend_pub.copy_from_slice(&keys[..32]);
+        view_pub.copy_from_slice(&keys[32..]);
+        let addr = Self { network, spend_pub, view_pub };
+        addr.spend_point()?;
+        addr.view_point()?;
+        Ok(addr)
+    }
+}
+
+impl fmt::Display for MoneroAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_base58())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GENERAL_FUND: &str =
+        "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
+
+    #[test]
+    fn keccak_is_original_keccak() {
+        // Keccak-256("") — differs from SHA3-256("") = a7ffc6f8...
+        assert_eq!(
+            hex::encode(keccak256(b"")),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_eq!(
+            hex::encode(keccak256(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+    }
+
+    #[test]
+    fn general_fund_address_roundtrip() {
+        let a = MoneroAddress::from_base58(GENERAL_FUND).expect("valid checksum and keys");
+        assert_eq!(a.network, Network::Mainnet);
+        assert_eq!(a.to_base58(), GENERAL_FUND);
+        assert_eq!(GENERAL_FUND.len(), 95);
+    }
+
+    #[test]
+    fn corrupted_address_rejected() {
+        let mut s = GENERAL_FUND.as_bytes().to_vec();
+        s[40] = if s[40] == b'a' { b'b' } else { b'a' };
+        let s = String::from_utf8(s).unwrap();
+        assert!(MoneroAddress::from_base58(&s).is_err());
+        assert!(MoneroAddress::from_base58(&GENERAL_FUND[..94]).is_err());
+        assert_eq!(MoneroAddress::from_base58("0OIl"), Err(Error::InvalidBase58));
+    }
+
+    #[test]
+    fn base58_block_sizes_roundtrip() {
+        for len in 0..40 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 5) as u8).collect();
+            let enc = base58_encode(&data);
+            assert_eq!(base58_decode(&enc).unwrap(), data, "len {len}");
+            let ff = vec![0xffu8; len];
+            assert_eq!(base58_decode(&base58_encode(&ff)).unwrap(), ff);
+        }
+        // overflowing 2-char block ("zz" = 3363 > 255)
+        assert!(base58_decode("zz").is_err());
+    }
+
+    #[test]
+    fn varint_roundtrip() {
+        for n in [0u64, 1, 18, 127, 128, 300, 16383, 16384, u64::MAX] {
+            let mut v = Vec::new();
+            write_varint(n, &mut v);
+            assert_eq!(read_varint(&v), Some((n, v.len())));
+        }
+        assert_eq!(read_varint(&[0x80, 0x00]), None);
+    }
+
+    #[test]
+    fn seed_derivation_and_address_all_networks() {
+        let seed = [0x42u8; 32];
+        let k = MoneroKeys::from_seed(&seed);
+        assert_eq!(*k.spend, Scalar::from_bytes_mod_order(seed));
+        assert_eq!(*k.view, hash_to_scalar(&k.spend.to_bytes()));
+        for (net, first) in [(Network::Mainnet, "4"), (Network::Testnet, "9A"), (Network::Stagenet, "5")] {
+            let addr = k.address(net);
+            let s = addr.to_base58();
+            assert_eq!(s.len(), 95);
+            assert!(first.contains(&s[..1]), "{net:?} {s}");
+            assert_eq!(MoneroAddress::from_base58(&s).unwrap(), addr);
+        }
+        let dbg = format!("{k:?}");
+        assert!(!dbg.contains(&hex::encode(k.spend.to_bytes())));
+    }
+}

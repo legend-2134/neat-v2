@@ -8,7 +8,7 @@ devnet/mainnet deploys.
 | Path | What |
 |---|---|
 | `formal/` | Lean 4 spec (`XmrPtlc/Spec.lean`), proofs (`XmrPtlc/Proofs.lean`), vector exporter (`GenVectors.lean`), gate script `check.sh`, output `vectors.json` |
-| `programs/xmr-ptlc/` | Pinocchio `no_std` SBPFv3 escrow. **Separate Cargo workspace** (own `Cargo.lock`), built by platform-tools rustc 1.84 |
+| `programs/xmr-ptlc/` | Pinocchio `no_std` SBPFv3 escrow. **Separate Cargo workspace** (own `Cargo.lock`), built by platform-tools v1.59 |
 | `crates/xmr-core/` | Monero keys/address, Schnorr PoK, shared 2-of-2 keys, L1 output crypto, vault, LWS, Split & Sweep planner (host + wasm32) |
 | `crates/rfq-engine/` | Signed Maker RFQ, tiered conf pricing, ranking, disjoint-maker selection, timelock safety |
 | `apps/swap-sim/` | LiteSVM harness: Lean differential replay, red-team suite, end-to-end simulator |
@@ -20,9 +20,9 @@ devnet/mainnet deploys.
 | rustc / cargo (host) | 1.96.0 | |
 | rustup targets | aarch64-apple-darwin, wasm32-unknown-unknown | wasm32 added: `rustup target add wasm32-unknown-unknown` |
 | solana-cli / cargo-build-sbf | 2.3.13 (Agave) | `--arch v0..v3` supported |
-| platform-tools | v1.48 (rustc 1.84.1-dev) | constrains on-chain deps: pinocchio 0.10.x (MSRV 1.84), pinocchio-system 0.5.0 |
+| platform-tools | v1.48 default (rustc 1.84.1-dev); **v1.59 used** (rustc 1.95.0-dev) via `--tools-version v1.59` | v1.48 emits a pre-final SBPFv3 ELF (see Phase 2). On-chain deps kept at pinocchio 0.10.2 / pinocchio-system 0.5.0 |
 | Lean / Lake | 4.37.1 / 5.0.0 | installed via elan: `elan-init.sh -y --default-toolchain leanprover/lean4:stable --no-modify-path` |
-| LiteSVM (host tests) | 0.17.0 | 0.18.x needs rustc 1.97.1 |
+| LiteSVM (host tests) | 0.16.0 | 0.17/0.18 pull agave ≥ 4.3 (rustc ≥ 1.97.1) |
 | monerod | MISSING | Phase 5 uses deterministic Monero L1 output crypto (`xmr-core::l1`) instead of regtest |
 | wasm-pack | MISSING | not needed; `cargo check --target wasm32-unknown-unknown` is the gate |
 
@@ -135,6 +135,44 @@ CU per instruction (successful steps of the vector replay, `target/cu_report.jso
    solana-sbpf 0.21.1, still carries the mainnet feature snapshot with SBPFv3). `.cargo/config.toml` sets
    `incompatible-rust-versions = "fallback"` with workspace `rust-version = "1.96"`.
 4. `solana-address` pinned to 2.5.0 in the program lockfile (2.6+ needs rustc 1.89; kept after moving to v1.59 for lockfile stability).
-## Phase 3 — xmr-core — pending
-## Phase 4 — rfq-engine — pending
+## Phase 3 — xmr-core (Monero crypto, vault, LWS, Split & Sweep) — GATE 3 GREEN
+
+Commands: `cargo test -p xmr-core` → **41 passed**; `cargo check -p xmr-core --target wasm32-unknown-unknown` → ok;
+`cargo build` / `cargo clippy --all-targets` → 0 warnings.
+
+| Module | Contents | Tests |
+|---|---|---|
+| `scalar` | `L_BYTES`, `L_MINUS_1_BYTES` (checked vs dalek), strict `canonical_nonzero` (no reduction), `decode_prime_order_point` (canonical encoding, non-identity, torsion-free) | 5 |
+| `monero` | Keccak-256 (original Keccak, vectors), `H_s`, seed → spend `b = sc_reduce32(seed)`, view `a = H_s(b)`, Monero Base58 (8→11 blocks), standard address encode/decode with checksum for mainnet/testnet/stagenet; decodes + re-encodes the real General Fund address | 6 |
+| `pok` | Schnorr PoK, Fiat–Shamir over `"xmr-sol-ptlc/pok/v1" ‖ swap_id ‖ alice_sol ‖ bob_sol ‖ S_a ‖ S_b ‖ role ‖ S ‖ R`; hedged nonce; strict verification | 5 |
+| `swap` | per-swap ephemeral `PartyKeys`, two-round handshake (announce points, then PoK + view share), `verify_counterparty` (rogue-key, S_a = S_b, S_a + S_b = 𝒪, view share opens V), `P_swap`, `v_swap`, shared address, `reconstruct_spend_key` with `x·G == P_swap` check; explicit rogue-key attack test | 4 |
+| `l1` | CryptoNote/RingCT output crypto: `R = rG`, `D = 8rV`, `P_out = H_s(D‖i)G + P_swap`, ecdh amount, mask, `C = mask·G + amount·H`; view-only scan verifies exact Pedersen amount; one-time spend key `x_out·G == P_out`; `Confirmations` | 6 |
+| `vault` | CSPRNG seed (never from a wallet signature), Argon2id(len-prefixed PIN ‖ domain ‖ wallet-sig entropy [‖ PRF]), AES-256-GCM with header AAD, versioned `XSPV` blob, hex recovery export/import with Keccak checksum, `Zeroizing` throughout | 7 |
+| `lws` | `LwsClient` trait (login / get_address_info / get_unspent_outs), `HttpTransport` trait, `LwsConfig` refuses Solana RPC URLs/hosts and `.onion` without Tor, `LocalLwsStub` that scans with the real view key, client-side re-verification of server outputs | 4 |
+| `split` | 2-leg Split & Sweep planner: leg 1 → one maker; K ∈ [2, 8] randomized, dust-floored, exactly-conserving leg-2 splits to distinct makers (leg-1 maker excluded), fresh outputs, jitter schedule; `audit()` over explicit (maker, disclosed address) records | 4 |
+
+Caveats (honest):
+* No externally published seed → keys → address vector was available offline. Derivation is checked for internal
+  consistency plus a real-address decode/checksum round trip only. The build agent's attempt to cross-check with the Python
+  `monero` package was denied by the permission system and was not retried.
+* Monero `H` is checked as a valid prime-order point ≠ G, not re-derived via `hash_to_point`. Output crypto follows
+  Monero's construction but was not checked against a real mainnet transaction (no monerod locally).
+* LWS `rct` field layout is a documented local format; the API is a subset of monero-lws. No concrete HTTP transport is bundled.
+## Phase 4 — rfq-engine (Maker RFQ, fast-fill tiers) — GATE 4 GREEN
+
+Commands: `cargo test -p rfq-engine` → **16 passed**; 0 rustc / clippy warnings. Deps: ed25519-dalek 2.2 (`verify_strict`), sha2 0.10.
+
+* `QuoteRequest { direction, base_amount, max_slippage_bps, desired_tier, request_id }` carries **no addresses** (a test destructures
+  every field, so adding one fails to compile).
+* `SignedQuote` is signed over fixed-width LE fields with domain `"xmr-sol-ptlc/rfq/quote/v1"` (189-byte wire format).
+  A test flips every single bit of every tier's quote and checks that verification rejects it.
+* Tiers: `Instant` (SOL→XMR; maker locks XMR on FINALIZED `init_escrow`), `FastTrack` (XMR→SOL ≤ `fast_fill_cap`, 1–2 confs,
+  base + premium), `WhaleStandard` (> cap, 10 confs, base spread). FastTrack requested above the cap is rejected, not downgraded.
+* Exact integer pricing (`Price { num, den }` u128, floor in the maker's favour). `MAX_ALL_IN_BPS = 35` including router fee (≤ 5).
+* Deterministic ranking (output ↓, confs ↑, fee ↑, maker key ↑, quote_id ↑) and `select_disjoint` for Split & Sweep (leg-1 maker
+  excluded from leg 2, all leg-2 makers distinct, backtracking).
+* `TimelockPlan::validate` (1,500 / 18,000-slot gaps), `bob_refund_cutoff = t2 − 1,500`, conf-window check at 300 slots per conf.
+
+Design choices to note: `fee_bps` is capped but not re-derived from a router mid (an honest maker with a slightly different mid
+would otherwise be rejected); the taker is protected by the all-in slippage bound.
 ## Phase 5 — red team + simulator — pending
