@@ -38,3 +38,6 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .hidden { display: none; }
 pre { white-space: pre-wrap; margin: 8px 0 0; }
 footer { color: var(--muted); font-size: 12px; padding: 24px 16px 40px; }
+label.inline { display: flex; gap: 8px; align-items: center; }
+label.inline input { width: auto; margin: 0; }
+.qr { display: block; margin: 10px auto; width: 220px; height: 220px; image-rendering: pixelated; background: #fff; padding: 8px; border-radius: 6px; }

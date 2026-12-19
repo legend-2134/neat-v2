@@ -55,7 +55,7 @@ impl Vault {
         self.0.export_recovery()
     }
 
-    /// LWS request body (`kind` = "login" | "address_info"). Carries the private view
+    /// LWS request body (`kind` = "login" | "address_info" | "unspent_outs"). Carries the private view
     /// key only; send it to the user's own LWS, never to the Solana RPC.
     #[wasm_bindgen(js_name = lwsRequest)]
     pub fn lws_request(&self, network: &str, kind: &str) -> Result<String, JsError> {

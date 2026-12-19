@@ -7,6 +7,8 @@ export interface Settings {
   thorNet: ThorNet;
   solanaRpc: string;
   moneroLws: string;
+  /** The user's own monerod (JSON-RPC) for ring members, fees and broadcast. */
+  moneroNode: string;
   affiliate: string;
   affiliateBps: number;
   /** Optional memoless registration relay (POST {base}/v1/memoless/register). */
@@ -26,6 +28,7 @@ export function defaults(): Settings {
     thorNet: "mainnet",
     solanaRpc: "https://api.mainnet-beta.solana.com",
     moneroLws: "",
+    moneroNode: "",
     affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? "",
     affiliateBps: Number.isInteger(bps) && bps >= 0 && bps <= 1000 ? bps : 0,
     memolessRelay: import.meta.env.VITE_MEMOLESS_RELAY_URL ?? "",
@@ -43,6 +46,7 @@ export function sameHost(a: string, b: string): boolean {
 /** Validates settings; returns an error message or null. */
 export function validate(s: Settings): string | null {
   if (s.moneroLws && sameHost(s.moneroLws, s.solanaRpc)) return "Monero LWS/node URL must not share a host with the Solana RPC URL.";
+  if (s.moneroNode && sameHost(s.moneroNode, s.solanaRpc)) return "Monero node URL must not share a host with the Solana RPC URL.";
   if (!Number.isInteger(s.affiliateBps) || s.affiliateBps < 0 || s.affiliateBps > 1000) return "Affiliate bps must be 0–1000.";
   return null;
 }

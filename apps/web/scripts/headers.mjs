@@ -19,9 +19,13 @@ const services = list("CSP_SERVICES", "").map(origin);
 const overlap = monero.filter((m) => solana.some((s) => new URL(s).host === new URL(m).host));
 if (overlap.length) throw new Error(`Monero origins must not share a host with Solana RPC: ${overlap.join(", ")}`);
 
+// Turnstile (relay anti-abuse) is the only third-party origin, and only when opted in.
+const turnstile = process.env.CSP_TURNSTILE === "1" ? " https://challenges.cloudflare.com" : "";
+
 export const csp = [
   "default-src 'self'",
-  "script-src 'self' 'wasm-unsafe-eval'",
+  `script-src 'self' 'wasm-unsafe-eval'${turnstile}`,
+  `frame-src${turnstile || " 'none'"}`,
   "worker-src 'self'",
   "style-src 'self'",
   "img-src 'self' data:",

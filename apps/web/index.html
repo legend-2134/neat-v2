@@ -48,6 +48,9 @@
           <button id="quote">Get quote</button>
           <button id="go" class="primary" disabled>Swap</button>
         </div>
+        <label class="inline"><input id="external" type="checkbox" /> Or send from Feather / Cake Wallet (QR + exact amount)</label>
+        <div id="turnstile"></div>
+        <img id="qr" class="qr hidden" alt="Monero payment QR" />
         <div id="status" class="status"></div>
       </section>
 
@@ -58,7 +61,8 @@
         </div>
         <label>Solana RPC URL <input id="s-rpc" class="mono" /></label>
         <label>Monero LWS / node URL (separate host from Solana RPC) <input id="s-lws" class="mono" placeholder="https://your-lws.example" /></label>
-        <label>Memoless registration relay (optional) <input id="s-relay" class="mono" /></label>
+        <label>Monero node (monerod JSON-RPC, separate host from Solana RPC) <input id="s-node" class="mono" placeholder="https://your-monerod.example" /></label>
+        <label>Memoless registration relay <input id="s-relay" class="mono" /></label>
         <div class="row"><span class="label">Affiliate</span><span id="s-aff" class="mono">—</span></div>
         <div id="settings-error" class="err"></div>
       </section>

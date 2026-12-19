@@ -89,7 +89,8 @@ impl VaultState {
         let body = match kind {
             "login" => requests::to_json(&requests::login(&addr, &keys.view, true)),
             "address_info" => requests::to_json(&requests::address_info(&addr, &keys.view)),
-            _ => return Err("kind must be login or address_info".into()),
+            "unspent_outs" => requests::to_json(&requests::unspent_outs(&addr, &keys.view, 0, 0)),
+            _ => return Err("kind must be login, address_info or unspent_outs".into()),
         };
         body.map(|z| z.to_string()).map_err(e)
     }

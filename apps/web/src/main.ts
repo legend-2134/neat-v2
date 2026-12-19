@@ -3,7 +3,10 @@ import { formatUnits, format1e8, parseUnits, SOL_DECIMALS, XMR_DECIMALS } from "
 import { base58Encode, base64ToBytes } from "./base58";
 import * as settingsMod from "./settings";
 import { THORNODE, type Settings } from "./settings";
-import { latestBlockhash } from "./solana-rpc";
+import { balanceLamports, latestBlockhash } from "./solana-rpc";
+import { sendXmr, startSigner, type SignerPort } from "./xmr-send";
+import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
+import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
 import { connect, discoverWallets, signAndSend, type StdAccount, type StdWallet } from "./wallet";
 
@@ -208,45 +211,101 @@ async function track(txid: string) {
   }
 }
 
+let signerPort: SignerPort | null = null;
+
+async function moneroPost(base: string, path: string, body: string): Promise<string> {
+  if (!base) throw new Error("configure your Monero node / LWS URL in Settings");
+  const r = await fetch(base.replace(/\/$/, "") + path, { method: "POST", headers: { "content-type": "application/json" }, body });
+  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+  return r.text();
+}
+
+async function turnstileToken(): Promise<string> {
+  const sitekey = import.meta.env.VITE_TURNSTILE_SITEKEY;
+  if (!sitekey) return "dev-bypass-token-0000"; // accepted only by a relay running RELAY_MODE=dev
+  const w = window as unknown as { turnstile?: { render(el: HTMLElement, o: object): void } };
+  if (!w.turnstile) {
+    await new Promise<void>((resolve, reject) => {
+      const sc = document.createElement("script");
+      sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js";
+      sc.onload = () => resolve();
+      sc.onerror = () => reject(new Error("Turnstile failed to load"));
+      document.head.append(sc);
+    });
+  }
+  return new Promise((resolve) => w.turnstile!.render($("turnstile"), { sitekey, callback: resolve }));
+}
+
+function showQr(address: string, piconeros: bigint) {
+  const uri = `monero:${address}?tx_amount=${formatUnits(piconeros, XMR_DECIMALS)}`;
+  const qr = qrcode(0, "M");
+  qr.addData(uri);
+  qr.make();
+  const img = $<HTMLImageElement>("qr");
+  img.src = qr.createDataURL(6, 2);
+  img.classList.remove("hidden");
+}
+
 async function swapXmrToSol() {
   if (!vault) throw new Error("unlock the vault");
   if (!lastQuote) throw new Error("get a quote first");
+  if (!settings.memolessRelay) throw new Error("configure the memoless registration relay in Settings");
   const dest = $<HTMLInputElement>("dest").value.trim();
   const refund = vault.address("mainnet");
+  const external = $<HTMLInputElement>("external").checked;
+  const pin = $<HTMLInputElement>("pin").value;
+
+  status("Registering a memoless reference (the relay pays the RUNE fee; affiliate is set server-side)…");
+  const r = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/api/memoless/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sol_destination: dest, xmr_refund_address: refund, amount_piconeros: lastQuote.amountNative.toString(),
+      limit_1e8: "0", streaming_interval: 0, streaming_quantity: 0, turnstile_token: await turnstileToken(),
+    }),
+  });
+  const reg = await r.json();
+  if (!r.ok) throw new Error(`relay: ${reg.error ?? r.status} ${reg.message ?? ""}`);
   const memo = wasm.xmrToSolMemo(dest, refund, "0", 0, 0, settings.affiliate, settings.affiliateBps);
-  if (!settings.memolessRelay) {
-    status("Memoless swaps need a registered reference (a RUNE-paying THORChain tx). Configure a registration relay in Settings.\n" +
-      `Memo to register: REFERENCE:XMR.XMR:${memo}`, true);
+
+  // Client-side pre-flight right before paying (do not trust the relay's verdict alone).
+  const registration = await thorGet(bases(), wasm.thorMemoByHashPath(reg.registration_hash));
+  const check = await thorGet(bases(), wasm.thorMemoCheckPath("XMR.XMR", reg.amount_1e8));
+  const pf = JSON.parse(wasm.memolessPreflight(JSON.stringify(await memolessConfig()), registration.body, "XMR.XMR",
+    JSON.parse(registration.body).memo ?? memo, check.body, reg.amount_1e8, await thorHeight()));
+  persistJournal(vault.journalRecord(JSON.stringify({
+    kind: "memoless", registration_hash: reg.registration_hash, reference: reg.reference, memo: JSON.parse(registration.body).memo ?? memo,
+    xmr_refund_addr: refund, encoded_piconeros: Number(reg.exact_piconeros), inbound_addr: reg.inbound_address,
+    expiry_height: pf.expires_at, status: "Prepared",
+  })));
+  const pico = BigInt(reg.exact_piconeros);
+  if (external) {
+    showQr(reg.inbound_address, pico);
+    status(`Send EXACTLY ${formatUnits(pico, XMR_DECIMALS)} XMR to\n${reg.inbound_address}\nfrom Feather / Cake Wallet within ~${Math.floor(pf.remaining_secs / 60)} min. Any other amount breaks the reference.`);
     return;
   }
-  const reg = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/v1/memoless/register", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ asset: "XMR.XMR", memo }),
-  }).then((r) => r.json());
-  const hash: string = reg.registration_hash ?? reg.tx_hash ?? reg.txhash;
-  if (!/^[0-9a-fA-F]{64}$/.test(hash ?? "")) throw new Error("relay did not return a registration hash");
-  status(`Registered ${hash}. Waiting for THORChain to index the reference…`);
-  let registration = "";
-  for (let i = 0; i < 40 && !registration; i++) {
-    await new Promise((r) => setTimeout(r, 6_000));
-    const r = await thorGet(bases(), wasm.thorMemoByHashPath(hash));
-    if (r.status === 200) registration = r.body;
-  }
-  if (!registration) throw new Error("reference not indexed yet; retry from Pending swaps");
-  const reference: string = JSON.parse(registration).reference;
-  const cfg = await memolessConfig();
-  const inbound = JSON.parse((await thorGet(bases(), wasm.thorInboundPath())).body).find((a: { chain: string }) => a.chain === "XMR");
-  if (!inbound) throw new Error("XMR inbound not available on THORChain");
-  const enc = JSON.parse(wasm.encodeMemolessAmount(String(cfg.ref_count), lastQuote.amountNative.toString(), reference, String(inbound.dust_threshold ?? "0")));
-  const check = await thorGet(bases(), wasm.thorMemoCheckPath("XMR.XMR", enc.amount_1e8));
-  const height = await thorHeight();
-  const pf = JSON.parse(wasm.memolessPreflight(JSON.stringify(cfg), registration, "XMR.XMR", memo, check.body, enc.amount_1e8, height));
+  signerPort ??= await startSigner(signerWasmUrl);
+  const tx = await sendXmr({
+    swapId: reg.registration_hash, intent: { network: "mainnet", kind: "thorchain", destination: reg.inbound_address, amount: pico.toString() },
+    sealedHex: vault.sealedHex(), pin, unspentRequest: vault.lwsRequest("mainnet", "unspent_outs"),
+    io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
+    signer: signerPort, onStep: (m) => status(m),
+  });
   persistJournal(vault.journalRecord(JSON.stringify({
-    kind: "memoless", registration_hash: hash, reference, memo, xmr_refund_addr: refund,
-    encoded_piconeros: Number(enc.piconeros), inbound_addr: inbound.address, expiry_height: pf.expires_at, status: "Prepared",
+    kind: "memoless", registration_hash: reg.registration_hash, reference: reg.reference, memo: JSON.parse(registration.body).memo ?? memo,
+    xmr_refund_addr: refund, encoded_piconeros: Number(reg.exact_piconeros), inbound_addr: reg.inbound_address,
+    expiry_height: pf.expires_at, status: "Broadcast",
   })));
-  status(`Send EXACTLY ${formatUnits(BigInt(enc.piconeros), XMR_DECIMALS)} XMR to\n${inbound.address}\n` +
-    `Reference ${reference}, valid ~${Math.floor(pf.remaining_secs / 60)} min. Re-run pre-flight right before sending.\n` +
-    "Send from a Monero wallet that can build transactions: this embedded vault holds keys and addresses but does not sign XMR transfers yet.");
+  status(`XMR sent: ${tx.tx_hash} (fee ${formatUnits(BigInt(tx.fee), XMR_DECIMALS)} XMR). Waiting for SOL at ${dest}…`);
+  void trackSol(dest);
+}
+
+async function trackSol(dest: string) {
+  const before = await balanceLamports(settings.solanaRpc, dest).catch(() => 0n);
+  for (let i = 0; i < 480; i++) {
+    await new Promise((r) => setTimeout(r, 15_000));
+    const now = await balanceLamports(settings.solanaRpc, dest).catch(() => before);
+    if (now > before) { status(`SOL arrived: +${formatUnits(now - before, SOL_DECIMALS)} SOL at ${dest}`); return; }
+  }
 }
 
 async function memolessConfig() {
@@ -274,17 +333,18 @@ function renderSettings() {
   $<HTMLInputElement>("s-rpc").value = settings.solanaRpc;
   $<HTMLInputElement>("s-lws").value = settings.moneroLws;
   $<HTMLInputElement>("s-relay").value = settings.memolessRelay;
+  $<HTMLInputElement>("s-node").value = settings.moneroNode;
   $("s-aff").textContent = settings.affiliate ? `${settings.affiliate} · ${settings.affiliateBps} bps` : "none";
 }
 
 function bindSettings() {
   const apply = () => {
-    const next = { ...settings, solanaRpc: $<HTMLInputElement>("s-rpc").value.trim(), moneroLws: $<HTMLInputElement>("s-lws").value.trim(), memolessRelay: $<HTMLInputElement>("s-relay").value.trim() };
+    const next = { ...settings, solanaRpc: $<HTMLInputElement>("s-rpc").value.trim(), moneroLws: $<HTMLInputElement>("s-lws").value.trim(), moneroNode: $<HTMLInputElement>("s-node").value.trim(), memolessRelay: $<HTMLInputElement>("s-relay").value.trim() };
     const err = settingsMod.validate(next);
     $("settings-error").textContent = err ?? "";
     if (!err) { settings = next; settingsMod.save(settings); void refreshReceived(); }
   };
-  for (const id of ["s-rpc", "s-lws", "s-relay"]) $(id).addEventListener("change", apply);
+  for (const id of ["s-rpc", "s-lws", "s-node", "s-relay"]) $(id).addEventListener("change", apply);
   $("net").onclick = () => {
     settings = { ...settings, thorNet: settings.thorNet === "mainnet" ? "stagenet" : "mainnet" };
     settingsMod.save(settings);
