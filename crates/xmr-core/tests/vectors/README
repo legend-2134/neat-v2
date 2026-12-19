@@ -1,0 +1,22 @@
+Upstream reference data, vendored verbatim (line subsets only, no edits). Parsed by tests/monero_vectors.rs.
+
+monero-project/monero @ ac5ef17c0a7e0a857e8ee3a575487d5108469190 (master, 2026-12-18)
+  crypto_tests_subset.txt          <- tests/crypto/tests.txt: every line whose command is check_scalar, check_key,
+                                      hash_to_scalar, secret_key_to_public_key, generate_key_derivation,
+                                      derive_public_key, derive_secret_key, derive_view_tag, hash_to_point,
+                                      biased_hash_to_ec, generate_key_image, or derive_key_image_generator with biased=true
+                                      (upstream's biased_hash_to_ec is the pre-FCMP++ hash_to_ec used by generate_key_image)
+  hash_tests_fast.txt              <- tests/hash/tests-fast.txt (whole file; cn_fast_hash = Keccak-256, "x" = empty input)
+  base58_cases.txt                 <- tests/unit_tests/base58.cpp: all TEST_encode_block / decode_block_pos / decode_block_neg /
+                                      encode / decode_pos / decode_neg / encode_decode_addr / decode_addr_neg invocations,
+                                      plus the test_serialized_keys / test_keys_addr_str definitions
+  functional_tests_addresses.txt   <- tests/functional_tests/wallet.py lines 203-215, 217-225;
+                                      tests/functional_tests/validate_address.py lines 66-80;
+                                      tests/functional_tests/integrated_address.py lines 60-74
+
+monero-project/monero-docs @ 6cf6005d132a42c4ced4bd8aba3960e8aa8d54e3 (2026-12-17), docs/en/rpc-library/monerod-rpc.md
+(rendered at https://docs.getmonero.org/rpc-library/monerod-rpc/)
+  monerod_get_info.json                    <- lines 1313-1360 (get_info response example)
+  monerod_get_block_header_by_height.json  <- lines 833-866 (get_block_header_by_height response example)
+  monerod_get_transactions_decoded.json    <- lines 3124-3145 (/get_transactions example 2, decode_as_json; as_json is truncated upstream with "...")
+  monerod_get_transactions_missed.json     <- lines 3161-3167 (/get_transactions example 3, missed_tx)

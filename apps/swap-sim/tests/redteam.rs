@@ -442,6 +442,43 @@ fn forged_escrow_accounts_and_unsigned_parties_rejected() {
     assert_eq!(e.chain.escrow(&n.escrow).unwrap().state, 0);
 }
 
+/// Anyone can `Allocate` + `Assign` their own keypair account to the program via
+/// the System program. Such an account is program-owned and 232 bytes long but
+/// its data is zero (only the owner program can write it), so `version == 0`
+/// and every instruction rejects it. This is why owner + length + version
+/// suffice after init (which verifies the canonical PDA).
+#[test]
+fn self_assigned_program_owned_account_rejected() {
+    use solana_system_interface::instruction as sys_ix;
+    let mut e = env();
+    let (n, _tl) = open_escrow(&mut e);
+    let fake = Keypair::new();
+    e.chain.fund(&fake.pubkey(), 10_000_000);
+    let ix_alloc = sys_ix::allocate(&fake.pubkey(), ESCROW_LEN as u64);
+    let ix_assign = sys_ix::assign(&fake.pubkey(), &e.chain.program_id);
+    assert!(e.chain.send(ix_alloc, &[&fake]).is_ok());
+    assert!(e.chain.send(ix_assign, &[&fake]).is_ok());
+    let acc = e.chain.svm.get_account(&fake.pubkey()).unwrap();
+    assert_eq!((acc.owner, acc.data.len()), (e.chain.program_id, ESCROW_LEN));
+    let alice = e.alice.insecure_clone();
+    let bob = e.bob.insecure_clone();
+    let ix = e.chain.lock_claim_ix(&alice.pubkey(), &fake.pubkey(), &bob.pubkey());
+    assert_eq!(code(e.chain.send(ix, &[&alice, &bob])), INVALID_ACCOUNT);
+    for t in [tag::FINALIZE_CLAIM, tag::EXECUTE_REFUND] {
+        let ix = e.chain.op_ix(t, &alice.pubkey(), &fake.pubkey(), Some(n.alice_keys.spend_share().to_bytes()));
+        assert_eq!(code(e.chain.send(ix, &[&alice])), INVALID_ACCOUNT);
+    }
+    for t in [tag::SLASH_GRIEF, tag::CLOSE_ESCROW, tag::LOCK_CANCEL, tag::EXPIRE_CLAIM_LOCK] {
+        assert_eq!(code(op(&mut e.chain, t, &alice, &fake.pubkey(), None)), INVALID_ACCOUNT);
+    }
+    // Wrong length: a 231-byte program-owned account.
+    let short = Keypair::new();
+    e.chain.fund(&short.pubkey(), 10_000_000);
+    assert!(e.chain.send(sys_ix::allocate(&short.pubkey(), 231), &[&short]).is_ok());
+    assert!(e.chain.send(sys_ix::assign(&short.pubkey(), &e.chain.program_id), &[&short]).is_ok());
+    assert_eq!(code(op(&mut e.chain, tag::SLASH_GRIEF, &alice, &short.pubkey(), None)), INVALID_ACCOUNT);
+}
+
 #[test]
 fn init_with_wrong_pda_rejected() {
     let mut e = env();

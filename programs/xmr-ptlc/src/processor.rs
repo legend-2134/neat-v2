@@ -230,12 +230,11 @@ pub fn process_instruction(
 /// The state change has already been written; on error the whole tx reverts.
 #[inline(always)]
 fn payout(escrow: &AccountView, to: &AccountView, amount: u64) -> ProgramResult {
-    let from = escrow.lamports();
-    if from < amount {
+    let Some(remaining) = escrow.lamports().checked_sub(amount) else {
         return err(InsufficientFunds);
-    }
+    };
     let credited = to.lamports().checked_add(amount).ok_or(ProgramError::from(Overflow))?;
-    escrow.set_lamports(from - amount);
+    escrow.set_lamports(remaining);
     to.set_lamports(credited);
     Ok(())
 }
@@ -278,11 +277,11 @@ fn init_escrow(program_id: &Address, accounts: &[AccountView], d: &[u8]) -> Prog
         return err(ZeroAmount);
     }
     let now = slot()?;
+    let claim_window = t1r.checked_sub(t1c);
+    let slash_gap = t2.checked_sub(t1r);
     if !(now < t1c
-        && t1r >= t1c
-        && t1r - t1c >= CLAIM_WINDOW_MIN
-        && t2 >= t1r
-        && t2 - t1r >= SLASH_GAP_MIN)
+        && claim_window.is_some_and(|w| w >= CLAIM_WINDOW_MIN)
+        && slash_gap.is_some_and(|g| g >= SLASH_GAP_MIN))
     {
         return err(BadTimelocks);
     }

@@ -7,17 +7,22 @@
 //! | module | purpose |
 //! |---|---|
 //! | [`scalar`] | group order constants, canonical scalar parsing, strict point decoding |
-//! | [`monero`] | Keccak-256, `H_s`, seed -> keys, Monero Base58 + standard addresses |
+//! | [`monero`] | Keccak-256, `H_s`, seed -> keys, Monero Base58, standard / integrated / subaddresses |
+//! | [`crypto`] | key derivation, stealth keys, view tags, `hash_to_ec`, key images (Monero byte-exact) |
 //! | [`pok`] | domain-separated, swap-bound Schnorr proof of knowledge |
 //! | [`swap`] | key-share handshake, shared swap address, spend key reconstruction |
 //! | [`l1`] | RingCT output creation / view-key scanning / Pedersen amount check |
 //! | [`vault`] | Argon2id + AES-256-GCM encrypted hot vault blob, recovery export |
 //! | [`lws`] | Light Wallet Server client trait, HTTP body builders, local stub |
+//! | [`node_rpc`] | monerod JSON-RPC client and independent lock-inclusion check |
 //! | [`split`] | two-leg split & sweep planner with a checkable disclosure audit |
 
+pub mod crypto;
+mod field;
 pub mod l1;
 pub mod lws;
 pub mod monero;
+pub mod node_rpc;
 pub mod pok;
 pub mod scalar;
 pub mod split;
@@ -43,6 +48,12 @@ pub enum Error {
     UnsupportedAddress(u64),
     #[error("invalid address length")]
     InvalidAddressLength,
+    #[error("integrated addresses are not accepted as a destination")]
+    IntegratedAddressNotAllowed,
+    #[error("subaddresses are not accepted as a destination")]
+    SubaddressNotAllowed,
+    #[error("testnet addresses are not accepted as a destination")]
+    TestnetAddressNotAllowed,
     #[error("handshake message does not match the round-1 announcement")]
     AnnouncementMismatch,
     #[error("missing proof of knowledge")]
@@ -69,6 +80,8 @@ pub enum Error {
     VaultVersion(u8),
     #[error("lws: {0}")]
     Lws(String),
+    #[error("node: {0}")]
+    Node(String),
     #[error("transport: {0}")]
     Transport(String),
     #[error("split: {0}")]

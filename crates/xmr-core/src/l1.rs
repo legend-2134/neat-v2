@@ -1,8 +1,10 @@
 //! CryptoNote / RingCT (v2 compact amounts) output creation and view-key verification.
 //!
 //! Sender: `R = rG`, `D = 8rV`, `h = H_s(D || varint(i))`, `P_out = hG + P`,
+//! `view_tag = keccak("view_tag" || D || varint(i))[0]`,
 //! `amount_xor = amount ^ keccak("amount" || h)[..8]`, `mask = H_s("commitment_mask" || h)`,
-//! `C = mask*G + amount*H`. Receiver recomputes `D = 8vR` and checks everything exactly.
+//! `C = mask*G + amount*H`. Receiver recomputes `D = 8vR`, uses the view tag as a fast
+//! filter, then checks everything exactly.
 
 use core::fmt;
 
@@ -11,7 +13,8 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use zeroize::Zeroizing;
 
-use crate::monero::{hash_to_scalar_parts, keccak256_parts, write_varint};
+use crate::crypto::{derivation_to_scalar, derive_view_tag};
+use crate::monero::{hash_to_scalar_parts, keccak256_parts};
 use crate::{Error, Result};
 
 /// Monero's second Pedersen generator `H` (compressed).
@@ -40,13 +43,12 @@ pub struct TxOutput {
     pub amount_xor: [u8; 8],
     pub commitment: [u8; 32],
     pub height: u64,
+    /// `None` for pre-HF15 (untagged) outputs; [`create_output`] always sets it.
+    pub view_tag: Option<u8>,
 }
 
-fn shared_scalar(derivation: &EdwardsPoint, index: u64) -> Zeroizing<Scalar> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(42));
-    buf.extend_from_slice(derivation.compress().as_bytes());
-    write_varint(index, &mut buf);
-    Zeroizing::new(hash_to_scalar_parts(&[&buf]))
+fn shared_scalar(derivation: &[u8; 32], index: u64) -> Zeroizing<Scalar> {
+    Zeroizing::new(derivation_to_scalar(derivation, index))
 }
 
 fn amount_pad(h: &Scalar) -> [u8; 8] {
@@ -73,7 +75,7 @@ pub fn create_output(
     amount: u64,
     height: u64,
 ) -> TxOutput {
-    let derivation = (tx_secret * view_pub).mul_by_cofactor();
+    let derivation = Zeroizing::new((tx_secret * view_pub).mul_by_cofactor().compress().to_bytes());
     let h = shared_scalar(&derivation, index);
     let one_time = EdwardsPoint::mul_base(&h) + spend_pub;
     let mask = commitment_mask(&h);
@@ -84,6 +86,7 @@ pub fn create_output(
         amount_xor: xor8(amount.to_le_bytes(), amount_pad(&h)),
         commitment: commit(&mask, amount).compress().to_bytes(),
         height,
+        view_tag: Some(derive_view_tag(&derivation, index)),
     }
 }
 
@@ -127,10 +130,14 @@ pub fn scan_output(view_secret: &Scalar, spend_pub: &EdwardsPoint, out: &TxOutpu
     if r.compress().to_bytes() != out.tx_pubkey || r.is_identity() {
         return Err(Error::InvalidPoint);
     }
+    let derivation = Zeroizing::new((view_secret * r).mul_by_cofactor().compress().to_bytes());
+    // fast filter: one keccak rejects ~255/256 foreign outputs before decoding P_out
+    if out.view_tag.is_some_and(|t| t != derive_view_tag(&derivation, out.index)) {
+        return Err(Error::NotOurOutput);
+    }
     let p_out = CompressedEdwardsY(out.one_time_key)
         .decompress()
         .ok_or(Error::InvalidPoint)?;
-    let derivation = (view_secret * r).mul_by_cofactor();
     let h = shared_scalar(&derivation, out.index);
     if p_out - EdwardsPoint::mul_base(&h) != *spend_pub {
         return Err(Error::NotOurOutput);
@@ -269,6 +276,21 @@ mod tests {
         let mut t = out;
         t.commitment = commit(&scanned.mask, 1_001).compress().to_bytes();
         assert_eq!(scan_output(&f.v, &f.p_swap, &t).map(|_| ()), Err(Error::CommitmentMismatch));
+    }
+
+    #[test]
+    fn view_tag_filters_and_untagged_outputs_still_scan() {
+        let f = fixture();
+        let r = random_nonzero_scalar(&mut OsRng);
+        let out = create_output(&r, &f.p_swap, &f.v_pub, 7, 99, 1);
+        let d = (*r * f.v_pub).mul_by_cofactor().compress().to_bytes();
+        assert_eq!(out.view_tag, Some(derive_view_tag(&d, 7)));
+        let mut wrong = out;
+        wrong.view_tag = out.view_tag.map(|t| t ^ 1);
+        assert_eq!(scan_output(&f.v, &f.p_swap, &wrong).map(|_| ()), Err(Error::NotOurOutput));
+        let mut legacy = out;
+        legacy.view_tag = None;
+        assert_eq!(scan_output(&f.v, &f.p_swap, &legacy).unwrap().amount, 99);
     }
 
     #[test]

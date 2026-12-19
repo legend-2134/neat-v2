@@ -160,6 +160,30 @@ pub fn base58_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Monero `base58::encode_addr`: `base58(varint(tag) || data || keccak(..)[..4])`.
+pub fn encode_addr(tag: u64, data: &[u8]) -> String {
+    let mut raw = Vec::with_capacity(data.len() + 14);
+    write_varint(tag, &mut raw);
+    raw.extend_from_slice(data);
+    let ck = keccak256(&raw);
+    raw.extend_from_slice(&ck[..4]);
+    base58_encode(&raw)
+}
+
+/// Monero `base58::decode_addr`: returns `(tag, data)` after verifying the checksum.
+pub fn decode_addr(s: &str) -> Result<(u64, Vec<u8>)> {
+    let raw = base58_decode(s)?;
+    if raw.len() <= 4 {
+        return Err(Error::InvalidAddressLength);
+    }
+    let (body, ck) = raw.split_at(raw.len() - 4);
+    if keccak256(body)[..4] != *ck {
+        return Err(Error::BadChecksum);
+    }
+    let (tag, n) = read_varint(body).ok_or(Error::InvalidAddressLength)?;
+    Ok((tag, body[n..].to_vec()))
+}
+
 // ---------------------------------------------------------------- addresses
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,13 +203,93 @@ impl Network {
         }
     }
 
-    fn from_standard_prefix(p: u64) -> Option<Self> {
-        match p {
-            18 => Some(Network::Mainnet),
-            53 => Some(Network::Testnet),
-            24 => Some(Network::Stagenet),
-            _ => None,
+    pub const fn integrated_prefix(self) -> u64 {
+        match self {
+            Network::Mainnet => 19,
+            Network::Testnet => 54,
+            Network::Stagenet => 25,
         }
+    }
+
+    pub const fn subaddress_prefix(self) -> u64 {
+        match self {
+            Network::Mainnet => 42,
+            Network::Testnet => 63,
+            Network::Stagenet => 36,
+        }
+    }
+
+    fn classify_prefix(p: u64) -> Option<(Self, AddressType)> {
+        [Network::Mainnet, Network::Testnet, Network::Stagenet].into_iter().find_map(|n| {
+            if p == n.standard_prefix() {
+                Some((n, AddressType::Standard))
+            } else if p == n.integrated_prefix() {
+                Some((n, AddressType::Integrated))
+            } else if p == n.subaddress_prefix() {
+                Some((n, AddressType::Subaddress))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddressType {
+    Standard,
+    Integrated,
+    Subaddress,
+}
+
+/// Any Monero address: standard, integrated (8-byte payment id) or subaddress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedAddress {
+    pub network: Network,
+    pub kind: AddressType,
+    pub spend_pub: [u8; 32],
+    pub view_pub: [u8; 32],
+    pub payment_id: Option<[u8; 8]>,
+}
+
+impl ParsedAddress {
+    pub fn prefix(&self) -> u64 {
+        match self.kind {
+            AddressType::Standard => self.network.standard_prefix(),
+            AddressType::Integrated => self.network.integrated_prefix(),
+            AddressType::Subaddress => self.network.subaddress_prefix(),
+        }
+    }
+
+    /// Decodes any address type. Both keys must be prime-order points.
+    pub fn from_base58(s: &str) -> Result<Self> {
+        let (prefix, data) = decode_addr(s)?;
+        let (network, kind) = Network::classify_prefix(prefix).ok_or(Error::UnsupportedAddress(prefix))?;
+        let expected = if kind == AddressType::Integrated { 72 } else { 64 };
+        if data.len() != expected {
+            return Err(Error::InvalidAddressLength);
+        }
+        let mut spend_pub = [0u8; 32];
+        let mut view_pub = [0u8; 32];
+        spend_pub.copy_from_slice(&data[..32]);
+        view_pub.copy_from_slice(&data[32..64]);
+        decode_prime_order_point(&spend_pub)?;
+        decode_prime_order_point(&view_pub)?;
+        let payment_id = (kind == AddressType::Integrated).then(|| {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&data[64..]);
+            id
+        });
+        Ok(Self { network, kind, spend_pub, view_pub, payment_id })
+    }
+
+    pub fn to_base58(&self) -> String {
+        let mut data = Vec::with_capacity(72);
+        data.extend_from_slice(&self.spend_pub);
+        data.extend_from_slice(&self.view_pub);
+        if let Some(id) = self.payment_id {
+            data.extend_from_slice(&id);
+        }
+        encode_addr(self.prefix(), &data)
     }
 }
 
@@ -216,39 +320,34 @@ impl MoneroAddress {
 
     /// `base58(varint(netbyte) || spend || view || keccak(..)[..4])`.
     pub fn to_base58(&self) -> String {
-        let mut raw = Vec::with_capacity(69);
-        write_varint(self.network.standard_prefix(), &mut raw);
-        raw.extend_from_slice(&self.spend_pub);
-        raw.extend_from_slice(&self.view_pub);
-        let ck = keccak256(&raw);
-        raw.extend_from_slice(&ck[..4]);
-        base58_encode(&raw)
+        let mut data = [0u8; 64];
+        data[..32].copy_from_slice(&self.spend_pub);
+        data[32..].copy_from_slice(&self.view_pub);
+        encode_addr(self.network.standard_prefix(), &data)
     }
 
-    /// Decodes and verifies checksum, network byte, and that both keys are prime-order points.
+    /// Decodes a standard address only; verifies checksum, network byte, and that both keys
+    /// are prime-order points.
     pub fn from_base58(s: &str) -> Result<Self> {
-        let raw = base58_decode(s)?;
-        if raw.len() < 4 {
-            return Err(Error::InvalidAddressLength);
+        let a = ParsedAddress::from_base58(s)?;
+        if a.kind != AddressType::Standard {
+            return Err(Error::UnsupportedAddress(a.prefix()));
         }
-        let (body, ck) = raw.split_at(raw.len() - 4);
-        if keccak256(body)[..4] != *ck {
-            return Err(Error::BadChecksum);
+        Ok(Self { network: a.network, spend_pub: a.spend_pub, view_pub: a.view_pub })
+    }
+}
+
+/// Validates a THORChain XMR payout destination: a standard mainnet (18) or stagenet (24)
+/// address only. Integrated, subaddress and testnet addresses get distinct errors.
+pub fn parse_thorchain_destination(addr: &str) -> Result<MoneroAddress> {
+    let a = ParsedAddress::from_base58(addr)?;
+    match (a.kind, a.network) {
+        (AddressType::Integrated, _) => Err(Error::IntegratedAddressNotAllowed),
+        (AddressType::Subaddress, _) => Err(Error::SubaddressNotAllowed),
+        (AddressType::Standard, Network::Testnet) => Err(Error::TestnetAddressNotAllowed),
+        (AddressType::Standard, network) => {
+            Ok(MoneroAddress { network, spend_pub: a.spend_pub, view_pub: a.view_pub })
         }
-        let (prefix, n) = read_varint(body).ok_or(Error::InvalidAddressLength)?;
-        let network = Network::from_standard_prefix(prefix).ok_or(Error::UnsupportedAddress(prefix))?;
-        let keys = &body[n..];
-        if keys.len() != 64 {
-            return Err(Error::InvalidAddressLength);
-        }
-        let mut spend_pub = [0u8; 32];
-        let mut view_pub = [0u8; 32];
-        spend_pub.copy_from_slice(&keys[..32]);
-        view_pub.copy_from_slice(&keys[32..]);
-        let addr = Self { network, spend_pub, view_pub };
-        addr.spend_point()?;
-        addr.view_point()?;
-        Ok(addr)
     }
 }
 

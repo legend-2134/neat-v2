@@ -158,6 +158,7 @@ macro_rules! redacted_debug {
 redacted_debug!(LoginRequest, AddressInfoRequest, UnspentOutsRequest);
 
 /// One unspent output. `rct` is hex of `commitment(32) || encrypted_amount(8)`.
+/// `view_tag` is one hex byte (as monerod prints it) and absent for pre-HF15 outputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnspentOutput {
     pub amount: String,
@@ -168,6 +169,8 @@ pub struct UnspentOutput {
     pub tx_hash: String,
     pub tx_pub_key: String,
     pub height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_tag: Option<String>,
 }
 
 impl UnspentOutput {
@@ -186,6 +189,13 @@ impl UnspentOutput {
         let mut amount_xor = [0u8; 8];
         commitment.copy_from_slice(&rct[..32]);
         amount_xor.copy_from_slice(&rct[32..]);
+        let view_tag = match &self.view_tag {
+            None => None,
+            Some(t) => match hex::decode(t).map_err(|_| Error::Lws("bad view tag hex".into()))?.as_slice() {
+                [b] => Some(*b),
+                _ => return Err(Error::Lws("bad view tag length".into())),
+            },
+        };
         Ok(TxOutput {
             tx_pubkey: Self::hex32(&self.tx_pub_key)?,
             index: self.index,
@@ -193,6 +203,7 @@ impl UnspentOutput {
             amount_xor,
             commitment,
             height: self.height,
+            view_tag,
         })
     }
 
@@ -208,6 +219,7 @@ impl UnspentOutput {
             tx_hash: hex::encode(tx_hash),
             tx_pub_key: hex::encode(s.output.tx_pubkey),
             height: s.output.height,
+            view_tag: s.output.view_tag.map(|t| hex::encode([t])),
         }
     }
 }
@@ -550,6 +562,31 @@ mod tests {
         rct[33] ^= 1;
         resp2.outputs[0].rct = hex::encode(rct);
         assert!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &resp2).is_err());
+    }
+
+    #[test]
+    fn view_tag_roundtrips_and_is_checked() {
+        let keys = MoneroKeys::from_seed(&[4u8; 32]);
+        let addr = keys.address(Network::Mainnet);
+        let stub = chain_with(&keys, &[9_000]);
+        stub.login(&requests::login(&addr, &keys.view, true)).unwrap();
+        let resp = stub.get_unspent_outs(&requests::unspent_outs(&addr, &keys.view, 0, 0)).unwrap();
+        let tag = resp.outputs[0].view_tag.clone().expect("tagged");
+        assert_eq!(tag.len(), 2);
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(&format!("\"view_tag\":\"{tag}\"")));
+        // server omitting the tag (legacy output form) still verifies fully
+        let mut untagged = resp.clone();
+        untagged.outputs[0].view_tag = None;
+        assert!(!serde_json::to_string(&untagged).unwrap().contains("view_tag"));
+        assert_eq!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &untagged).unwrap().len(), 1);
+        // a wrong or malformed tag is rejected
+        let mut bad = resp.clone();
+        let flipped = hex::decode(&tag).unwrap()[0] ^ 0x80;
+        bad.outputs[0].view_tag = Some(hex::encode([flipped]));
+        assert_eq!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &bad).map(|_| ()), Err(Error::NotOurOutput));
+        bad.outputs[0].view_tag = Some("0102".into());
+        assert!(verify_unspent_outs(&keys.view, &keys.spend_pub(), &bad).is_err());
     }
 
     #[test]

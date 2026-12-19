@@ -253,3 +253,60 @@ through `LocalLwsStub` and verified with the shared view key (exact Pedersen amo
 * LWS answers are not proof of inclusion. Before co-signing, a production Bob must check the lock against his own node or verified headers.
 * Stretch binary target (< 16 KB) not reached: 20,112 B. Remaining weight is mostly Pinocchio CPI glue and two inlined subgroup checks.
 * Split & Sweep amounts are subset-sum linkable by a chain observer (L2); maker disjointness is ID-based (Sybil makers out of scope).
+
+---
+
+# Phases 6–9 (directive 2, 2026-12-19)
+
+## Phase 6.1 — program security diff-audit
+
+**Premise correction:** there was **no 16 KB shrink pass**. The stretch target was never reached (Phase 2 recorded it as missed).
+The size work (integer rent instead of Pinocchio's soft-float `try_minimum_balance`, `read_unaligned` field reads instead of
+bounds-checked slicing, `try_find_program_address` instead of the panicking variant, `#[inline(never)]` on two curve helpers,
+platform-tools v1.59) all happened inside the Phase 2 commit `8c13568`, so there is no separate diff. The program has changed in
+two commits since: `e1f775e` (C1 co-sign, +8 lines) and this phase (`checked_sub` in two places). This audit therefore covers the
+**entire current source** (`programs/xmr-ptlc/src/{processor,curve,state}.rs`), not just a diff.
+
+| # | Requirement | Status | Where (current source) |
+|---|---|---|---|
+| 1 | Signers: Bob on init (`bob.is_signer()`), expire, lock_cancel, execute_refund; **Alice AND Bob** on lock_claim; Alice on finalize, slash; exact closer on close (Bob iff Claimed, else Alice) | ✅ intact | processor.rs:258 (init), :101–105 (lock_claim co-sign), :118 (finalize), :141/:154/:171 (Bob ops), :194 (slash), :214–215 (close). The signer helper `is` (:95) requires `is_signer()` AND an exact 32-byte key match |
+| 2 | Escrow owned by program_id, exactly 232 bytes, writable, version == 1 on every non-init instruction; init derives the canonical PDA `[b"ptlc", swap_id, bob]` and checks writable + not already owned | ✅ intact | :86 (owner/len/writable), :92 (version), :263–270 (PDA, writable, re-init guard). PDA is not re-derived after init, by design: only this program can write data into accounts it owns, so a self-assigned account (System Allocate + Assign) has `version = 0` and is rejected. **New red-team test** `self_assigned_program_owned_account_rejected` proves it for all 7 ops, plus a 231-byte variant |
+| 3 | Canonical encoding (masked y < p, y ≠ 1) → `validate_point` → P ≠ 𝒪 → `MUL(L−1,P) + P == 𝒪`; scalars strictly `0 < s < L` before `MUL(s,G)` | ✅ intact | curve.rs:58 (encoding), :115–121 (subgroup), :48 (scalar); processor.rs:128/:181 (scalar), :131/:184 (dlog), :288 (both points), :292 (degenerate pair) |
+| 4 | Checked arithmetic; dynamic Rent | ✅, hardened this phase: the two guarded raw subtractions became `checked_sub` (payout :233, timelock gaps :280–281) | rent from `sol_get_sysvar(Rent)` at :42–57 (integer math, thresholds 2.0 and 1.0 only); `checked_add` at :221, :236, :296 |
+| 5 | Size / rent | `xmr_ptlc.so` **20,120 bytes** (+8 B from `checked_sub`); SIMD-0437 step-3 deploy rent (20,120 + 173) × 2,575 + 422,300 = **52,676,775 lamports** | `./scripts/build-program.sh` |
+
+Re-verified after the change: 96/96 Lean vectors, e2e 6/6, red-team **15/15**.
+
+## Phase 6.2 — official Monero reference vectors — GATE 6 GREEN
+
+Commands: `cargo test -p xmr-core` → **83 passed** (50 unit + 21 `tests/monero_vectors.rs` + 12 `tests/node_rpc.rs`);
+`cargo check -p xmr-core --target wasm32-unknown-unknown` clean; `cargo clippy -p xmr-core --all-targets` 0 warnings.
+`./formal/check.sh` still green; `cargo test -p swap-sim` unchanged-green (constants 4, differential 1 = 96 vectors, e2e 6, red-team 15, split 1).
+
+Vendored verbatim from **monero-project/monero @ ac5ef17c0a7e0a857e8ee3a575487d5108469190** and **monero-docs @ 6cf6005d**
+into `crates/xmr-core/tests/vectors/` (README lists exact files and line ranges). Nothing is invented.
+
+| Check | Upstream source | Result |
+|---|---|---|
+| Keccak-256 (0x01 padding) | `tests/hash/tests-fast.txt` (cn_fast_hash) | 321/321 match; all 321 differ from SHA3-256 |
+| Monero Base58 blocks / full strings / addresses / negatives | `tests/unit_tests/base58.cpp` | all 202 cases + `test_serialized_keys` → `4AzKEX…` |
+| Spend key → view key = H_s(spend) → both pubkeys → 95-char address | `tests/functional_tests/wallet.py` | exact (`42ey…`) |
+| Address classes + all 9 prefixes (standard/integrated/subaddress × main/test/stage) | `validate_address.py`, `integrated_address.py`, `cryptonote_config.h` | classify + round-trip; `parse_thorchain_destination` accepts only standard 0x12 / 0x18 and rejects integrated, subaddress and testnet with distinct errors |
+| `check_scalar`, `check_key`, `hash_to_scalar`, `secret_key_to_public_key`, `generate_key_derivation` (8·r·V), `derive_public_key`, `derive_secret_key`, `derive_view_tag`, `hash_to_point`, `hash_to_ec`, `generate_key_image` | `tests/crypto/tests.txt` (3,090 lines incl. rejection cases) | all pass |
+| Swap recovery `x = H_s(8·v_swap·R‖i) + s_a + s_b`, `x·G = P`, `I = x·H_p(P)` | composed from the above; also official `derive_secret_key` bases split into two shares | pass |
+
+New code: `xmr-core::field` (pure-Rust GF(2^255−19), no new deps), `xmr-core::crypto` (Monero's `ge_fromfe_frombytes_vartime`
+hash_to_ec with constants from `crypto-ops-data.c`, each checked by squaring; `key_image`), view tags in `l1`/`lws`
+(`TxOutput.view_tag: Option<u8>`, tag checked first; pre-HF15 untagged outputs still scan).
+
+**monerod / monero-wallet-rpc: not installed** → `xmr-core::node_rpc::MoneroNodeRpc<T: HttpTransport>` (`get_info`,
+`get_block_header_by_height`, `/get_transactions` with `decode_as_json`) and `verify_lock_inclusion(network, tx_hash, one_time_key, view_tag)`.
+This is the independent-node check Bob runs before co-signing `lock_claim` (closes the audit M2 caveat). It requires status OK, not
+`untrusted`, matching nettype, a synced node, a mined tx (not in pool / missed / double-spend seen), an expected output + tag,
+and a non-orphan block; confirmations are capped by `min(height − block_height, reported)`. Tested with a mock transport built from
+the official RPC docs examples (12 tests; success-path heights are edited, with every edit commented, because the docs examples
+disagree with each other; the verbatim truncated example must be rejected). No real regtest lock/sweep was possible.
+
+Not sourced (honest): mnemonic (25-word) → spend key decoding not implemented; testnet/stagenet keys are not derived from official
+keys (only address strings exist upstream). Key images match today's mainnet (`biased_hash_to_ec`); the planned FCMP++/Carrot
+key-image generator is not implemented.
