@@ -22,6 +22,7 @@ mod field;
 pub mod journal;
 pub mod l1;
 pub mod lws;
+pub mod mnemonic;
 pub mod monero;
 pub mod node_rpc;
 pub mod pok;

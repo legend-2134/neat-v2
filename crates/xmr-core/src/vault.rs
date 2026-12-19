@@ -275,6 +275,19 @@ impl HotVault {
         Zeroizing::new(hex::encode(raw.as_ref()))
     }
 
+    /// Standard 25-word Monero Electrum English mnemonic for the vault's private spend key.
+    pub fn export_mnemonic(&self) -> Zeroizing<String> {
+        let spend = Zeroizing::new(self.keys().spend.to_bytes());
+        crate::mnemonic::encode_mnemonic(&spend)
+    }
+
+    /// Constant-time verification of 2+ distinct 1-based word positions (`1..=25`) from the vault's
+    /// 25-word Monero mnemonic without returning the seed or expected words.
+    pub fn verify_mnemonic_words(&self, positions: &[u32], answers: &[String]) -> bool {
+        let spend = Zeroizing::new(self.keys().spend.to_bytes());
+        crate::mnemonic::verify_words(&spend, positions, answers)
+    }
+
     /// Imports a recovery string from [`export_recovery_hex`](Self::export_recovery_hex).
     /// Whitespace and dashes are ignored so the string can be written in groups.
     pub fn import_recovery(s: &str) -> Result<Self> {

@@ -77,35 +77,79 @@
             <div id="total" role="status"></div>
           </div>
           <details id="timing">
-            <summary>
-              <i data-icon="clock"></i>Hold / Timing delay<span id="delay-label">Instant</span>
-            </summary>
-            <div class="choices" id="delays">
-              <button aria-pressed="true" data-delay="Instant">Instant</button
-              ><button aria-pressed="false" data-delay="15m">15m</button
-              ><button aria-pressed="false" data-delay="1h">1h</button
-              ><button aria-pressed="false" data-delay="Custom">Custom</button>
+            <summary><i data-icon="clock"></i>Funding Delay<span id="delay-label">Instant</span></summary>
+            <div id="delays" role="group" aria-label="Funding delay">
+              <button data-delay="instant" aria-pressed="true">Instant</button>
+              <button data-delay="short" aria-pressed="false">Random 30m – 2h</button>
+              <button data-delay="medium" aria-pressed="false">Random 2h – 12h</button>
+              <button data-delay="long" aria-pressed="false">Random 12h – 24h</button>
+              <button data-delay="custom" aria-pressed="false">Custom</button>
+              <button data-delay="park" aria-pressed="false">Manual Park</button>
             </div>
-            <label hidden id="custom-label"
-              >Hold in minutes<input type="number" min="1" step="1" id="minutes"
-            /></label>
+            <div id="custom-label" hidden>
+              <label
+                >Min (minutes)<input
+                  id="minutes"
+                  type="number"
+                  inputmode="numeric"
+                  step="1"
+                  min="0"
+                  value="30"
+              /></label>
+              <label
+                >Max (minutes)<input
+                  id="max-minutes"
+                  type="number"
+                  inputmode="numeric"
+                  step="1"
+                  min="1"
+                  value="120"
+              /></label>
+            </div>
+            <p id="delay-hint"></p>
+            <div class="release-choice">
+              <label class="inline"
+                ><input type="radio" name="release" id="confirm-release" autocomplete="off" checked />Notify
+                &amp; Confirm to Release</label
+              >
+              <label class="inline"
+                ><input type="radio" name="release" id="auto-release" autocomplete="off" />Auto-release while
+                tab stays open (with slippage guard)</label
+              >
+            </div>
+            <div id="multi" hidden>
+              <label class="inline"><input type="checkbox" id="stagger" />Stagger recipient payouts</label>
+              <p>Allow at least ~25m between payouts for Monero block spacing.</p>
+              <div id="windows"></div>
+              <p id="minimum-hint">Per-leg limits depend on the live payout quote.</p>
+            </div>
+            <p id="window-error" role="status" class="bad"></p>
+            <p class="preview-note">Payouts defer quotes and signing until 10 Monero confirmations and your selected delay.</p>
           </details>
+          <div id="minimum-warning" role="status" hidden></div>
           <div class="preview">
             <div class="row">
               <strong>Route preview</strong><span class="meta" id="rail">THORChain Native</span>
             </div>
-            <div class="path">
+            <div class="path" role="img" aria-label="Source → Local Neat XMR Vault → Destination(s)">
               <div id="from-hop"></div>
               <i data-icon="right"></i>
-              <div class="center"><i data-icon="vault"></i>Your local XMR vault</div>
+              <div class="center"><i data-icon="vault"></i>Local Neat XMR Vault</div>
               <i data-icon="right"></i>
               <div id="to-hop"></div>
             </div>
             <div class="row">
-              <span class="badge">0 CEXs · Unfreezable · <span id="bps">20 bps/leg (0.40% total)</span></span
-              ><span id="eta">ETA at quote</span>
+              <span class="badge" id="bps">0.20% / leg (0.40% total)</span><span id="eta">ETA at quote</span>
             </div>
           </div>
+          <div id="rail-wait" hidden>
+            <strong id="wait-title">Waiting for XMR liquidity</strong>
+            <p id="wait-note" role="status"></p>
+            <button id="view-otc">View P2P OTC <i data-icon="right"></i></button>
+          </div>
+          <button id="backup-check">
+            <i data-icon="shield"></i><span id="backup-label">Verify seed backup</span>
+          </button>
           <ol id="route-steps" class="steps" hidden aria-live="polite">
             <li>Lock Source</li>
             <li>Confirmed in Local Vault</li>
@@ -197,7 +241,8 @@
         </section>
       </article>
       <button id="banner" data-panel="journal-card" hidden>
-        <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i>
+        <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
+        ><span id="banner-legs"></span>
       </button>
       <footer><i data-icon="shield"></i>Self-custody · Native XMR · No wrappers</footer>
     </main>
@@ -257,6 +302,15 @@
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
       <p id="activity-note">Unlock your local vault to check the encrypted journal.</p>
+      <div id="release-panel" hidden>
+        <h3>Vault payouts</h3>
+        <div id="release-legs"></div>
+        <p id="custody">
+          Spend keys never leave this device. Keep this tab open for auto-release, or close safely and unlock
+          anytime after the timer to release.
+        </p>
+        <p id="release-note" role="status"></p>
+      </div>
       <div id="routes"></div>
       <section id="resume-card" class="hidden">
         <h3>Resume in-flight swaps</h3>
@@ -299,10 +353,115 @@
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
       <pre id="review-body"></pre>
-      <p id="route-summary-note">XMR-only non-custodial routing via your local WASM XMR Vault. Review amounts, recipients, and affiliate fee before signing.</p>
-      <button id="route-execute" class="primary">Start private route</button>
+      <p id="route-summary-note">
+        XMR-only non-custodial routing via your local WASM XMR Vault. Review amounts, recipients, and
+        affiliate fee before signing.
+      </p>
+      <p id="preflight" role="status"></p>
+      <button disabled id="route-execute" class="primary">Start private route</button>
       <button data-close>Edit route</button>
     </dialog>
+    <dialog id="legacy-review" aria-labelledby="legacy-review-title">
+      <div class="row">
+        <h2 id="legacy-review-title">Resume existing route?</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p id="legacy-label"></p>
+      <p>
+        Resuming can submit payouts automatically under the original timer. The new delay and approval
+        settings do not apply to this route.
+      </p>
+      <button data-close>Go back</button
+      ><button id="legacy-continue" class="primary">Resume original route</button>
+    </dialog>
+    <dialog id="seed-check" aria-labelledby="seed-check-title">
+      <div class="row">
+        <h2 id="seed-check-title">Seed Backup Verification</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>Check two words from your offline 25-word Monero backup. Never enter your entire seed.</p>
+      <div id="word-fields">
+        <label
+          ><span id="position-1"></span
+          ><input
+            type="password"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            id="word-1"
+            disabled
+        /></label>
+        <label
+          ><span id="position-2"></span
+          ><input
+            type="password"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            id="word-2"
+            disabled
+        /></label>
+      </div>
+      <p role="status" id="verify-note"></p>
+      <button class="primary" id="verify-words" disabled>Verify backup</button>
+      <button id="open-vault">Open XMR Vault</button>
+    </dialog>
+    <template id="recipient-template"
+      ><div class="recipient">
+        <input data-recipient autocomplete="off" spellcheck="false" placeholder="Wallet address" /><label
+          ><input data-share type="number" min="1" max="100" step="1" />%</label
+        ><button aria-label="Remove recipient"><i data-icon="close"></i></button></div
+    ></template>
+    <template data-coin="SOL"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#0b0c10" />
+        <path fill="#42eac5" d="M6 5h14l-3 3H3z" />
+        <path fill="#79a8fc" d="M3 10.5h14l3 3H6z" />
+        <path fill="#b977ff" d="M6 16h14l-3 3H3z" /></svg
+    ></template>
+    <template data-coin="USDC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#2775ca" />
+        <path
+          stroke="white"
+          fill="none"
+          stroke-width="1.5"
+          d="M15 9c0-3-6-3-6 0s6 2 6 6-6 3-6 0m3-10v2m0 10v2M8 5a8 8 0 0 0 0 14m8 0a8 8 0 0 0 0-14"
+        /></svg
+    ></template>
+    <template data-coin="BTC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f7931a" />
+        <path
+          transform="rotate(14 12 12)"
+          stroke="white"
+          stroke-width="2"
+          fill="none"
+          d="M7 7h7a2.5 2.5 0 0 1 0 5H9h6a2.5 2.5 0 0 1 0 5H7M10 4v16m4-16v3m0 10v3"
+        /></svg
+    ></template>
+    <template data-coin="ETH"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#637ceb" />
+        <path fill="white" d="M12 2 6 12l6 3 6-3zM6 13.5 12 22l6-8.5-6 3z" />
+        <path opacity=".25" d="M12 2v13l6-3zm0 14.5V22l6-8.5z" /></svg
+    ></template>
+    <template data-coin="ZEC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f4b840" />
+        <path stroke="#151820" stroke-width="2.5" fill="none" d="M7 7h9L8 17h9M12 4v3m0 10v3" /></svg
+    ></template>
+    <template data-coin="LTC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#4576bb" />
+        <path fill="white" d="M10 4h4l-2 7 4-2-.7 2.5-4 2-1 3H18L17 20H5l1.5-5-2 1 .7-2.5 2-1z" /></svg
+    ></template>
+    <template data-coin="XMR"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f26822" />
+        <path fill="#fff" d="M.35 15H5V6l7 7 7-7v9h4.65l-1.2 3H16v-5l-4 4-4-4v5H1.55z" />
+        <path fill="#555866" d="M1.6 18H8v-5l4 4 4-4v5h6.4a12 12 0 0 1-20.8 0" /></svg
+    ></template>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

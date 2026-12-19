@@ -1,3 +1,4 @@
+import * as funding from "./funding";
 import * as ui from "./terminal";
 import init, * as wasm from "./wasm/xmr_wasm.js";
 import { formatUnits, format1e8, parseUnits, SOL_DECIMALS, XMR_DECIMALS } from "./amounts";
@@ -14,14 +15,17 @@ import {
   OtcBoard, preferOtc, rankFills, runTaker, TAKER_STEPS, TakerAbort, verifiedOffers, DEFAULT_TAKER_CONFIG,
   type Fill, type OfferView, type PoolStatus, type StepState, type TakerDeps, type TakerStepId,
 } from "./otc";
-import { refundSweep, sendXmr, startSigner, type SignerPort } from "./xmr-send";
+import { getConfirmedVaultBalance, getTxConfirmations, refundSweep, sendXmr, startSigner, type SignerPort } from "./xmr-send";
 import { executeResume, inspectSwap, resumableSwaps, type PendingPtlc, type ResumeDeps, type ResumePlan } from "./resume";
 import { ASSETS, nativeToThor1e8, validateAssetAddress, type AssetSymbol } from "./thor-assets";
 import {
-  activeRoutes, computeRecipientSplits, formatRouteEntryLabel, loadRoutes, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
-  PRIVATE_ROUTE_FEE_LABEL, PRIVATE_ROUTE_WAITING_MESSAGE, routeVisualStep, selectPrivateRail,
-  upsertRoute, validateRouteDraft, type RouteDraftInput, type RouteRecord,
+  activeRoutes, computeRecipientSplits, csprngHexId, executeDeferredLeg2, formatRouteEntryLabel, loadRoutes,
+  MIN_LEG_XMR_PICONEROS, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG, PRIVATE_ROUTE_WAITING_MESSAGE,
+  REQUIRED_XMR_CONFIRMATIONS, routeVisualStep, sampleDelaySchedule, selectPrivateRail,
+  upsertRoute, validatePerLegMinimums, validateRouteDraft,
+  type FundingPlanInput, type RouteDraftInput, type RouteRecord,
 } from "./private-route";
+import { DUAL_THORNODE_MAINNET, verifyMemolessRegistrationZeroTrust } from "./relay-guard";
 import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
 import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
@@ -36,6 +40,7 @@ const store = {
 const routeStorage = {
   getItem: (k: string) => store.get(k) || null,
   setItem: (k: string, v: string) => store.set(k, v),
+  removeItem: (k: string) => { try { localStorage.removeItem(k); } catch { /* memory only */ } },
 };
 
 interface ActiveQuote {
@@ -57,11 +62,29 @@ let lastQuote: ActiveQuote | null = null;
 let xmrPoolState: "LIVE" | "PAUSED" | "PENDING_LAUNCH" | "OFFLINE" = "PENDING_LAUNCH";
 let haltXmrChain: number | null = null;
 let liveOtcOfferCount = 0;
+let boardChecked=false;
+const feeText=()=>settings.affiliate?"0.20% / leg (0.40% total)":"0.00% / leg (0.00% total)";
+function waitingText(){
+ const pool=xmrPoolState==="OFFLINE"?"THORChain status unavailable":haltXmrChain===1?"THORChain XMR.XMR pending (HALTXMRCHAIN=1)":"THORChain XMR.XMR pending";
+ const board=!settings.otcBoard?"OTC board not configured":!boardChecked?"OTC availability unconfirmed":liveOtcOfferCount+" live OTC offers";
+ return pool+" · "+board;
+}
 
 // Private route state
-let pendingRouteDraft: { draft: RouteDraftInput; rail: ReturnType<typeof selectPrivateRail>; quoteSummary: string } | null = null;
+let pendingRouteDraft: {
+  draft: RouteDraftInput;
+  fundingPlan: FundingPlanInput;
+  rail: ReturnType<typeof selectPrivateRail>;
+  quoteSummary: string;
+  expectedXmrPiconeros: bigint;
+  minCheck: ReturnType<typeof validatePerLegMinimums>;
+} | null = null;
 let activeRouteId: string | null = null;
 let routeBusy = false;
+let storagePersisted: boolean | null = null;
+let lastVaultConfirmations = 0;
+const legPriorConfs = new Map<string, number>();
+let payoutPoller: number | undefined;
 
 // Standalone vault send state
 let pendingVaultSend: { to: string; amountPiconeros: bigint; sweep: boolean } | null = null;
@@ -123,7 +146,7 @@ function renderWallets(ws: StdWallet[]) {
     b.textContent = name + (w ? " · Connect" : " · Not detected");
     b.dataset.provider = name;
     if (!w) { b.disabled = true; return b; }
-    b.onclick = async () => {
+    b.addEventListener("click", async () => {
       try {
         $("sol-status").textContent = "";
         account = await connect(w);
@@ -136,25 +159,60 @@ function renderWallets(ws: StdWallet[]) {
         $<HTMLDialogElement>("sol-card").close();
         refreshSolBalance(pubkey);
       } catch (e) { $("sol-status").textContent = (e as Error).message; }
-    };
+    });
     return b;
   }));
 }
 
 // ---------------------------------------------------------------- vault
 
+async function checkStoragePersistence() {
+  try {
+    if (typeof navigator !== "undefined" && navigator.storage?.persist) {
+      storagePersisted = await navigator.storage.persist();
+    } else {
+      storagePersisted = false;
+    }
+  } catch {
+    storagePersisted = false;
+  }
+  if (storagePersisted === false) {
+    const ws = $("wallet-status");
+    if (!ws.textContent) {
+      ws.textContent = "Warning: browser storage is ephemeral (not persisted). Back up your 25-word seed offline before funding.";
+    }
+  }
+  syncRouteSummaryPreflight();
+}
+
+function zeroizeVolatileSession() {
+  const pinEl = $<HTMLInputElement>("pin");
+  if (pinEl) pinEl.value = "";
+  clearBackup();
+  vault = null;
+  lastVaultSpendablePiconeros = null;
+  lastVaultConfirmations = 0;
+  funding.setBackupVault("");
+}
+
 function onVault(v: wasm.Vault) {
   vault = v;
   store.set("xmr-sol-vault", v.sealedHex());
   try { v.journalLoad(store.get("xmr-sol-journal")); } catch (e) { status(`journal: ${(e as Error).message}`, true); }
+  const addr = v.address("mainnet");
   $("vault-state").textContent = "unlocked";
-  $("xmr-address").textContent = v.address("mainnet");
+  $("xmr-address").textContent = addr;
   $<HTMLButtonElement>("vault-backup").disabled = false;
   resetQuote();
-  ui.setVault(true, v.address("mainnet"));
+  ui.setVault(true, addr);
+  funding.setBackupVault(addr, async (positions, answers) =>
+    v.verifySeedWords(Uint32Array.from(positions), [...answers]),
+  );
   renderJournal();
+  void checkStoragePersistence();
   void refreshReceived();
   void inspectAll();
+  startPayoutPoller();
 }
 
 async function refreshReceived() {
@@ -259,7 +317,7 @@ async function refreshPool() {
       : s.status === "PAUSED"
         ? `XMR pool PAUSED (${s.pool_status})${haltTag}`
         : `XMR pool PENDING LAUNCH${haltTag}`;
-    ui.setPool(s.status === "LIVE" ? "Live" : s.status === "PAUSED" ? "Paused" : "Pending");
+    ui.setPool(haltXmrChain===1?"Pending":s.status === "LIVE" ? "Live" : s.status === "PAUSED" ? "Paused" : "Pending");
     pill.className = `pill ${s.status === "LIVE" ? "live" : s.status === "PAUSED" ? "paused" : "pending"}`;
     updateRoutePreview();
     return { pools: pools.body, inbound: inbound.body, status: s.status as PoolStatus };
@@ -451,6 +509,7 @@ async function fetchVerifiedBoardOffers(): Promise<{ offers: OfferView[]; progra
   ui.setBoard("Live");
   const verified = await verifiedOffers(offers, (p, m, sg) => wasm.ed25519Verify(p, m, sg));
   const now = nowUnix();
+  boardChecked=true;
   liveOtcOfferCount = verified.filter((o) => o.expires_at_unix > now).length;
   updateRoutePreview();
   return { offers: verified, programId: health.program_id };
@@ -502,7 +561,7 @@ function showOtc(fills: Fill[], why: string, fromSwap = true) {
     b.dataset.offer = f.offer.offer_id;
     b.className = i === 0 ? "primary" : "";
     b.disabled = otcBusy;
-    b.onclick = async () => {
+    b.addEventListener("click", async () => {
       if (otcBusy) return;
       resetQuote();
       ui.setOtcActive(true);
@@ -514,7 +573,7 @@ function showOtc(fills: Fill[], why: string, fromSwap = true) {
       ui.field("size").disabled = ui.field("refresh").disabled = false;
       resetQuote();
       ui.setOtcActive(false);
-    };
+    });
     td.append(b);
     tr.append(cell("Sell XMR"), cell(rate), cell(size), cell(String(f.offer.required_xmr_confs)), td);
     const info = document.createElement("tr");
@@ -667,7 +726,7 @@ function renderResume() {
       b.textContent = label;
       b.disabled = resumeBusy;
       if (primary) b.className = "primary";
-      b.onclick = fn;
+      b.addEventListener("click", fn);
       buttons.append(b);
     };
     btn("Check", () => void inspectOne(e));
@@ -779,18 +838,11 @@ function updateRoutePreview() {
     haltXmrChain,
     liveOtcOfferCount,
   });
-  const eta = draft.holdMinutes > 0 ? `${rail.etaBase} + ${draft.holdMinutes}m hold` : rail.etaBase;
-  const feeLabel = settings.affiliate ? PRIVATE_ROUTE_FEE_LABEL : "0.00%";
-  ui.setPreview(rail.label, eta, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG, feeLabel);
-  if (!routeBusy && !activeRouteId) {
-    const cur = $("route-status").textContent ?? "";
-    const isValidationErr = $("route-status").classList.contains("bad");
-    if (rail.rail === "unavailable") {
-      if (!isValidationErr) routeStatus(PRIVATE_ROUTE_WAITING_MESSAGE, false);
-    } else if (cur === PRIVATE_ROUTE_WAITING_MESSAGE) {
-      routeStatus("", false);
-    }
-  }
+  const eta = rail.rail==="unavailable"?"XMR only":draft.funding.preset==="instant"?rail.etaBase:draft.delay;
+  ui.setPreview(rail.rail==="unavailable"?(xmrPoolState==="OFFLINE"?"XMR.XMR offline":"XMR.XMR pending"):rail.label,eta,PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,feeText());
+  $("rail-wait").hidden=rail.rail==="thorchain_xmr";
+  $("wait-title").textContent=rail.rail==="otc_ptlc"?"P2P offers available":"Waiting for XMR liquidity";
+  $("wait-note").textContent=waitingText();
 }
 
 function renderRoutesList() {
@@ -802,17 +854,356 @@ function renderRoutesList() {
       label: formatRouteEntryLabel(r),
       active: r.stage === "leg1_sent" || r.stage === "holding" || r.stage === "leg2_sweeping",
       resume: () => {
-        $<HTMLDialogElement>("journal-card").close();
-        ui.selectTab("route");
-        activeRouteId = r.id;
-        void resumePrivateRoute(r.id);
+        if (r.stage === "leg1_pending" && !funding.backupVerified()) {
+          $("release-note").textContent = "Verify your 25-word seed backup before funding a new route.";
+          funding.openBackup();
+          return;
+        }
+        if (r.delayPreset) {
+          $<HTMLDialogElement>("journal-card").close();
+          ui.selectTab("route");
+          activeRouteId = r.id;
+          void resumePrivateRoute(r.id);
+          return;
+        }
+        funding.reviewLegacy(formatRouteEntryLabel(r), () => {
+          $<HTMLDialogElement>("journal-card").close();
+          ui.selectTab("route");
+          activeRouteId = r.id;
+          void resumePrivateRoute(r.id);
+        });
       },
     })),
     step,
+    routes.flatMap((route, idx) =>
+      route.recipients.flatMap((recipient, i) => {
+        if (recipient.status === "settled" || recipient.status === "broadcast" || recipient.status === "cancelled") {
+          return [];
+        }
+        const legKey = recipient.legId ?? `${route.id}-leg-${i}`;
+        const priorConfs = i === 0 ? REQUIRED_XMR_CONFIRMATIONS : (legPriorConfs.get(legKey) ?? 0);
+        const effConfs =
+          route.stage === "leg1_pending" || route.stage === "leg1_sent"
+            ? 0
+            : Math.min(lastVaultConfirmations, priorConfs);
+        const isManual = !!recipient.manual || route.delayPreset === "park";
+        const isAuto = !isManual && route.releasePolicy === "auto";
+        const legStatus =
+          route.stage === "leg1_pending"
+            ? "Awaiting source funding"
+            : route.stage === "leg1_sent"
+              ? "Waiting for Leg 1 into XMR vault"
+              : recipient.paused
+                ? recipient.note || "Paused: Review Quote"
+                : i > 0 && priorConfs < REQUIRED_XMR_CONFIRMATIONS
+                  ? `Waiting for prior change output (${priorConfs}/10 XMR confs)`
+                  : undefined;
+        return [{
+          label: `${routes.length > 1 ? `Route ${idx + 1} · ` : ""}Recipient ${i + 1} · ${recipient.percent}%`,
+          confirmations: effConfs,
+          releaseAtUnix: recipient.releaseAtUnix ?? (route.holdUntilUnix || undefined),
+          manual: isManual,
+          paused: !!recipient.paused,
+          auto: isAuto,
+          status: legStatus,
+          release:
+            route.stage === "vault_confirmed" || route.stage === "holding" || route.stage === "leg2_sweeping"
+              ? () => void releaseRouteLeg(route.id, i, true)
+              : undefined,
+          sweep:
+            route.stage === "vault_confirmed" || route.stage === "holding" || route.stage === "leg2_sweeping"
+              ? () => cancelRouteToVault(route.id)
+              : undefined,
+          cancel:
+            !isManual && (route.stage === "holding" || route.stage === "vault_confirmed" || route.stage === "leg2_sweeping")
+              ? () => cancelLegDelay(route.id, i)
+              : undefined,
+        }];
+      }),
+    ),
   );
 }
 
+function cancelLegDelay(routeId: string, legIndex: number) {
+  const rec = loadRoutes(routeStorage).find((r) => r.id === routeId);
+  if (!rec) return;
+  rec.releasePolicy = "confirm";
+  const leg = rec.recipients[legIndex];
+  if (leg && leg.status !== "broadcast" && leg.status !== "settled") {
+    leg.manual = true;
+    leg.releaseAtUnix = null;
+    leg.paused = false;
+  }
+  upsertRoute(routeStorage, rec);
+  $("release-note").textContent = `Delay cancelled for Recipient ${legIndex + 1}. Funds stay in your local XMR vault until you click Release Now or Sweep.`;
+  renderRoutesList();
+}
+
+function cancelRouteToVault(routeId: string) {
+  const rec = loadRoutes(routeStorage).find((r) => r.id === routeId);
+  if (rec) {
+    rec.releasePolicy = "confirm";
+    for (const leg of rec.recipients) {
+      if (leg.status !== "broadcast" && leg.status !== "settled") {
+        leg.status = "cancelled";
+        leg.manual = true;
+        leg.releaseAtUnix = null;
+      }
+    }
+    rec.stage = "settled";
+    upsertRoute(routeStorage, rec);
+    renderRoutesList();
+  }
+  $<HTMLDialogElement>("journal-card").close();
+  $<HTMLDialogElement>("wallet-card").showModal();
+  $("wallet-status").textContent = "Remaining XMR stays in your local vault. Use Send / Sweep XMR below to move it to any address.";
+}
+
+function dualThorNodes(): readonly string[] {
+  if (settings.thorNet === "mainnet") return DUAL_THORNODE_MAINNET;
+  const b = bases();
+  return b.length >= 2 ? b : DUAL_THORNODE_MAINNET;
+}
+
+async function releaseRouteLeg(routeId: string, legIndex: number, manualOverride: boolean) {
+  if (!vault) {
+    $("release-note").textContent = "Unlock your local XMR Vault first.";
+    renderRoutesList();
+    return;
+  }
+  if (!settings.memolessRelay) {
+    $("release-note").textContent = "Configure the Memoless relay URL in Settings.";
+    renderRoutesList();
+    return;
+  }
+  if (!settings.moneroLws || !settings.moneroNode) {
+    $("release-note").textContent = "Configure Monero LWS and node URLs in Settings.";
+    renderRoutesList();
+    return;
+  }
+  const pin = $<HTMLInputElement>("pin").value;
+  if (pin.length < 6) {
+    $("release-note").textContent = "Enter your Vault PIN in the XMR Vault drawer to sign Leg 2.";
+    renderRoutesList();
+    return;
+  }
+  const activeVault = vault;
+  const refund = activeVault.address("mainnet");
+  const io = {
+    lws: (p: string, b: string) => moneroPost(settings.moneroLws, p, b),
+    node: (p: string, b: string) => moneroPost(settings.moneroNode, p, b),
+  };
+  try {
+    const outcome = await executeDeferredLeg2({
+      routeId,
+      legIndex,
+      storage: routeStorage,
+      manualOverride,
+      refundAddress: refund,
+      thorNodes: dualThorNodes(),
+      getVaultConfirmations: async () => {
+        const bal = await getConfirmedVaultBalance(io, activeVault.lwsRequest("mainnet", "unspent_outs"), REQUIRED_XMR_CONFIRMATIONS);
+        lastVaultSpendablePiconeros = bal.totalPiconeros;
+        lastVaultConfirmations = bal.maxConfirmations;
+        return bal.maxConfirmations;
+      },
+      getTxConfirmations: async (txHash) => getTxConfirmations(io, txHash),
+      fetchLiveLeg2Quote: async (leg, amountPiconeros) => {
+        const rec = loadRoutes(routeStorage).find((r) => r.id === routeId)!;
+        const qPath = wasm.thorQuoteSwapPath(JSON.stringify({
+          from_asset: ASSETS.XMR.thorAsset,
+          to_asset: ASSETS[rec.target].thorAsset,
+          amount_1e8: wasm.piconerosToThor1e8(amountPiconeros.toString()),
+          destination: leg.address,
+          refund_address: refund,
+          ...affiliate(PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG),
+        }));
+        const qRes = await thorGet(bases(), qPath);
+        if (qRes.status !== 200) throw new Error(errorMessage(qRes.body));
+        const q = JSON.parse(wasm.thorSummarizeQuote(qRes.body));
+        return {
+          slippageBps: Number(q.fees?.total_bps ?? 0),
+          expectedOut1e8: BigInt(q.expected_amount_out ?? "0"),
+        };
+      },
+      registerMemoless: async (leg, amountPiconeros) => {
+        routeStatus(`Leg 2 (${legIndex + 1}): registering memoless reference (20 bps) for ${short(leg.address)}…`);
+        const regRes = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/api/memoless/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sol_destination: leg.address,
+            xmr_refund_address: refund,
+            amount_piconeros: amountPiconeros.toString(),
+            limit_1e8: "0",
+            streaming_interval: 0,
+            streaming_quantity: 0,
+            affiliate_bps: PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
+            turnstile_token: await turnstileToken("route-status"),
+          }),
+        });
+        const reg = await regRes.json();
+        if (!regRes.ok) throw new Error(`relay: ${reg.error ?? regRes.status} ${reg.message ?? ""}`);
+        return reg;
+      },
+      onVerifiedBeforeSign: async (verified, reg) => {
+        const pf = JSON.parse(wasm.memolessPreflight(
+          JSON.stringify(await memolessConfig()),
+          verified.registrationBody,
+          "XMR.XMR",
+          verified.memo,
+          verified.checkBody,
+          verified.amount1e8.toString(),
+          await thorHeight(),
+        ));
+        persistJournal(activeVault.journalRecord(JSON.stringify({
+          kind: "memoless",
+          registration_hash: reg.registration_hash,
+          reference: verified.reference,
+          memo: verified.memo,
+          xmr_refund_addr: refund,
+          encoded_piconeros: Number(verified.exactPiconeros),
+          inbound_addr: verified.inboundAddress,
+          expiry_height: pf.expires_at,
+          status: "Prepared",
+        })));
+      },
+      signAndBroadcastXmr: async (verified, reg) => {
+        signerPort ??= await startSigner(signerWasmUrl);
+        const tx = await sendXmr({
+          swapId: reg.registration_hash,
+          intent: {
+            network: "mainnet",
+            kind: "thorchain",
+            destination: verified.inboundAddress,
+            amount: verified.exactPiconeros.toString(),
+          },
+          sealedHex: activeVault.sealedHex(),
+          pin,
+          unspentRequest: activeVault.lwsRequest("mainnet", "unspent_outs"),
+          io,
+          signer: signerPort,
+          onStep: (m) => routeStatus(`Leg 2 (${legIndex + 1}): ${m}`),
+        });
+        persistJournal(activeVault.journalRecord(JSON.stringify({
+          kind: "memoless",
+          registration_hash: reg.registration_hash,
+          reference: verified.reference,
+          memo: verified.memo,
+          xmr_refund_addr: refund,
+          encoded_piconeros: Number(verified.exactPiconeros),
+          inbound_addr: verified.inboundAddress,
+          expiry_height: verified.expiresAt,
+          status: "Broadcast",
+        })));
+        return tx;
+      },
+    });
+    if (outcome.status === "paused_review_quote") {
+      $("release-note").textContent = `Leg ${legIndex + 1} paused for review: ${outcome.reason}`;
+      routeStatus(`Leg ${legIndex + 1} paused: ${outcome.reason}`, true);
+    } else if (outcome.status === "waiting_confirmations") {
+      $("release-note").textContent = `Waiting for 10 Monero confirmations before Leg ${legIndex + 1} can release.`;
+    } else if (outcome.status === "broadcast") {
+      $("release-note").textContent = `Leg ${legIndex + 1} broadcast (${short(outcome.txHash)}).`;
+      routeStatus(`Leg 2 (${legIndex + 1}) broadcast: ${short(outcome.txHash)}`);
+    } else if (outcome.status === "locked_by_other_tab") {
+      $("release-note").textContent = `Leg ${legIndex + 1} is currently being executed in another open tab.`;
+    }
+  } catch (e) {
+    const msg = (e as Error).message;
+    $("release-note").textContent = msg;
+    routeStatus(msg, true);
+  } finally {
+    renderRoutesList();
+  }
+}
+
+async function pollRoutePayouts() {
+  if (!vault || !settings.moneroLws || !settings.moneroNode) return;
+  const routes = activeRoutes(loadRoutes(routeStorage)).filter(
+    (r) => r.stage === "vault_confirmed" || r.stage === "holding" || r.stage === "leg2_sweeping",
+  );
+  if (!routes.length) return;
+  const io = {
+    lws: (p: string, b: string) => moneroPost(settings.moneroLws, p, b),
+    node: (p: string, b: string) => moneroPost(settings.moneroNode, p, b),
+  };
+  try {
+    const bal = await getConfirmedVaultBalance(io, vault.lwsRequest("mainnet", "unspent_outs"), REQUIRED_XMR_CONFIRMATIONS);
+    lastVaultSpendablePiconeros = bal.totalPiconeros;
+    lastVaultConfirmations = bal.maxConfirmations;
+  } catch {
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  for (const r of routes) {
+    for (let i = 0; i < r.recipients.length; i++) {
+      const leg = r.recipients[i];
+      if (leg.status === "broadcast" || leg.status === "settled" || leg.status === "cancelled") continue;
+      const legKey = leg.legId ?? `${r.id}-leg-${i}`;
+      if (i > 0) {
+        const prev = r.recipients[i - 1];
+        if (prev?.xmrTxHash) {
+          const confs = await getTxConfirmations(io, prev.xmrTxHash).catch(() => 0);
+          legPriorConfs.set(legKey, confs);
+        } else {
+          legPriorConfs.set(legKey, 0);
+        }
+      }
+      // Auto-release ONLY when explicitly opted in, not paused, timer elapsed, and 10 confs met.
+      const readyTime = !leg.manual && r.delayPreset !== "park" && (!leg.releaseAtUnix || now >= leg.releaseAtUnix);
+      const priorOk = i === 0 || (legPriorConfs.get(legKey) ?? 0) >= REQUIRED_XMR_CONFIRMATIONS;
+      if (r.releasePolicy === "auto" && !leg.paused && readyTime && lastVaultConfirmations >= REQUIRED_XMR_CONFIRMATIONS && priorOk) {
+        await releaseRouteLeg(r.id, i, false);
+        break; // process one leg per tick so change output confirms before next staggered leg
+      }
+    }
+  }
+  renderRoutesList();
+}
+
+function startPayoutPoller() {
+  window.clearInterval(payoutPoller);
+  payoutPoller = window.setInterval(() => void pollRoutePayouts(), 15_000);
+  void pollRoutePayouts();
+}
+
+function syncRouteSummaryPreflight() {
+  if (!pendingRouteDraft || !$<HTMLDialogElement>("summary").open) return;
+  const native = pendingRouteDraft.rail.rail === "thorchain_xmr";
+  const ephemeralWarn =
+    storagePersisted === false
+      ? " Browser storage is not persisted — keep your 25-word seed backup offline."
+      : "";
+  if (!native) {
+    $("preflight").textContent = "";
+    $<HTMLButtonElement>("route-execute").disabled = routeBusy;
+    $("route-execute").textContent = "View P2P OTC";
+    return;
+  }
+  if (!pendingRouteDraft.minCheck.ok) {
+    $("preflight").textContent = (pendingRouteDraft.minCheck.error ?? "Split leg below 0.05 XMR minimum.") + ephemeralWarn;
+    $<HTMLButtonElement>("route-execute").disabled = true;
+    $("route-execute").textContent = "Leg below minimum";
+    return;
+  }
+  if (!funding.backupVerified()) {
+    $("preflight").textContent = "Verify two words from your offline 25-word seed backup before funding." + ephemeralWarn;
+    $<HTMLButtonElement>("route-execute").disabled = routeBusy;
+    $("route-execute").textContent = "Verify seed backup";
+    return;
+  }
+  $("preflight").textContent =
+    (pendingRouteDraft.fundingPlan.release === "auto"
+      ? "Seed backup verified. Auto-release runs while this tab stays open after 10 XMR confirmations (with slippage guard)."
+      : "Seed backup verified. Payouts wait for 10 XMR confirmations and your confirmation to release.") + ephemeralWarn;
+  $<HTMLButtonElement>("route-execute").disabled = routeBusy;
+  $("route-execute").textContent = "Start private route";
+}
+
 async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>) {
+  const snapshot = JSON.stringify(draft);
   const input: RouteDraftInput = {
     source: draft.source as AssetSymbol,
     target: draft.target as AssetSymbol,
@@ -820,6 +1211,7 @@ async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>)
     delay: draft.delay ?? "Instant",
     holdMinutes: draft.holdMinutes,
     recipients: draft.recipients,
+    funding: draft.funding,
   };
   const err = validateRouteDraft(input, (a) => wasm.thorValidateXmrAddress(a));
   routeStatus(err ?? "", !!err);
@@ -831,10 +1223,18 @@ async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>)
     liveOtcOfferCount,
   });
   const srcMeta = ASSETS[input.source];
-  const amountNative = parseUnits(input.amount, srcMeta.decimals);
+  let amountNative: bigint;
+  try { amountNative = parseUnits(input.amount, srcMeta.decimals); }
+  catch { routeStatus("Check the amount precision for " + input.source + ".", true); return; }
   const splits = computeRecipientSplits(amountNative, input.recipients);
 
+  const zeroBelow = splits.map((value) => value === 0n);
+  if (zeroBelow.includes(true)) { funding.setLegMinimums(zeroBelow); return; }
+
   let quoteSummary = "";
+  let expectedXmrPiconeros = 0n;
+  let outboundDustPiconeros: bigint | undefined;
+
   if (rail.rail === "thorchain_xmr") {
     routeStatus("Fetching live THORChain XMR quote (20 bps/leg)…");
     try {
@@ -848,9 +1248,20 @@ async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>)
           ...(input.source === "SOL" && account ? { refund_address: account.address } : {}),
           ...affiliate(PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG),
         }));
-        const qRes = await thorGet(bases(), qPath);
+        const [qRes, inRes] = await Promise.all([
+          thorGet(bases(), qPath),
+          thorGet(bases(), wasm.thorInboundPath()).catch(() => null),
+        ]);
+        if (inRes && inRes.status === 200) {
+          const entries = JSON.parse(inRes.body) as Array<{ chain?: string; dust_threshold?: string }>;
+          const xmrIn = entries.find((e) => e.chain === "XMR");
+          if (xmrIn?.dust_threshold && /^\d+$/.test(xmrIn.dust_threshold)) {
+            outboundDustPiconeros = BigInt(xmrIn.dust_threshold) * 10_000n;
+          }
+        }
         if (qRes.status === 200) {
           const q = JSON.parse(wasm.thorSummarizeQuote(qRes.body));
+          expectedXmrPiconeros = BigInt(q.expected_amount_out ?? "0") * 10_000n;
           quoteSummary = `Leg 1 est.: ${format1e8(q.expected_amount_out)} XMR · total fees ${q.fees.total_bps} bps (incl. neat ${PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG} bps on Leg 1)`;
         } else {
           quoteSummary = `Leg 1 THORChain quote error: ${errorMessage(qRes.body)}`;
@@ -861,37 +1272,65 @@ async function handlePrivateRouteReview(draft: ReturnType<typeof ui.routeDraft>)
     }
     routeStatus("");
   } else if (rail.rail === "otc_ptlc") {
-    quoteSummary = `THORChain XMR.XMR pending (HALTXMRCHAIN=${haltXmrChain ?? 1}). ${liveOtcOfferCount} live signed OTC maker offer(s) available on xmr-ptlc (${short(PROGRAM_ID_ENV)}).`;
+    quoteSummary = `Signed OTC offers on xmr-ptlc (${short(PROGRAM_ID_ENV)}).`;
   } else {
-    quoteSummary = PRIVATE_ROUTE_WAITING_MESSAGE;
+    quoteSummary = "No private funding quote available.";
   }
 
-  pendingRouteDraft = { draft: input, rail, quoteSummary };
+  const minCheck = validatePerLegMinimums(expectedXmrPiconeros, input.recipients, { outboundDustPiconeros });
+  if (rail.rail === "thorchain_xmr") {
+    funding.setLegMinimums(minCheck.below);
+    if (!minCheck.ok) {
+      routeStatus(minCheck.error ?? "One or more split legs are below the 0.05 XMR minimum.", true);
+      return;
+    }
+  }
+
+  if (snapshot !== JSON.stringify(ui.routeDraft()) || $("route-card").hidden || $<HTMLDialogElement>("summary").open) return;
+  pendingRouteDraft = {
+    draft: input,
+    fundingPlan: draft.funding,
+    rail,
+    quoteSummary,
+    expectedXmrPiconeros,
+    minCheck,
+  };
   $("review-body").textContent = [
-    `${input.amount} ${input.source} → Local XMR Vault (Monero) → ${input.target}`,
+    `${input.amount} ${input.source} → Local Neat XMR Vault → ${input.target}`,
     `Rail · ${rail.label}`,
     quoteSummary,
-    `Hold delay · ${input.delay}`,
-    `Affiliate · ${settings.affiliate || "none"} · ${PRIVATE_ROUTE_FEE_LABEL}`,
+    `Funding delay · ${input.delay}`,
+    funding.planSummary(draft.funding),
+    `Affiliate · ${settings.affiliate || "none"} · ${feeText()}`,
     ...input.recipients.map((r, i) => `${r.percent}% (${formatUnits(splits[i], srcMeta.decimals)} ${input.source} equiv.) · ${r.address}`),
   ].join("\n\n");
-  $("route-summary-note").textContent = rail.note;
-  $<HTMLButtonElement>("route-execute").disabled = routeBusy;
-  $<HTMLButtonElement>("route-execute").textContent = rail.rail === "thorchain_xmr"
-    ? "Start private route"
-    : rail.rail === "otc_ptlc"
-      ? "Open P2P OTC offers"
-      : "Inspect P2P OTC / Run Maker";
+  const native = rail.rail === "thorchain_xmr";
+  $("route-summary-note").textContent = native ? "Affiliate fees exclude network and liquidity fees." : waitingText();
   $<HTMLDialogElement>("summary").showModal();
+  syncRouteSummaryPreflight();
 }
 
 async function startPrivateRoute() {
   if (!pendingRouteDraft || routeBusy) return;
-  const { draft, rail } = pendingRouteDraft;
+  const { draft, fundingPlan, rail, expectedXmrPiconeros, minCheck } = pendingRouteDraft;
   if (rail.rail !== "thorchain_xmr") {
     $<HTMLDialogElement>("summary").close();
     ui.selectTab("book");
     void refreshOtcBook(false);
+    return;
+  }
+  if (!funding.backupVerified()) {
+    funding.openBackup();
+    return;
+  }
+  const timingErr = funding.timingError();
+  if (timingErr) {
+    routeStatus(timingErr, true);
+    return;
+  }
+  if (!minCheck.ok) {
+    funding.setLegMinimums(minCheck.below);
+    routeStatus(minCheck.error ?? "Each split leg must clear 0.05 XMR + fee buffer + outbound dust.", true);
     return;
   }
   const srcMeta = ASSETS[draft.source];
@@ -912,8 +1351,10 @@ async function startPrivateRoute() {
   }
 
   const now = Math.floor(Date.now() / 1000);
+  const routeId = `route-${now}-${csprngHexId(6)}`;
+  const isManual = fundingPlan.preset === "park";
   const rec: RouteRecord = {
-    id: `route-${now}-${Math.random().toString(16).slice(2, 8)}`,
+    id: routeId,
     createdAtUnix: now,
     source: draft.source,
     target: draft.target,
@@ -923,14 +1364,23 @@ async function startPrivateRoute() {
     railLabel: rail.label,
     affiliate: settings.affiliate,
     affiliateBpsPerLeg: PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
-    holdMinutes: draft.holdMinutes,
+    holdMinutes: fundingPlan.minMinutes ?? 0,
     holdUntilUnix: 0,
+    delayPreset: fundingPlan.preset,
+    releasePolicy: isManual ? "confirm" : fundingPlan.release,
+    stagger: fundingPlan.stagger,
+    backupVerified: true,
+    expectedXmrPiconeros: expectedXmrPiconeros.toString(),
     stage: "leg1_pending",
     vaultXmrAddress: vault.address("mainnet"),
     recipients: draft.recipients.map((r, i) => ({
+      legId: `${routeId}-leg-${i}`,
       address: r.address,
       percent: r.percent,
       amountUnits: splits[i].toString(),
+      amountXmrPiconeros: minCheck.legAmounts[i]?.toString(),
+      manual: isManual,
+      releaseAtUnix: null,
       status: "pending",
     })),
   };
@@ -939,13 +1389,13 @@ async function startPrivateRoute() {
   activeRouteId = rec.id;
   $<HTMLDialogElement>("summary").close();
   renderRoutesList();
-  await resumePrivateRoute(rec.id);
+  await resumePrivateRoute(rec.id, fundingPlan);
 }
 
-async function resumePrivateRoute(id: string) {
+async function resumePrivateRoute(id: string, activePlan?: FundingPlanInput) {
   if (routeBusy) return;
   const find = () => loadRoutes(routeStorage).find((r) => r.id === id);
-  let rec = find();
+  const rec = find();
   if (!rec) return;
   routeBusy = true;
   activeRouteId = id;
@@ -958,6 +1408,9 @@ async function resumePrivateRoute(id: string) {
         throw new Error(PRIVATE_ROUTE_WAITING_MESSAGE);
       }
       if (!vault) throw new Error("Unlock your Neat XMR Vault to receive Leg 1.");
+      if (rec.backupVerified === false || !funding.backupVerified()) {
+        throw new Error("Verify your 25-word seed backup before starting Leg 1.");
+      }
       const vaultAddr = rec.vaultXmrAddress || vault.address("mainnet");
       rec.vaultXmrAddress = vaultAddr;
       if (rec.source !== "SOL") {
@@ -992,7 +1445,7 @@ async function resumePrivateRoute(id: string) {
       refreshSolBalance(account.address);
     }
 
-    // Track Leg 1 confirmation on THORChain
+    // Track Leg 1 confirmation on THORChain; sample CSPRNG per-leg delay schedule upon vault settlement.
     if (rec.stage === "leg1_sent" && rec.leg1TxId) {
       routeStatus(`Leg 1 sent (${short(rec.leg1TxId)}). Waiting for THORChain confirmation into local XMR vault…`);
       for (let i = 0; i < 240; i++) {
@@ -1000,8 +1453,22 @@ async function resumePrivateRoute(id: string) {
         if (r && r.status === 200) {
           const s = JSON.parse(r.body);
           if (s.stages?.outbound_signed?.completed) {
-            rec.stage = rec.holdMinutes > 0 ? "holding" : "vault_confirmed";
-            rec.holdUntilUnix = Math.floor(Date.now() / 1000) + rec.holdMinutes * 60;
+            const confirmedAt = Math.floor(Date.now() / 1000);
+            const plan = activePlan ?? {
+              preset: rec.delayPreset ?? (rec.holdMinutes > 0 ? "custom" : "instant"),
+              stagger: !!rec.stagger,
+              windows: rec.recipients.map((_, idx) => ({
+                earliest: rec.holdMinutes + (rec.stagger ? idx * 25 : 0),
+                latest: rec.holdMinutes + (rec.stagger ? idx * 25 : 0),
+              })),
+            };
+            const sched = sampleDelaySchedule(plan, confirmedAt);
+            rec.recipients.forEach((leg, idx) => {
+              leg.manual = sched.manual;
+              leg.releaseAtUnix = sched.releaseAtUnix[idx];
+            });
+            rec.holdUntilUnix = sched.releaseAtUnix[0] ?? 0;
+            rec.stage = sched.manual || (rec.holdUntilUnix > confirmedAt) ? "holding" : "vault_confirmed";
             upsertRoute(routeStorage, rec);
             renderRoutesList();
             break;
@@ -1011,118 +1478,31 @@ async function resumePrivateRoute(id: string) {
       }
     }
 
-    // Optional Hold Delay (persisted across reloads)
-    if (rec.stage === "holding") {
-      while (Math.floor(Date.now() / 1000) < rec.holdUntilUnix) {
-        const left = rec.holdUntilUnix - Math.floor(Date.now() / 1000);
-        routeStatus(`Vault confirmed. Holding ${Math.ceil(left / 60)}m (${left}s) before Leg 2 CLSAG sweep…`);
-        await new Promise((res) => setTimeout(res, Math.min(10_000, left * 1000)));
+    // Deferred Leg 2 execution: NEVER quotes, calls relay, or signs early.
+    // Payouts stay in vault until 10 XMR confirmations AND delay elapsed (and user confirmation unless auto opted-in).
+    if (rec.stage === "vault_confirmed" || rec.stage === "holding" || rec.stage === "leg2_sweeping") {
+      if (rec.vaultConfirmedPiconeros === undefined && vault && settings.moneroLws) {
+        await refreshReceived();
+        if (lastVaultSpendablePiconeros && lastVaultSpendablePiconeros >= MIN_LEG_XMR_PICONEROS) {
+          rec.vaultConfirmedPiconeros = lastVaultSpendablePiconeros.toString();
+          const splitPico = computeRecipientSplits(
+            lastVaultSpendablePiconeros,
+            rec.recipients.map((r) => ({ address: r.address, percent: r.percent })),
+          );
+          rec.recipients.forEach((leg, idx) => {
+            if (!leg.amountXmrPiconeros || BigInt(leg.amountXmrPiconeros) < MIN_LEG_XMR_PICONEROS) {
+              leg.amountXmrPiconeros = splitPico[idx].toString();
+            }
+          });
+          upsertRoute(routeStorage, rec);
+        }
       }
-      rec.stage = "vault_confirmed";
-      upsertRoute(routeStorage, rec);
-      renderRoutesList();
-    }
-
-    // Leg 2: Zero-network WASM CLSAG+BP+ sweep -> memoless-relay (Turnstile, 20 bps) -> 1-4 destination splits
-    if (rec.stage === "vault_confirmed" || rec.stage === "leg2_sweeping") {
-      if (!vault) throw new Error("Unlock your Neat XMR Vault to run Leg 2 sweep.");
-      if (!settings.memolessRelay) throw new Error("Configure the Memoless relay URL in Settings.");
-      if (!settings.moneroLws || !settings.moneroNode) throw new Error("Configure Monero LWS and node URLs in Settings.");
-      const pin = $<HTMLInputElement>("pin").value;
-      if (pin.length < 6) throw new Error("Enter your Vault PIN in the XMR Vault drawer to sign Leg 2.");
-
-      rec.stage = "leg2_sweeping";
-      upsertRoute(routeStorage, rec);
-      renderRoutesList();
-
-      await refreshReceived();
-      const spendable = lastVaultSpendablePiconeros ?? 0n;
-      if (spendable <= 0n) throw new Error("Waiting for spendable XMR outputs in LWS before Leg 2 sweep.");
-      const splitPiconeros = computeRecipientSplits(
-        spendable,
-        rec.recipients.map((r) => ({ address: r.address, percent: r.percent })),
+      routeStatus(
+        rec.releasePolicy === "auto"
+          ? "Vault funded. Deferred Leg 2 auto-release armed (waits for 10 XMR confs + delay + slippage check)."
+          : "Vault funded. Open Activity after 10 XMR confs and your delay window to confirm & release each leg.",
       );
-      signerPort ??= await startSigner(signerWasmUrl);
-
-      for (let i = 0; i < rec.recipients.length; i++) {
-        const destRec = rec.recipients[i];
-        if (destRec.status === "broadcast" || destRec.status === "settled") continue;
-        routeStatus(`Leg 2 (${i + 1}/${rec.recipients.length}): registering memoless reference (20 bps) for ${short(destRec.address)}…`);
-        const refund = vault.address("mainnet");
-        const regRes = await fetch(settings.memolessRelay.replace(/\/$/, "") + "/api/memoless/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            sol_destination: destRec.address,
-            xmr_refund_address: refund,
-            amount_piconeros: splitPiconeros[i].toString(),
-            limit_1e8: "0",
-            streaming_interval: 0,
-            streaming_quantity: 0,
-            affiliate_bps: PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG,
-            turnstile_token: await turnstileToken("route-status"),
-          }),
-        });
-        const reg = await regRes.json();
-        if (!regRes.ok) throw new Error(`relay: ${reg.error ?? regRes.status} ${reg.message ?? ""}`);
-        destRec.registrationHash = reg.registration_hash;
-        destRec.status = "registered";
-        upsertRoute(routeStorage, rec);
-
-        const memo = wasm.xmrToSolMemo(destRec.address, refund, "0", 0, 0, settings.affiliate, PRIVATE_ROUTE_AFFILIATE_BPS_PER_LEG);
-        const registration = await thorGet(bases(), wasm.thorMemoByHashPath(reg.registration_hash));
-        const check = await thorGet(bases(), wasm.thorMemoCheckPath("XMR.XMR", reg.amount_1e8));
-        const pf = JSON.parse(wasm.memolessPreflight(
-          JSON.stringify(await memolessConfig()),
-          registration.body,
-          "XMR.XMR",
-          JSON.parse(registration.body).memo ?? memo,
-          check.body,
-          reg.amount_1e8,
-          await thorHeight(),
-        ));
-        persistJournal(vault.journalRecord(JSON.stringify({
-          kind: "memoless",
-          registration_hash: reg.registration_hash,
-          reference: reg.reference,
-          memo: JSON.parse(registration.body).memo ?? memo,
-          xmr_refund_addr: refund,
-          encoded_piconeros: Number(reg.exact_piconeros),
-          inbound_addr: reg.inbound_address,
-          expiry_height: pf.expires_at,
-          status: "Prepared",
-        })));
-
-        const tx = await sendXmr({
-          swapId: reg.registration_hash,
-          intent: { network: "mainnet", kind: "thorchain", destination: reg.inbound_address, amount: reg.exact_piconeros },
-          sealedHex: vault.sealedHex(),
-          pin,
-          unspentRequest: vault.lwsRequest("mainnet", "unspent_outs"),
-          io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
-          signer: signerPort,
-          onStep: (m) => routeStatus(`Leg 2 (${i + 1}/${rec!.recipients.length}): ${m}`),
-        });
-        destRec.xmrTxHash = tx.tx_hash;
-        destRec.status = "broadcast";
-        upsertRoute(routeStorage, rec);
-        persistJournal(vault.journalRecord(JSON.stringify({
-          kind: "memoless",
-          registration_hash: reg.registration_hash,
-          reference: reg.reference,
-          memo: JSON.parse(registration.body).memo ?? memo,
-          xmr_refund_addr: refund,
-          encoded_piconeros: Number(reg.exact_piconeros),
-          inbound_addr: reg.inbound_address,
-          expiry_height: pf.expires_at,
-          status: "Broadcast",
-        })));
-      }
-
-      rec.stage = "settled";
-      upsertRoute(routeStorage, rec);
-      renderRoutesList();
-      routeStatus(`Private route complete (${rec.recipients.length} recipient${rec.recipients.length > 1 ? "s" : ""} swept via native XMR).`);
+      startPayoutPoller();
     }
   } catch (e) {
     const latest = find();
@@ -1294,34 +1674,51 @@ async function swapXmrToSol() {
   });
   const reg = await r.json();
   if (!r.ok) throw new Error(`relay: ${reg.error ?? r.status} ${reg.message ?? ""}`);
-  const memo = wasm.xmrToSolMemo(dest, refund, "0", 0, 0, settings.affiliate, settings.affiliateBps);
 
-  // Client-side pre-flight right before paying (do not trust the relay's verdict alone).
-  const registration = await thorGet(bases(), wasm.thorMemoByHashPath(reg.registration_hash));
-  const check = await thorGet(bases(), wasm.thorMemoCheckPath("XMR.XMR", reg.amount_1e8));
-  const pf = JSON.parse(wasm.memolessPreflight(JSON.stringify(await memolessConfig()), registration.body, "XMR.XMR",
-    JSON.parse(registration.body).memo ?? memo, check.body, reg.amount_1e8, await thorHeight()));
+  // Zero-trust dual-THORNode verification before showing QR or invoking the zero-network WASM signer.
+  status("Verifying memoless registration independently on Liquify + Cosmos Directory…");
+  const verified = await verifyMemolessRegistrationZeroTrust({
+    relay: reg,
+    expectedToAsset: ASSETS.SOL.thorAsset,
+    expectedDestination: dest,
+    expectedRefundAddress: refund,
+    intendedPiconeros: lastQuote.amountNative,
+    expectedAffiliate: settings.affiliate || undefined,
+    expectedAffiliateBps: settings.affiliate ? settings.affiliateBps : undefined,
+    thorNodes: dualThorNodes(),
+  });
+
+  // Additional WASM memoless preflight (height / TTL / max_use).
+  const pf = JSON.parse(wasm.memolessPreflight(
+    JSON.stringify(await memolessConfig()),
+    verified.registrationBody,
+    "XMR.XMR",
+    verified.memo,
+    verified.checkBody,
+    verified.amount1e8.toString(),
+    await thorHeight(),
+  ));
   persistJournal(vault.journalRecord(JSON.stringify({
-    kind: "memoless", registration_hash: reg.registration_hash, reference: reg.reference, memo: JSON.parse(registration.body).memo ?? memo,
-    xmr_refund_addr: refund, encoded_piconeros: Number(reg.exact_piconeros), inbound_addr: reg.inbound_address,
+    kind: "memoless", registration_hash: reg.registration_hash, reference: verified.reference, memo: verified.memo,
+    xmr_refund_addr: refund, encoded_piconeros: Number(verified.exactPiconeros), inbound_addr: verified.inboundAddress,
     expiry_height: pf.expires_at, status: "Prepared",
   })));
-  const pico = BigInt(reg.exact_piconeros);
+  const pico = verified.exactPiconeros;
   if (external) {
-    showQr(reg.inbound_address, pico, pf.remaining_secs);
-    status(`Send EXACTLY ${formatUnits(pico, XMR_DECIMALS)} XMR to\n${reg.inbound_address}\nfrom Feather / Cake Wallet within ~${Math.floor(pf.remaining_secs / 60)} min. Any other amount breaks the reference.`);
+    showQr(verified.inboundAddress, pico, pf.remaining_secs);
+    status(`Send EXACTLY ${formatUnits(pico, XMR_DECIMALS)} XMR to\n${verified.inboundAddress}\nfrom Feather / Cake Wallet within ~${Math.floor(pf.remaining_secs / 60)} min. Any other amount breaks the reference.`);
     return;
   }
   signerPort ??= await startSigner(signerWasmUrl);
   const tx = await sendXmr({
-    swapId: reg.registration_hash, intent: { network: "mainnet", kind: "thorchain", destination: reg.inbound_address, amount: pico.toString() },
+    swapId: reg.registration_hash, intent: { network: "mainnet", kind: "thorchain", destination: verified.inboundAddress, amount: pico.toString() },
     sealedHex: vault.sealedHex(), pin, unspentRequest: vault.lwsRequest("mainnet", "unspent_outs"),
     io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
     signer: signerPort, onStep: (m) => status(m),
   });
   persistJournal(vault.journalRecord(JSON.stringify({
-    kind: "memoless", registration_hash: reg.registration_hash, reference: reg.reference, memo: JSON.parse(registration.body).memo ?? memo,
-    xmr_refund_addr: refund, encoded_piconeros: Number(reg.exact_piconeros), inbound_addr: reg.inbound_address,
+    kind: "memoless", registration_hash: reg.registration_hash, reference: verified.reference, memo: verified.memo,
+    xmr_refund_addr: refund, encoded_piconeros: Number(verified.exactPiconeros), inbound_addr: verified.inboundAddress,
     expiry_height: pf.expires_at, status: "Broadcast",
   })));
   status(`XMR sent: ${tx.tx_hash} (fee ${formatUnits(BigInt(tx.fee), XMR_DECIMALS)} XMR). Waiting for SOL at ${dest}…`);
@@ -1369,6 +1766,7 @@ async function refreshOtcBook(requireAmount = false) {
   $("otc-status").textContent = "";
   $("otc-steps").hidden = true;
   if (!settings.otcBoard) {
+    boardChecked=false;
     liveOtcOfferCount = 0;
     ui.setBoard("Off");
     updateRoutePreview();
@@ -1407,6 +1805,7 @@ async function refreshOtcBook(requireAmount = false) {
     }
   } catch (e) {
     if (request !== bookRequest) return;
+    boardChecked=false;
     liveOtcOfferCount = 0;
     ui.setBoard("Offline");
     updateRoutePreview();
@@ -1450,27 +1849,29 @@ function bindSettings() {
       resetQuote();
       if (otcChanged) {
         hideOtc();
+        boardChecked=false;
         liveOtcOfferCount = 0;
         ui.setBoard(next.otcBoard ? "Configured" : "Off");
       }
       settings = next;
       settingsMod.save(settings);
       void refreshReceived();
+      if (otcChanged) updateRoutePreview();
       if (otcChanged && next.otcBoard) void refreshOtcBook(false);
     }
   };
   for (const id of ["s-rpc", "s-lws", "s-node", "s-relay", "s-otc"]) $(id).addEventListener("change", apply);
-  $("s-node-stagenet").onclick = () => {
+  $("s-node-stagenet").addEventListener("click", () => {
     $<HTMLInputElement>("s-node").value = MONERO_STAGENET_NODE_PRESET;
     apply();
-  };
-  $("net").onclick = () => {
+  });
+  $("net").addEventListener("click", () => {
     settings = { ...settings, thorNet: settings.thorNet === "mainnet" ? "stagenet" : "mainnet" };
     settingsMod.save(settings);
     resetQuote();
     renderSettings();
     void refreshPool().catch(() => {});
-  };
+  });
 }
 
 async function main() {
@@ -1481,33 +1882,47 @@ async function main() {
   renderWallets([]);
   discoverWallets(renderWallets);
 
-  $("vault-create").onclick = () => {
+  $("vault-create").addEventListener("click", () => {
     try { onVault(wasm.Vault.create($<HTMLInputElement>("pin").value, new Uint8Array())); status("Vault created. Back up the seed now."); }
     catch (e) { status((e as Error).message, true); }
-  };
-  $("vault-unlock").onclick = () => {
+  });
+  $("vault-unlock").addEventListener("click", () => {
     const sealed = store.get("xmr-sol-vault");
     if (!sealed) return status("no vault on this device: create one or import a backup", true);
     try { onVault(wasm.Vault.unlock(sealed, $<HTMLInputElement>("pin").value, new Uint8Array())); }
     catch (e) { status((e as Error).message, true); }
-  };
-  $("vault-backup").onclick = () => {
+  });
+  $("vault-backup").addEventListener("click", () => {
     if (!vault) return;
     const el = $("backup");
     if (!el.classList.contains("hidden")) return clearBackup();
-    el.textContent = `RECOVERY (store offline, never share):\n${vault.exportRecoveryHex()}`;
+    el.textContent = [
+      "25-WORD MONERO SEED (store offline, never share):",
+      vault.exportMnemonic(),
+      "",
+      "NEAT RECOVERY HEX (vault + journal):",
+      vault.exportRecoveryHex(),
+    ].join("\n");
     el.classList.remove("hidden");
     $("vault-backup").textContent = "Hide recovery key";
-  };
-  $("send-confirm").onclick = () => void executeVaultSend();
-  $("route-execute").onclick = () => void startPrivateRoute();
-  $("quote").onclick = () => {
+  });
+  funding.onBackupVerified(() => syncRouteSummaryPreflight());
+  window.addEventListener("pagehide", zeroizeVolatileSession);
+  window.addEventListener("beforeunload", zeroizeVolatileSession);
+  $("send-confirm").addEventListener("click", () => void executeVaultSend());
+  $("route-execute").addEventListener("click", () => {
+    if (!pendingRouteDraft) return;
+    if (pendingRouteDraft.rail.rail !== "thorchain_xmr") return void startPrivateRoute();
+    if (!funding.backupVerified()) return funding.openBackup();
+    void startPrivateRoute();
+  });
+  $("quote").addEventListener("click", () => {
     if (!ui.supported() || otcBusy) return;
     // Open vault drawer when paying to local Neat XMR vault and vault isn't unlocked yet
     if ($("address").hidden && !vault) return $<HTMLDialogElement>("wallet-card").showModal();
     void getQuote();
-  };
-  $("go").onclick = async () => {
+  });
+  $("go").addEventListener("click", async () => {
     if (!ui.supported() || !lastQuote || otcBusy) return;
     ui.setExecuting(true);
     const controls = Array.from(document.querySelectorAll<HTMLInputElement>("#swap-card input, #swap-card button, nav button, [role=tab]"));
@@ -1520,7 +1935,7 @@ async function main() {
       ui.field("go").disabled = true;
       ui.setExecuting(false);
     }
-  };
+  });
   renderJournal();
   void refreshPool().catch(() => {});
   if (settings.otcBoard) void refreshOtcBook(false);
@@ -1539,7 +1954,7 @@ $("wallet-card").addEventListener("close", () => {
   $("send-confirm").hidden = true;
 });
 $("size").oninput = () => { hideOtc(); };
-$("refresh").onclick = () => void refreshOtcBook(true);
+$("refresh").addEventListener("click", () => void refreshOtcBook(true));
 
 ui.mount(
   () => {
@@ -1552,7 +1967,16 @@ ui.mount(
       if (name === "book" && settings.otcBoard && !otcBusy) void refreshOtcBook(false);
       if (name === "route") updateRoutePreview();
     },
-    onDraftChange: () => updateRoutePreview(),
+    onDraftChange: () => {
+      updateRoutePreview();
+      const draft = ui.routeDraft();
+      if (draft.recipients.length<2 || !draft.amount) return;
+      // A leg smaller than one source base unit is already too small before quoting.
+      try {
+        const amount=parseUnits(draft.amount, ASSETS[draft.source].decimals);
+        if(amount>0n) funding.setLegMinimums(computeRecipientSplits(amount,draft.recipients).map(value=>value===0n?true:null));
+      } catch { /* Let the existing review validator report incomplete input. */ }
+    },
     onReview: (draft) => void handlePrivateRouteReview(draft),
     onSendReview: (req) => void handleVaultSendReview(req),
   },

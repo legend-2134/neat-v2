@@ -81,6 +81,14 @@ impl VaultState {
         self.vault.export_recovery_hex().to_string()
     }
 
+    pub fn export_mnemonic(&self) -> String {
+        self.vault.export_mnemonic().to_string()
+    }
+
+    pub fn verify_seed_words(&self, positions: &[u32], answers: &[String]) -> bool {
+        self.vault.verify_mnemonic_words(positions, answers)
+    }
+
     /// LWS `/login` or `/get_address_info` request body. It necessarily carries the
     /// private VIEW key (never the spend key); send it only to the user's own LWS.
     pub fn lws_request(&self, net: &str, kind: &str) -> R<String> {
@@ -760,6 +768,13 @@ mod tests {
         assert!(pending.contains("\"ptlc\"") && !pending.contains("s_local"));
         let mut r = VaultState::import_recovery(&v.export_recovery(), "999999", b"").unwrap();
         assert_eq!(r.address("mainnet").unwrap(), v.address("mainnet").unwrap());
+        let mnemonic = v.export_mnemonic();
+        let words: Vec<&str> = mnemonic.split_whitespace().collect();
+        assert_eq!(words.len(), 25);
+        assert_eq!(r.export_mnemonic(), mnemonic);
+        assert!(v.verify_seed_words(&[1, 25], &[words[0].to_string(), words[24].to_string()]));
+        assert!(!v.verify_seed_words(&[1, 25], &[words[0].to_string(), "wrongword".to_string()]));
+        assert!(!v.verify_seed_words(&[5, 5], &[words[4].to_string(), words[4].to_string()]));
         r.journal_load(&blob).unwrap();
         let req: Value = serde_json::from_str(&r.lws_request("mainnet", "address_info").unwrap()).unwrap();
         assert_eq!(req["address"].as_str().unwrap(), v.address("mainnet").unwrap());

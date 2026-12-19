@@ -1,3 +1,4 @@
+import * as funding from "./funding";
 import { formatUnits, parseUnits } from "./amounts";
 
 export const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -21,28 +22,27 @@ const icons: Record<string, string> = {
   shield: "M12 2 3 6v6q0 6 9 10 9-4 9-10V6z M8 12l3 3 5-6",
 };
 function icon(key: string) {
-  return `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[key]}"/></svg>`;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", icons[key]);
+  svg.append(path);
+  return svg;
 }
-const logos = {
-  SOL: '<circle r="12" cx="12" cy="12" fill="#0b0c10"/><path fill="#42eac5" d="M6 5h14l-3 3H3z"/><path fill="#79a8fc" d="M3 10.5h14l3 3H6z"/><path fill="#b977ff" d="M6 16h14l-3 3H3z"/>',
-  USDC: '<circle r="12" cx="12" cy="12" fill="#2775ca"/><path stroke="white" fill="none" stroke-width="1.5" d="M15 9c0-3-6-3-6 0s6 2 6 6-6 3-6 0m3-10v2m0 10v2M8 5a8 8 0 0 0 0 14m8 0a8 8 0 0 0 0-14"/>',
-  BTC: '<circle r="12" cx="12" cy="12" fill="#f7931a"/><path transform="rotate(14 12 12)" stroke="white" stroke-width="2" fill="none" d="M7 7h7a2.5 2.5 0 0 1 0 5H9h6a2.5 2.5 0 0 1 0 5H7M10 4v16m4-16v3m0 10v3"/>',
-  ETH: '<circle r="12" cx="12" cy="12" fill="#637ceb"/><path fill="white" d="M12 2 6 12l6 3 6-3zM6 13.5 12 22l6-8.5-6 3z"/><path opacity=".25" d="M12 2v13l6-3zm0 14.5V22l6-8.5z"/>',
-  ZEC: '<circle r="12" cx="12" cy="12" fill="#f4b840"/><path stroke="#151820" stroke-width="2.5" fill="none" d="M7 7h9L8 17h9M12 4v3m0 10v3"/>',
-  LTC: '<circle r="12" cx="12" cy="12" fill="#4576bb"/><path fill="white" d="M10 4h4l-2 7 4-2-.7 2.5-4 2-1 3H18L17 20H5l1.5-5-2 1 .7-2.5 2-1z"/>',
-  XMR: '<circle r="12" cx="12" cy="12" fill="#f26822"/><path fill="#fff" d="M.35 15H5V6l7 7 7-7v9h4.65l-1.2 3H16v-5l-4 4-4-4v5H1.55z"/><path fill="#555866" d="M1.6 18H8v-5l4 4 4-4v5h6.4a12 12 0 0 1-20.8 0"/>',
-};
-type Token = keyof typeof logos;
+const tokens = ["SOL", "USDC", "BTC", "ETH", "ZEC", "LTC", "XMR"] as const;
+type Token = (typeof tokens)[number];
+function logo(t: Token) {
+  return document.querySelector<HTMLTemplateElement>(`template[data-coin="${t}"]`)!.content.cloneNode(true);
+}
 type Slot = "source" | "target" | "pay" | "receive";
-const tokens = Object.keys(logos) as Token[];
-const logo = (t: Token) => `<svg class="coin" aria-hidden="true" viewBox="0 0 24 24">${logos[t]}</svg>`;
 const pair: Record<Slot, Token> = { source: "SOL", target: "SOL", pay: "SOL", receive: "XMR" };
 export const supported = () => pair.pay !== pair.receive;
 const balances: Partial<Record<Token, string>> = {};
 let pool = "Checking";
 let ready = false;
 let activeStep = 0;
-let delay = "Instant";
+
 let pending = 0;
 let otcActive = false;
 let executing = false;
@@ -75,14 +75,17 @@ export function selectTab(name: string) {
 function drawTokens() {
   for (const b of all("[data-token]")) {
     const token = pair[b.dataset.token as Slot];
-    b.innerHTML =
-      logo(token) + token + (token === "XMR" && pool !== "Live" ? "<small></small>" : "") + icon("down");
-    const tag = b.querySelector("small");
-    if (tag) tag.textContent = pool;
+    b.replaceChildren(logo(token), token);
+    if (token === "XMR" && pool !== "Live") {
+      const tag = document.createElement("small");
+      tag.textContent = pool;
+      b.append(tag);
+    }
+    b.append(icon("down"));
     b.setAttribute("aria-label", b.dataset.token + " asset " + token);
   }
-  el("from-hop").innerHTML = logo(pair.source) + pair.source;
-  el("to-hop").innerHTML = logo(pair.target) + "Dest " + pair.target;
+  el("from-hop").replaceChildren(logo(pair.source), pair.source);
+  el("to-hop").replaceChildren(logo(pair.target), pair.target + " × " + shares().length);
   for (const [id, t] of [
     ["route", pair.source],
     ["pay", pair.pay],
@@ -130,6 +133,7 @@ export function setAccount(pubkey: string, balance?: string) {
   drawTokens();
 }
 export function setVault(exists: boolean, addr = "") {
+  if (address !== addr) funding.setBackupVault(addr);
   address = addr;
   unlocked = !!addr;
   el("vault-state").textContent = unlocked ? "Unlocked" : exists ? "Locked" : "New";
@@ -168,16 +172,18 @@ export function setPending(count: number) {
 export function setRoutes(
   entries: { label: string; active: boolean; resume: () => void }[],
   step: 0 | 1 | 2 | 3 = 0,
+  legs: funding.PayoutLeg[] = [],
 ) {
   el("routes").replaceChildren(
     ...entries.map((entry) => {
       const b = document.createElement("button");
       b.textContent = entry.label;
       b.dataset.active = String(entry.active);
-      b.onclick = entry.resume;
+      b.addEventListener("click", entry.resume);
       return b;
     }),
   );
+  funding.setPayouts(entries.length ? legs : []);
   activeStep = step;
   el("route-steps").hidden = !step;
   Array.from(el("route-steps").children).forEach((li, i) =>
@@ -186,6 +192,9 @@ export function setRoutes(
   el("review").hidden = !!step;
   for (const node of el("route-card").querySelectorAll<HTMLInputElement>("input,button"))
     node.disabled = !!step;
+  button("view-otc").disabled = false;
+  button("backup-check").disabled = !!step || funding.backupVerified();
+  funding.refreshTiming();
   setPending(pending);
 }
 export function setPreview(rail: string, eta: string, bps: number, feeLabel?: string) {
@@ -198,7 +207,7 @@ function picker(slot: Slot) {
   el("token-list").replaceChildren(
     ...tokens.slice(0, swap ? 7 : 4).map((t) => {
       const b = document.createElement("button");
-      b.innerHTML = logo(t) + t;
+      b.append(logo(t), t);
       if (t === "XMR") {
         const label = document.createElement("small");
         label.textContent = pool;
@@ -206,7 +215,7 @@ function picker(slot: Slot) {
       }
       b.dataset.asset = t;
       b.setAttribute("aria-pressed", String(pair[slot] === t));
-      b.onclick = () => {
+      b.addEventListener("click", () => {
         el<HTMLDialogElement>("tokens").close();
         if (pair[slot] === t) return;
         const other = slot === "pay" ? "receive" : "pay";
@@ -220,7 +229,7 @@ function picker(slot: Slot) {
           drawTokens();
           onDraftChange();
         }
-      };
+      });
       return b;
     }),
   );
@@ -249,6 +258,8 @@ function split() {
   el("equal").hidden = n === 1;
   el("equal").textContent = n === 2 ? "50/50" : "Split equally";
   total();
+  drawTokens();
+  onDraftChange();
 }
 function total() {
   const sum = shares().reduce((v, input) => v + Number(input.value), 0);
@@ -257,28 +268,27 @@ function total() {
 }
 function addRecipient() {
   if (shares().length >= 4 || activeStep) return;
-  const row = document.createElement("div");
-  row.className = "recipient";
-  row.innerHTML =
-    '<input data-recipient autocomplete="off" spellcheck="false" placeholder="Paste wallet address"><label><input data-share type="number" min="1" max="100" step="1">%</label><button aria-label="Remove recipient">' +
-    icon("close") +
-    "</button>";
-  row.querySelector("button")!.onclick = () => {
+  const row = el<HTMLTemplateElement>("recipient-template").content.firstElementChild!.cloneNode(
+    true,
+  ) as HTMLDivElement;
+  row.querySelector("i")!.append(icon("close"));
+  row.querySelector("button")!.addEventListener("click", () => {
     row.remove();
     split();
-  };
+  });
   el("recipients").append(row);
   split();
   if (shares().length > 1) row.querySelector("input")!.focus();
 }
 export function routeDraft() {
+  const plan = funding.fundingPlan();
   return {
     source: pair.source,
     target: pair.target,
     amount: field("route-amount").value.trim(),
-    delay: el("delay-label").textContent,
-    holdMinutes:
-      delay === "Custom" ? Number(field("minutes").value) : delay === "1h" ? 60 : delay === "15m" ? 15 : 0,
+    delay: plan.delay,
+    funding: plan,
+    holdMinutes: plan.minMinutes ?? 0,
     recipients: shares().map((input) => ({
       address: input.closest(".recipient")!.querySelector("input")!.value.trim(),
       percent: Number(input.value),
@@ -287,34 +297,13 @@ export function routeDraft() {
 }
 const positive = (v: string) => /^\d+(\.\d+)?$/.test(v) && /[1-9]/.test(v);
 function review() {
-  const draft = routeDraft();
-  if (onReviewHandler) {
-    onReviewHandler(draft);
+  const err = funding.timingError();
+  el("route-status").textContent = err;
+  if (err) {
+    el<HTMLDetailsElement>("timing").open = true;
     return;
   }
-  const error = !positive(draft.amount)
-    ? "Enter a positive amount."
-    : draft.recipients.some((r) => !r.address)
-      ? "Enter each recipient address."
-      : draft.recipients.some((r) => !Number.isInteger(r.percent) || r.percent < 1) ||
-          draft.recipients.reduce((v, r) => v + r.percent, 0) !== 100
-        ? "Use whole percentages totaling 100%."
-        : delay === "Custom" && (!field("minutes").value || !field("minutes").checkValidity())
-          ? "Set a hold of at least one minute."
-          : "";
-  el("route-status").textContent = error;
-  if (error) return;
-  el("review-body").textContent = [
-    draft.amount + " " + draft.source + " → XMR → " + draft.target,
-    "Delay · " + draft.delay,
-    ...draft.recipients.map((r) => r.percent + "% · " + r.address),
-  ].join("\n\n");
-  open("summary");
-}
-function updateDelay() {
-  el("delay-label").textContent =
-    delay === "Custom" && field("minutes").value ? field("minutes").value + " min" : delay;
-  onDraftChange();
+  onReviewHandler?.(routeDraft());
 }
 export interface MountHooks {
   onTabChange?: (name: string) => void;
@@ -325,17 +314,23 @@ export interface MountHooks {
 export function mount(onReset: () => void, exists: boolean, hooks: MountHooks = {}) {
   reset = onReset;
   onTabChange = hooks.onTabChange ?? (() => {});
-  onDraftChange = hooks.onDraftChange ?? (() => {});
+  onDraftChange = () => {
+    funding.setLegMinimums([]);
+    funding.refreshTiming();
+    hooks.onDraftChange?.();
+  };
+  funding.mountFunding(onDraftChange, () => selectTab("book"));
   onReviewHandler = hooks.onReview ?? null;
   onSendReviewHandler = hooks.onSendReview ?? null;
   for (const node of document.querySelectorAll<HTMLElement>("[id]")) node.dataset.testid = node.id;
-  for (const i of document.querySelectorAll<HTMLElement>("[data-icon]")) i.innerHTML = icon(i.dataset.icon!);
-  for (const b of all("[data-panel]")) b.onclick = () => open(b.dataset.panel!);
-  for (const b of all("[data-close]")) b.onclick = () => b.closest("dialog")!.close();
+  for (const i of document.querySelectorAll<HTMLElement>("[data-icon]"))
+    i.replaceChildren(icon(i.dataset.icon!));
+  for (const b of all("[data-panel]")) b.addEventListener("click", () => open(b.dataset.panel!));
+  for (const b of all("[data-close]")) b.addEventListener("click", () => b.closest("dialog")!.close());
   const names = ["route", "swap", "book"];
   names.forEach((name, i) => {
     const tab = button(name + "-tab");
-    tab.onclick = () => selectTab(name);
+    tab.addEventListener("click", () => selectTab(name));
     tab.onkeydown = (e) => {
       if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
       const next = names[(i + (e.key === "ArrowLeft" ? 2 : 1)) % 3];
@@ -343,49 +338,45 @@ export function mount(onReset: () => void, exists: boolean, hooks: MountHooks = 
       button(next + "-tab").focus();
     };
   });
-  selectTab("route");
-  for (const b of all("[data-token]")) b.onclick = () => picker(b.dataset.token as Slot);
-  button("dir").onclick = () => {
+
+  for (const b of all("[data-token]")) b.addEventListener("click", () => picker(b.dataset.token as Slot));
+  button("dir").addEventListener("click", () => {
     [pair.pay, pair.receive] = [pair.receive, pair.pay];
     changeSwap();
-  };
+  });
   for (const b of all("[data-part]"))
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       const decimals = { SOL: 9, USDC: 6, XMR: 12, BTC: 8, ETH: 18, LTC: 8, ZEC: 8 }[pair.pay];
       field("amount").value = formatUnits(
         parseUnits(balances[pair.pay]!, decimals) / BigInt(b.dataset.part!),
         decimals,
       );
       reset();
-    };
+    });
   field("local").onchange = syncDestination;
   field("external").onchange = reset;
   for (const id of ["send-to", "send-amount", "sweep"])
     field(id).oninput = () => (el("send-note").textContent = "");
   addRecipient();
-  button("add").onclick = addRecipient;
-  button("equal").onclick = split;
-  el("recipients").oninput = () => { total(); onDraftChange(); };
-  el("route-card").oninput = () => { el("route-status").textContent = ""; onDraftChange(); };
-  button("review").onclick = review;
-  for (const b of all("[data-delay]"))
-    b.onclick = () => {
-      delay = b.dataset.delay!;
-      for (const other of all("[data-delay]")) other.setAttribute("aria-pressed", String(other === b));
-      el("custom-label").hidden = delay !== "Custom";
-      updateDelay();
-    };
-  field("minutes").oninput = updateDelay;
-  button("copy").onclick = async () => {
+  selectTab("route");
+  button("add").addEventListener("click", addRecipient);
+  button("equal").addEventListener("click", split);
+  el("recipients").oninput = total;
+  el("route-card").oninput = () => {
+    el("route-status").textContent = "";
+    onDraftChange();
+  };
+  button("review").addEventListener("click", review);
+  button("copy").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(address);
       el("wallet-status").textContent = "Address copied.";
     } catch {
       el("wallet-status").textContent = "Select the address to copy it manually.";
     }
-  };
+  });
   field("sweep").onchange = () => (field("send-amount").disabled = field("sweep").checked);
-  button("send-review").onclick = () => {
+  button("send-review").addEventListener("click", () => {
     const amount = field("sweep").checked ? "Sweep" : field("send-amount").value.trim();
     const to = field("send-to").value.trim();
     if (onSendReviewHandler) {
@@ -396,7 +387,7 @@ export function mount(onReset: () => void, exists: boolean, hooks: MountHooks = 
       to && (field("sweep").checked || positive(amount))
         ? amount + " XMR → " + to + ". Preview only. Standalone sends are unavailable."
         : "Enter an address and amount or choose sweep.";
-  };
+  });
   setVault(exists);
 }
 export function initialized(exists: boolean) {

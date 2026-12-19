@@ -860,3 +860,177 @@ dialog details {
   min-height: 36px;
   font-size: 13px;
 }
+
+/* Private Route · funding and payout state */
+#timing[open],
+#rail-wait,
+#release-panel [data-leg] {
+  background: #171b23;
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: 15px;
+}
+#delays,
+#custom-label,
+#word-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+#delays button {
+  font-size: 12px;
+  padding: 8px 4px;
+  font-variant-numeric: tabular-nums;
+}
+#delays [aria-pressed="true"],
+#minimum-warning {
+  border: 1px solid #f268225e;
+  color: var(--amber);
+  background: #f2682212;
+}
+#timing .release-choice,
+#multi,
+#windows,
+#rail-wait,
+#release-panel,
+#release-legs,
+#banner-legs {
+  display: grid;
+  gap: 9px;
+}
+#timing .release-choice,
+#multi {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+#timing input[type="radio"] {
+  accent-color: var(--orange);
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+}
+#timing label.inline {
+  color: var(--ink);
+  align-items: flex-start;
+}
+#timing input:disabled {
+  opacity: 0.45;
+}
+#timing label:has(input:disabled) {
+  color: var(--muted);
+}
+#timing p,
+#windows,
+#rail-wait p,
+#minimum-warning,
+#custody,
+#banner-legs {
+  font-size: 12px;
+  line-height: 1.55;
+}
+#minimum-warning,
+#windows {
+  border-radius: 10px;
+  padding: 9px 11px;
+}
+#windows {
+  background: #10131a;
+  color: #d1d8e4;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+#windows:empty,
+#banner-legs:empty {
+  display: none;
+}
+#rail-wait {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 10px;
+}
+#rail-wait strong {
+  font-size: 13px;
+  color: var(--amber);
+}
+#rail-wait p {
+  overflow-wrap: anywhere;
+}
+#view-otc {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  font-size: 12px;
+  padding: 7px 9px;
+}
+#backup-check {
+  justify-self: center;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  min-height: 26px;
+  padding: 2px 5px;
+}
+#backup-check:disabled {
+  color: var(--green);
+  opacity: 1;
+}
+.preview .row,
+.leg-actions {
+  flex-wrap: wrap;
+}
+#rail,
+#eta,
+#bps {
+  overflow-wrap: anywhere;
+}
+#banner-legs {
+  width: 100%;
+  gap: 3px;
+  text-align: left;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+#release-panel [data-leg] {
+  gap: 9px;
+  overflow-wrap: anywhere;
+}
+[data-countdown] {
+  font: 12px/1.5 var(--mono);
+  width: fit-content;
+  border-radius: 6px;
+}
+[data-countdown].live {
+  padding: 4px 7px;
+}
+.leg-actions {
+  display: flex;
+  gap: 5px;
+}
+.leg-actions button {
+  font-size: 12px;
+  padding: 5px 8px;
+  min-height: 34px;
+}
+.leg-actions [data-action="release"]:enabled {
+  background: var(--orange);
+  color: #17100b;
+}
+#routes button {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 430px) {
+  #rail-wait {
+    grid-template-columns: 1fr;
+    gap: 7px;
+  }
+  #view-otc {
+    grid-column: auto;
+    grid-row: auto;
+  }
+  #delays button {
+    font-size: 11px;
+  }
+  #timing[open] {
+    padding: 10px;
+  }
+}

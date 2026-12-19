@@ -131,6 +131,77 @@ export async function isKeyImageSpentOnChain(io: MoneroIo, keyImage: string): Pr
 export interface LockOutputRecord { tx_pubkey: string; index_in_tx: string | number; one_time_key: string; amount_xor: string; commitment: string; view_tag?: number | null }
 
 /**
+ * Returns the number of Monero confirmations for `txHash` using `/get_transactions` + `/json_rpc` `get_info`.
+ * Returns `0` when the tx is still in the mempool or unknown. Fails closed on untrusted/malformed node responses.
+ */
+export async function getTxConfirmations(io: Pick<MoneroIo, "node">, txHash: string): Promise<number> {
+  if (!/^[0-9a-f]{64}$/i.test(txHash)) throw new Error("Monero tx hash is malformed");
+  const [txRaw, infoRaw] = await Promise.all([
+    io.node("/get_transactions", JSON.stringify({ txs_hashes: [txHash], decode_as_json: false })),
+    io.node("/json_rpc", JSON.stringify({ jsonrpc: "2.0", id: "0", method: "get_info" })),
+  ]);
+  const txResp = JSON.parse(txRaw);
+  const infoResp = JSON.parse(infoRaw);
+  if (txResp.status !== "OK" || txResp.untrusted === true) {
+    throw new Error(`node: get_transactions status ${txResp.status}${txResp.untrusted ? " (untrusted)" : ""}`);
+  }
+  const info = infoResp.result;
+  if (!info || info.status !== "OK" || info.untrusted === true || !Number.isSafeInteger(info.height) || info.height <= 0) {
+    throw new Error("node: get_info failed or untrusted");
+  }
+  const tx = (txResp.txs ?? []).find((t: { tx_hash?: string }) => (t.tx_hash ?? "").toLowerCase() === txHash.toLowerCase());
+  if (!tx || tx.in_pool || !Number.isSafeInteger(tx.block_height) || tx.block_height <= 0) return 0;
+  return Math.max(0, info.height - tx.block_height + 1);
+}
+
+/**
+ * Checks confirmed spendable balance on LWS + `monerod` `get_info`: only outputs with
+ * `height - out.height + 1 >= minConfirmations` (default 10) count as confirmed spendable.
+ */
+export async function getConfirmedVaultBalance(
+  io: MoneroIo,
+  unspentRequest: string,
+  minConfirmations = 10,
+): Promise<{
+  chainHeight: number;
+  totalPiconeros: bigint;
+  confirmedPiconeros: bigint;
+  maxConfirmations: number;
+  minOutputConfirmations: number;
+}> {
+  const [unspentRaw, infoRaw] = await Promise.all([
+    io.lws("/get_unspent_outs", unspentRequest),
+    io.node("/json_rpc", JSON.stringify({ jsonrpc: "2.0", id: "0", method: "get_info" })),
+  ]);
+  const unspent = JSON.parse(unspentRaw);
+  const info = JSON.parse(infoRaw).result;
+  if (!info || info.status !== "OK" || info.untrusted === true || !Number.isSafeInteger(info.height) || info.height <= 0) {
+    throw new Error("node: get_info failed or untrusted");
+  }
+  const chainHeight = info.height as number;
+  const outs: LwsOut[] = unspent.outputs ?? [];
+  let total = 0n;
+  let confirmed = 0n;
+  let maxConfs = 0;
+  let minConfs = outs.length > 0 ? Number.MAX_SAFE_INTEGER : 0;
+  for (const o of outs) {
+    const amt = BigInt(o.amount);
+    total += amt;
+    const confs = Number.isSafeInteger(o.height) && o.height > 0 ? Math.max(0, chainHeight - o.height + 1) : 0;
+    if (confs > maxConfs) maxConfs = confs;
+    if (confs < minConfs) minConfs = confs;
+    if (confs >= minConfirmations) confirmed += amt;
+  }
+  return {
+    chainHeight,
+    totalPiconeros: total,
+    confirmedPiconeros: confirmed,
+    maxConfirmations: maxConfs,
+    minOutputConfirmations: outs.length > 0 ? minConfs : 0,
+  };
+}
+
+/**
  * Locates the lock output on the user's monerod: `/get_transactions` must report the lock tx
  * mined (not in the pool) with an `output_indices` entry for our output. Fail-closed.
  */

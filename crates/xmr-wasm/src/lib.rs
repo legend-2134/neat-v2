@@ -56,6 +56,19 @@ impl Vault {
         self.0.export_recovery()
     }
 
+    /// Standard 25-word Monero Electrum English mnemonic for offline seed backup.
+    #[wasm_bindgen(js_name = exportMnemonic)]
+    pub fn export_mnemonic(&self) -> String {
+        self.0.export_mnemonic()
+    }
+
+    /// Verifies 2+ distinct 1-based word positions (`1..=25`) from the 25-word Monero mnemonic
+    /// locally inside WASM without exposing the seed.
+    #[wasm_bindgen(js_name = verifySeedWords)]
+    pub fn verify_seed_words(&self, positions: &[u32], answers: Vec<String>) -> bool {
+        self.0.verify_seed_words(positions, &answers)
+    }
+
     /// LWS request body (`kind` = "login" | "address_info" | "unspent_outs"). Carries the private view
     /// key only; send it to the user's own LWS, never to the Solana RPC.
     #[wasm_bindgen(js_name = lwsRequest)]
