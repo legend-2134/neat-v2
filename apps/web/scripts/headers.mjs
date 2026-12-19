@@ -3,6 +3,7 @@
 //   CSP_SOLANA_RPC   comma-separated Solana RPC origins
 //   CSP_THORNODE     comma-separated THORNode API origins
 //   CSP_MONERO       comma-separated Monero node / LWS origins (kept separate from Solana)
+//   OTC_REWRITE_DEST optional HTTPS origin to proxy /api/otc/:path* to in vercel.json
 //   CSP_SERVICES     comma-separated relay / OTC board origins. The P2P OTC rail fetches
 //                    {VITE_OTC_BOARD_URL or the Settings URL}/api/otc/*, so that board's origin
 //                    MUST be listed here, e.g.
@@ -19,8 +20,9 @@ const origin = (u) => {
 };
 const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map(origin);
 const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
-const monero = list("CSP_MONERO", "").map(origin);
+const monero = list("CSP_MONERO", "https://node.sethforprivacy.com,https://mainnet.xmr.kernal.eu:18089,https://stagenet.xmr.kernal.eu:38089").map(origin);
 const services = list("CSP_SERVICES", "").map(origin);
+const otcRewriteDest = process.env.OTC_REWRITE_DEST ? origin(process.env.OTC_REWRITE_DEST) : "";
 const overlap = monero.filter((m) => solana.some((s) => new URL(s).host === new URL(m).host));
 if (overlap.length) throw new Error(`Monero origins must not share a host with Solana RPC: ${overlap.join(", ")}`);
 const thorSolOverlap = thor.filter((t) => monero.some((m) => new URL(m).host === new URL(t).host));
@@ -58,6 +60,10 @@ const headers = {
 if (process.argv[1]?.endsWith("headers.mjs")) {
   mkdirSync("public", { recursive: true });
   writeFileSync("public/_headers", "/*\n" + Object.entries(headers).map(([k, v]) => `  ${k}: ${v}`).join("\n") + "\n");
-  writeFileSync("vercel.json", JSON.stringify({ headers: [{ source: "/(.*)", headers: Object.entries(headers).map(([key, value]) => ({ key, value })) }] }, null, 2) + "\n");
+  const vercelCfg = {
+    ...(otcRewriteDest ? { rewrites: [{ source: "/api/otc/:path*", destination: `${otcRewriteDest}/api/otc/:path*` }] } : {}),
+    headers: [{ source: "/(.*)", headers: Object.entries(headers).map(([key, value]) => ({ key, value })) }],
+  };
+  writeFileSync("vercel.json", JSON.stringify(vercelCfg, null, 2) + "\n");
   console.log("wrote public/_headers and vercel.json");
 }

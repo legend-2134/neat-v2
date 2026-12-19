@@ -15,13 +15,13 @@
 name = "neat-memoless-relay"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
-workers_dev = false
+workers_dev = true
 
 [vars]
 RELAY_MODE = "production"
 AFFILIATE_THORNAME = "neat"
 AFFILIATE_BPS = "30"                        # default affiliate fee (bps, 0..1000)
-# CORS_ALLOWED_ORIGINS = ""        # REQUIRED: comma-separated https origins
+CORS_ALLOWED_ORIGINS = "https://neat-web-gules.vercel.app"
 THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api,https://rest.cosmos.directory/thorchain"
 THOR_CHAIN_ID = "thorchain-1"
 RATE_LIMIT_MAX = "5"
@@ -38,7 +38,7 @@ MAX_PICONEROS = "100000000000000"           # 100 XMR
 MIN_TTL_SECONDS = "1800"
 POLL_INTERVAL_MS = "3000"
 POLL_MAX_ATTEMPTS = "20"
-# TURNSTILE_EXPECTED_HOSTNAMES = ""
+TURNSTILE_EXPECTED_HOSTNAMES = "neat-web-gules.vercel.app"
 # TURNSTILE_EXPECTED_ACTION = "memoless_register"
 
 [[durable_objects.bindings]]

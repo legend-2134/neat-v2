@@ -1,11 +1,17 @@
 {
+  "rewrites": [
+    {
+      "source": "/api/otc/:path*",
+      "destination": "https://qwen-hub.tailf7e98d.ts.net:10000/api/otc/:path*"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'none'; worker-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.mainnet-beta.solana.com https://gateway.liquify.com https://rest.cosmos.directory; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+          "value": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; worker-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.mainnet-beta.solana.com https://gateway.liquify.com https://rest.cosmos.directory https://node.sethforprivacy.com https://mainnet.xmr.kernal.eu:18089 https://stagenet.xmr.kernal.eu:38089 https://neat-memoless-relay.neat-xmr.workers.dev; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
         },
         {
           "key": "Cross-Origin-Opener-Policy",

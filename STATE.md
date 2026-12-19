@@ -705,3 +705,31 @@ memo `=:r:thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp:4093707499`, expiry 2026-1
   `get_output_distribution`, and `is_key_image_spent`.
 
 **Verification:** `./scripts/verify-all.sh` → **ALL GATES GREEN, 0 failures, 0 warnings** (web 32 + 1 smoke; clippy 0 warnings).
+
+## Live production deployment (2026-12-19)
+
+All four layers shipped live end-to-end (no secrets committed; `thor-owner.json` untouched):
+
+1. **Solana Mainnet (`xmr-ptlc` SBPFv3 program):**
+   - **Program ID:** `69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`
+   - **ProgramData:** `9bwGz8XqutWvAsm8MR9FYvpTEu5fU8PpYE7ePmvGQbDY`
+   - **Upgrade Authority:** `F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G`
+   - **Deploy Tx:** `ykoBbsD6KvmrSAegtKX7Rs35hDrPbBgYTqZZqXusq8pAX5GRE565kmgCPSfHMU59AfUfduWTR1J4BtJSNqjavqh` (slot `483,489,281`)
+   - **Binary:** `20,120 bytes` (`SBPFv3`, `e_flags = 0x3`, deployed via Agave CLI `4.4.2` to mainnet Agave `4.5.1` / SIMD-0500).
+   - **Spend:** `0.053056775 SOL` total (< `0.08 SOL` cap; `0.052254475 SOL` ProgramData rent + Program rent + fees); remaining balance `0.139300579 SOL`.
+   - Program keypair stored at `~/.config/xmr-sol-ptlc/secrets/xmr_ptlc-program.json` (`0600`, outside repo).
+
+2. **OTC Board (`apps/otc-board`):**
+   - Built release binary on `qwen@qwen-hub` (`Ubuntu x86_64`), running as persistent `systemd --user` service `neat-otc-board.service` bound to `127.0.0.1:8787` (`--db ~/.local/share/neat-otc-board/board.db`, `--program-id 69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`).
+   - Public HTTPS origin via Tailscale Funnel: `https://qwen-hub.tailf7e98d.ts.net:10000` (proxied same-origin by Vercel rewrite `/api/otc/:path*`).
+
+3. **Memoless Relay (`apps/memoless-relay`, Cloudflare Workers):**
+   - **Live URL:** `https://neat-memoless-relay.neat-xmr.workers.dev` (account `c832e2321ce5b5a09eed63c9a42c7512`, Durable Object `RelayLimiter` SQLite).
+   - **Config:** `RELAY_MODE = "production"`, `AFFILIATE_THORNAME = "neat"`, `AFFILIATE_BPS = "30"`, `CORS_ALLOWED_ORIGINS = "https://neat-web-gules.vercel.app"`, `TURNSTILE_EXPECTED_HOSTNAMES = "neat-web-gules.vercel.app"`, `THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api,https://rest.cosmos.directory/thorchain"`.
+   - **Turnstile:** managed widget created (`sitekey: 0x4AAAAAAG31PS9X-VeS1_Ab`); `TURNSTILE_SECRET` and `RELAY_MNEMONIC` (from `thor-relay.json` ONLY) bound via `wrangler secret put`.
+   - **Verified live:** CORS `OPTIONS` returns `204` for `https://neat-web-gules.vercel.app`; `POST /api/memoless/register` with invalid token returns `403 turnstile_failed`.
+
+4. **Web App (`apps/web`, Vercel):**
+   - **Live URL:** `https://neat-web-gules.vercel.app` (Vercel project `jorges-projects-841a9da9/neat-web`, Node `24.x`, prebuilt with local wasm artifacts).
+   - **Wired vars:** `VITE_AFFILIATE_THORNAME=neat`, `VITE_AFFILIATE_BPS=30`, `VITE_XMR_PTLC_PROGRAM_ID=69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`, `VITE_MEMOLESS_RELAY_URL=https://neat-memoless-relay.neat-xmr.workers.dev`, `VITE_OTC_BOARD_URL=https://neat-web-gules.vercel.app`, `VITE_TURNSTILE_SITEKEY=0x4AAAAAAG31PS9X-VeS1_Ab`.
+   - **Verified live:** `GET /` returns `200` with strict CSP (Solana RPC, Liquify + `rest.cosmos.directory`, verified mainnet/stagenet Monero nodes `node.sethforprivacy.com` / `mainnet.xmr.kernal.eu:18089` / `stagenet.xmr.kernal.eu:38089`, relay, and Turnstile) + COOP/COEP/CORP/HSTS; `GET /api/otc/health` returns `200` with `program_id: 69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c`.
