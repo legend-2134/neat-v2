@@ -2,103 +2,309 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
-    <title>Neat — Non-Custodial Solana ↔ Monero Wallet &amp; Swap Terminal</title>
-    <meta name="description" content="Neat: native XMR on Solana. Straight, unfreezable, no wrappers. Non-custodial Solana ↔ Monero wallet and swap terminal." />
-    <meta name="application-name" content="Neat" />
+    <title>Neat — Private routing &amp; cross-chain terminal</title>
+    <meta
+      name="description"
+      content="Non-custodial Solana routing, native swaps and P2P escrow with a local Monero vault."
+    />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <header>
-      <h1>Neat</h1>
-      <p class="tagline">Native XMR on Solana. Straight, unfreezable, no wrappers.</p>
-      <p class="sub">Non-Custodial Solana ↔ Monero Wallet &amp; Swap Terminal</p>
+      <h1>
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <path
+            d="M4 29V8h6l16 21h6V8M4 19l6-8m16 15 6-8"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="5"
+            stroke-linejoin="round"
+          /></svg
+        >Neat
+      </h1>
+      <div id="rails" class="pill">
+        <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
+      </div>
+      <nav aria-label="Accounts and preferences">
+        <button data-panel="wallet-card" id="wallet-open">
+          <i data-icon="vault"></i><span id="vault-label">Create XMR Vault</span>
+        </button>
+        <button data-panel="sol-card" id="connect">
+          <i data-icon="wallet"></i><span id="sol-label">Connect Wallet</span>
+        </button>
+        <button data-panel="journal-card" id="activity" aria-label="Activity">
+          <i data-icon="activity"></i><span>Activity</span><b id="count" hidden></b>
+        </button>
+        <button data-panel="settings-card" id="settings" aria-label="Settings">
+          <i data-icon="settings"></i>
+        </button>
+      </nav>
     </header>
     <main>
-      <section class="card" id="wallet-card">
-        <h2>Wallets</h2>
-        <div class="row"><span class="label">Solana</span><span id="sol-account" class="mono">not connected</span></div>
-        <div id="wallet-buttons" class="buttons"></div>
-        <div class="row"><span class="label">Monero vault</span><span id="vault-state">locked</span></div>
-        <div class="warn">Staging hot vault: keep only what you are about to swap here and sweep large holdings to cold storage.</div>
-        <div class="buttons">
-          <input id="pin" type="password" inputmode="numeric" placeholder="Vault PIN (6+)" autocomplete="current-password" />
-          <button id="vault-create">Create vault</button>
-          <button id="vault-unlock">Unlock</button>
-          <button id="vault-backup" disabled>Back up seed</button>
+      <article>
+        <div role="tablist" aria-label="Terminal">
+          <button role="tab" aria-controls="route-card" aria-selected="true" id="route-tab">
+            <i data-icon="route"></i>Private Route
+          </button>
+          <button role="tab" aria-controls="swap-card" aria-selected="false" id="swap-tab">
+            <i data-icon="flip"></i>Swap
+          </button>
+          <button role="tab" aria-controls="book-card" aria-selected="false" id="book-tab">
+            <i data-icon="book"></i>P2P OTC
+          </button>
         </div>
-        <div class="row"><span class="label">XMR address</span><span id="xmr-address" class="mono small">—</span></div>
-        <div class="row"><span class="label">Received (LWS)</span><span id="xmr-received">—</span></div>
-        <pre id="backup" class="mono small hidden"></pre>
-      </section>
-
-      <section class="card" id="swap-card">
-        <h2>Swap</h2>
-        <div class="buttons">
-          <button id="dir" class="toggle">SOL → XMR</button>
-          <span id="pool-pill" class="pill">…</span>
-          <span id="route-pill" class="pill">…</span>
-        </div>
-        <label>Amount <span id="amount-unit">SOL</span>
-          <input id="amount" inputmode="decimal" placeholder="0.0" />
-        </label>
-        <label>Destination
-          <input id="dest" class="mono" placeholder="Receiving address" />
-        </label>
-        <div id="fees" class="fees"></div>
-        <div id="otc" class="otc hidden">
-          <h3>Zero-Slippage P2P OTC (Lean-Verified Solana PTLC)</h3>
-          <p id="otc-why" class="small muted"></p>
-          <div class="otc-scroll">
-            <table id="otc-offers" class="otc-table">
-              <thead><tr><th>Rate (XMR/SOL)</th><th>Size (SOL)</th><th>You get</th><th>Confs</th><th>Maker</th><th></th></tr></thead>
+        <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
+          <div class="asset">
+            <div class="row">
+              <label for="route-amount">You send</label><span class="balance" id="route-balance"></span>
+            </div>
+            <div class="row amount">
+              <input id="route-amount" inputmode="decimal" placeholder="0.00" autocomplete="off" /><button
+                data-token="source"
+              ></button>
+            </div>
+          </div>
+          <div class="asset recipients">
+            <div class="row"><strong>Destination</strong><button data-token="target"></button></div>
+            <div id="recipients"></div>
+            <div class="row">
+              <button class="link" id="add">+ Add recipient / Split %</button
+              ><button id="equal" hidden></button>
+            </div>
+            <div id="total" role="status"></div>
+          </div>
+          <details id="timing">
+            <summary>
+              <i data-icon="clock"></i>Hold / Timing delay<span id="delay-label">Instant</span>
+            </summary>
+            <div class="choices" id="delays">
+              <button aria-pressed="true" data-delay="Instant">Instant</button
+              ><button aria-pressed="false" data-delay="15m">15m</button
+              ><button aria-pressed="false" data-delay="1h">1h</button
+              ><button aria-pressed="false" data-delay="Custom">Custom</button>
+            </div>
+            <label hidden id="custom-label"
+              >Hold in minutes<input type="number" min="1" step="1" id="minutes"
+            /></label>
+          </details>
+          <div class="preview">
+            <div class="row">
+              <strong>Route preview</strong><span class="meta" id="rail">THORChain Native</span>
+            </div>
+            <div class="path">
+              <div id="from-hop"></div>
+              <i data-icon="right"></i>
+              <div class="center"><i data-icon="vault"></i>Your local XMR vault</div>
+              <i data-icon="right"></i>
+              <div id="to-hop"></div>
+            </div>
+            <div class="row">
+              <span class="badge">0 CEXs · Unfreezable · <span id="bps">0.30%</span></span
+              ><span id="eta">ETA at quote</span>
+            </div>
+          </div>
+          <ol id="route-steps" class="steps" hidden aria-live="polite">
+            <li>Lock Source</li>
+            <li>Confirmed in Local Vault</li>
+            <li>CLSAG Sweep to Destination(s)</li>
+          </ol>
+          <button class="primary" id="review">Review private route <i data-icon="right"></i></button>
+          <div role="status" id="route-status"></div>
+        </section>
+        <section role="tabpanel" id="swap-card" aria-labelledby="swap-tab" hidden>
+          <div class="pair">
+            <div class="asset">
+              <div class="row">
+                <label for="amount">You pay</label><span class="balance" id="pay-balance"></span
+                ><button data-part="2">HALF</button><button data-part="1">MAX</button>
+              </div>
+              <div class="row amount">
+                <input id="amount" inputmode="decimal" placeholder="0.00" autocomplete="off" /><button
+                  data-token="pay"
+                ></button>
+              </div>
+            </div>
+            <button id="dir" aria-label="Reverse swap direction"><i data-icon="flip"></i></button>
+            <div class="asset">
+              <div class="row">
+                <span>You receive</span><span class="balance" id="receive-balance"></span>
+              </div>
+              <div class="row amount">
+                <output id="estimate" for="amount">—</output><button data-token="receive"></button>
+              </div>
+            </div>
+          </div>
+          <label id="vault-option" class="inline"
+            ><input id="local" type="checkbox" checked />Your Neat XMR Vault (1-click)</label
+          >
+          <label id="address"
+            ><span id="destination-label"></span
+            ><input id="dest" placeholder="Paste receiving address" autocomplete="off" spellcheck="false"
+          /></label>
+          <label id="external-option" class="inline" hidden
+            ><input id="external" type="checkbox" />Send from Feather / Cake Wallet via QR</label
+          >
+          <div class="row">
+            <span id="pool-pill" class="pill">Checking XMR pool…</span><span id="route-pill"></span>
+          </div>
+          <div id="fees"></div>
+          <button id="quote" class="primary" disabled>Get quote</button>
+          <button id="go" class="primary" disabled>Swap</button>
+          <div id="status" role="status" class="status"></div>
+        </section>
+        <section role="tabpanel" id="book-card" aria-labelledby="book-tab" hidden>
+          <div class="row">
+            <h2>Signed offers</h2>
+            <span class="badge">Lean 4 verified</span>
+          </div>
+          <p>Sell XMR for SOL through xmr-ptlc escrow. SOL goes to your connected wallet.</p>
+          <div class="row">
+            <input
+              id="size"
+              aria-label="Sell amount in XMR"
+              inputmode="decimal"
+              placeholder="Amount in XMR"
+            /><button id="refresh">Find offers</button>
+          </div>
+          <div id="otc">
+            <p id="otc-why" role="status"></p>
+            <table id="otc-offers" hidden>
+              <thead>
+                <tr>
+                  <th>Side</th>
+                  <th>XMR/SOL</th>
+                  <th>Min–Max SOL</th>
+                  <th>Confs</th>
+                  <th></th>
+                </tr>
+              </thead>
               <tbody></tbody>
             </table>
+            <div id="empty">
+              <i data-icon="book"></i><strong id="empty-title">No offers loaded</strong>
+              <p id="empty-note">Enter an XMR amount to check signed offers.</p>
+              <details>
+                <summary>Run a Maker (CLI)</summary>
+                <pre>cargo run -p maker-daemon -- --help</pre>
+              </details>
+            </div>
+            <ol id="otc-steps" class="steps" hidden></ol>
+            <div id="otc-status" role="status"></div>
           </div>
-          <ol id="otc-steps" class="steps"></ol>
-          <div id="otc-status" class="status"></div>
-        </div>
-        <div class="buttons">
-          <button id="quote">Get quote</button>
-          <button id="go" class="primary" disabled>Swap</button>
-        </div>
-        <label class="inline"><input id="external" type="checkbox" /> Or send from Feather / Cake Wallet (QR + exact amount)</label>
-        <div id="turnstile"></div>
-        <img id="qr" class="qr hidden" alt="Monero payment QR" />
-        <div id="status" class="status"></div>
-      </section>
-
-      <section class="card" id="settings-card">
-        <h2>Settings</h2>
-        <div class="buttons">
-          <button id="net" class="toggle">THORChain mainnet</button>
-        </div>
-        <label>Solana RPC URL <input id="s-rpc" class="mono" /></label>
-        <label>Monero LWS / node URL (separate host from Solana RPC) <input id="s-lws" class="mono" placeholder="https://your-lws.example" /></label>
-        <label>Monero node (monerod JSON-RPC, separate host from Solana RPC) <input id="s-node" class="mono" placeholder="https://your-monerod.example" /></label>
-        <div class="buttons">
-          <button id="s-node-stagenet" type="button">Use Monero Stagenet public node</button>
-        </div>
-        <label>Memoless registration relay <input id="s-relay" class="mono" /></label>
-        <label>P2P OTC board URL (serves /api/otc; add its origin to CSP_SERVICES) <input id="s-otc" class="mono" placeholder="https://otc.example" /></label>
-        <div class="row"><span class="label">Affiliate</span><span id="s-aff" class="mono">—</span></div>
-        <div id="settings-error" class="err"></div>
-      </section>
-
-      <section class="card hidden" id="resume-card">
-        <h2>Resume in-flight swaps</h2>
-        <p class="small muted">Swaps interrupted by a reload or crash. Each row reads the escrow on Solana and offers the one safe next step (journaled before every broadcast).</p>
-        <div id="resume-list"></div>
-        <div id="resume-status" class="status"></div>
-      </section>
-
-      <section class="card" id="journal-card">
-        <h2>Pending swaps</h2>
-        <pre id="journal" class="mono small">—</pre>
-      </section>
+        </section>
+      </article>
+      <button id="banner" data-panel="journal-card" hidden>
+        <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i>
+      </button>
+      <footer><i data-icon="shield"></i>Self-custody · Native XMR · No wrappers</footer>
     </main>
-    <footer>Neat is non-custodial: keys never leave this browser. THORChain swaps settle through THORChain vaults; P2P swaps settle through the open-source xmr-ptlc escrow program on Solana.</footer>
+    <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
+      <div class="row">
+        <h2 id="wallet-card-title">XMR Vault</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="row">Local WASM vault<span id="vault-state" class="badge"></span></div>
+      <p>Keep only swap funds here. Back up your seed offline before receiving XMR.</p>
+      <label
+        >Vault PIN<input
+          type="password"
+          inputmode="numeric"
+          id="pin"
+          placeholder="6+ digits"
+          autocomplete="off"
+      /></label>
+      <button id="vault-create" class="primary" disabled>Create XMR Vault</button>
+      <button id="vault-unlock" class="primary" hidden>Unlock vault</button>
+      <div id="vault-tools" hidden>
+        <div class="row">Received (LWS)<span id="xmr-received">—</span></div>
+        <h3>Receive XMR</h3>
+        <pre id="xmr-address"></pre>
+        <button id="copy">Copy address</button>
+        <details id="seed">
+          <summary>Seed backup</summary>
+          <p>Anyone with this recovery key can spend your funds. Never share it.</p>
+          <button id="vault-backup" disabled>Reveal recovery key</button>
+          <pre id="backup" class="hidden"></pre>
+        </details>
+        <details>
+          <summary>Send / Sweep XMR</summary>
+          <label>Monero address<input id="send-to" autocomplete="off" /></label
+          ><label>Amount in XMR<input id="send-amount" inputmode="decimal" /></label
+          ><label class="inline"><input type="checkbox" id="sweep" />Sweep spendable balance</label
+          ><button id="send-review" class="primary">Review send</button
+          ><button id="send-confirm" class="primary" hidden>Sign &amp; send XMR</button>
+          <p id="send-note" role="status"></p>
+        </details>
+      </div>
+      <div id="wallet-status" role="status"></div>
+    </dialog>
+    <dialog id="sol-card" aria-labelledby="sol-card-title" class="">
+      <div class="row">
+        <h2 id="sol-card-title">Connect Wallet</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>Choose a Solana Wallet Standard provider.</p>
+      <div id="wallet-buttons"></div>
+      <pre id="sol-account">No wallet connected</pre>
+      <div id="sol-status" role="status"></div>
+    </dialog>
+    <dialog id="journal-card" aria-labelledby="journal-card-title" class="drawer">
+      <div class="row">
+        <h2 id="journal-card-title">Activity & recovery</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p id="activity-note">Unlock your local vault to check the encrypted journal.</p>
+      <div id="routes"></div>
+      <section id="resume-card" class="hidden">
+        <h3>Resume in-flight swaps</h3>
+        <div id="resume-list"></div>
+        <div id="resume-status" role="status"></div>
+      </section>
+      <details>
+        <summary>Pending journal entries</summary>
+        <pre id="journal"></pre>
+      </details>
+    </dialog>
+    <dialog id="settings-card" aria-labelledby="settings-card-title" class="">
+      <div class="row">
+        <h2 id="settings-card-title">Settings</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>Changes save automatically. Use separate hosts for Solana and Monero.</p>
+      <button id="net">THORChain mainnet</button>
+      <label>Solana RPC URL<input id="s-rpc" type="url" spellcheck="false" placeholder="https://" /></label>
+      <label>Monero LWS URL<input id="s-lws" type="url" spellcheck="false" placeholder="https://" /></label>
+      <label>Monero node URL<input id="s-node" type="url" spellcheck="false" placeholder="https://" /></label
+      ><button id="s-node-stagenet">Use Monero Stagenet public node</button>
+      <label
+        >Memoless relay URL<input id="s-relay" type="url" spellcheck="false" placeholder="https://"
+      /></label>
+      <label>OTC board URL<input id="s-otc" type="url" spellcheck="false" placeholder="https://" /></label>
+      <div class="row">Affiliate<span id="s-aff"></span></div>
+      <div id="settings-error" role="alert"></div>
+    </dialog>
+    <dialog id="tokens" aria-labelledby="tokens-title" class="">
+      <div class="row">
+        <h2 id="tokens-title">Select asset</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div id="token-list"></div>
+    </dialog>
+    <dialog id="summary" aria-labelledby="summary-title" class="">
+      <div class="row">
+        <h2 id="summary-title">Review private route</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="review-body"></pre>
+      <label id="zec-rail-option" class="inline" hidden
+        ><input id="route-use-zec" type="checkbox" checked />Auto-use live THORChain ZEC.ZEC privacy rail while XMR.XMR is halted</label
+      >
+      <p id="route-summary-note">Quotes and execution are non-custodial. Review amounts, recipients, and affiliate fee before signing.</p>
+      <button id="route-execute" class="primary">Start private route</button>
+      <button data-close>Edit route</button>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

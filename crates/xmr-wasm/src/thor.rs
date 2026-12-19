@@ -107,15 +107,20 @@ pub fn summarize_quote(quote_body: &str) -> R<String> {
     serde_json::to_string(&q).map_err(e)
 }
 
-/// SOL → XMR: unsigned Transfer + SPL Memo transaction (base64 of the zero-signature
-/// transaction, ready for Wallet Standard `signAndSendTransaction`). `inbound_body`
-/// must be a fetch made right before calling this.
-pub fn build_sol_to_xmr_tx(payer: &str, lamports: u64, recent_blockhash: &str, xmr_destination: &str, quote_body: &str, inbound_body: &str, now_unix: i64) -> R<String> {
-    validate_thor_xmr_address(xmr_destination)?;
+/// SOL → any THORChain L1 asset: unsigned Transfer + SPL Memo transaction (base64 of the
+/// zero-signature transaction, ready for Wallet Standard `signAndSendTransaction`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sol_inbound_swap_tx(payer: &str, lamports: u64, recent_blockhash: &str, expected_to_asset: &str, expected_destination: &str, quote_body: &str, inbound_body: &str, now_unix: i64) -> R<String> {
+    if expected_destination.trim().is_empty() {
+        return Err("destination address required".into());
+    }
     let quote: QuoteSwapResponse = parse::quote_swap(quote_body.as_bytes()).map_err(e)?;
     let inbound = select_inbound(&parse::inbound_addresses(inbound_body.as_bytes()).map_err(e)?, "SOL").map_err(e)?;
     let mut req = SolInboundRequest::new(payer, units::lamports_to_thor_1e8(lamports), recent_blockhash);
-    req.expected_destination = Some(xmr_destination.to_string());
+    if !expected_to_asset.trim().is_empty() {
+        req.expected_to_asset = expected_to_asset.to_string();
+    }
+    req.expected_destination = Some(expected_destination.to_string());
     let tx = build_sol_inbound_tx(&req, &quote, &inbound, now_unix).map_err(e)?;
     Ok(json!({
         "transaction_base64": tx.transaction_base64,
@@ -125,6 +130,14 @@ pub fn build_sol_to_xmr_tx(payer: &str, lamports: u64, recent_blockhash: &str, x
         "quote_expiry": tx.quote_expiry,
     })
     .to_string())
+}
+
+/// SOL → XMR: unsigned Transfer + SPL Memo transaction (base64 of the zero-signature
+/// transaction, ready for Wallet Standard `signAndSendTransaction`). `inbound_body`
+/// must be a fetch made right before calling this.
+pub fn build_sol_to_xmr_tx(payer: &str, lamports: u64, recent_blockhash: &str, xmr_destination: &str, quote_body: &str, inbound_body: &str, now_unix: i64) -> R<String> {
+    validate_thor_xmr_address(xmr_destination)?;
+    build_sol_inbound_swap_tx(payer, lamports, recent_blockhash, "XMR.XMR", xmr_destination, quote_body, inbound_body, now_unix)
 }
 
 /// XMR → SOL memo with mandatory XMR refund address.
@@ -282,6 +295,28 @@ mod tests {
         let d: Value = serde_json::from_str(&route_decision(&req, POOLS, INBOUND, "", "pool does not exist", "", 0).unwrap()).unwrap();
         assert_eq!(d["venue"], "p2p");
         assert_eq!(d["p2p_quote_available"], false);
+    }
+
+    #[test]
+    fn build_sol_inbound_swap_tx_supports_live_l1_assets() {
+        const QUOTE_SOL_BTC: &str = include_str!("../../thorchain-router/tests/fixtures/mainnet_quote_sol_btc.json");
+        let built: Value = serde_json::from_str(
+            &build_sol_inbound_swap_tx(
+                "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+                1_000_000_000,
+                "11111111111111111111111111111111",
+                "BTC.BTC",
+                "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                QUOTE_SOL_BTC,
+                INBOUND,
+                1_797_653_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(built["lamports"], "1000000000");
+        assert!(built["transaction_base64"].as_str().unwrap().len() > 40);
+        assert!(built["memo"].as_str().unwrap().contains("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"));
     }
 
     #[test]

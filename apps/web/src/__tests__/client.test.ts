@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { bps, formatUnits, parseUnits, SOL_DECIMALS, XMR_DECIMALS } from "../amounts";
 import { base58Encode } from "../base58";
-import { MONERO_STAGENET_NODE_PRESET, THORNODE, sameHost, validate, defaults } from "../settings";
+import {
+  DEFAULT_MEMOLESS_RELAY_URL,
+  DEFAULT_MONERO_MAINNET_NODE,
+  DEFAULT_XMR_PTLC_PROGRAM_ID,
+  MONERO_STAGENET_NODE_PRESET,
+  THORNODE,
+  sameHost,
+  validate,
+  defaults,
+} from "../settings";
 import { thorGet } from "../thornode";
 
 describe("amounts", () => {
@@ -33,15 +42,19 @@ describe("settings", () => {
     expect(validate({ ...s, affiliateBps: 1001 })).toMatch(/0–1000/);
   });
 
-  it("ships neat affiliate defaults, Liquify-primary THORNodes, and a valid Monero Stagenet preset", () => {
+  it("ships neat affiliate defaults, Liquify-primary THORNodes, mainnet Monero default, and a valid Stagenet preset", () => {
     const d = defaults();
     expect(d.affiliate).toBe("neat");
     expect(d.affiliateBps).toBe(30);
+    expect(d.moneroNode).toBe(DEFAULT_MONERO_MAINNET_NODE);
+    expect(d.memolessRelay).toBe(DEFAULT_MEMOLESS_RELAY_URL);
+    expect(DEFAULT_XMR_PTLC_PROGRAM_ID).toBe("69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c");
     expect(THORNODE.mainnet).toEqual([
       "https://gateway.liquify.com/chain/thorchain_api",
       "https://rest.cosmos.directory/thorchain",
     ]);
     expect(MONERO_STAGENET_NODE_PRESET).toBe("https://stagenet.xmr.kernal.eu:38089");
+    expect(validate(d)).toBeNull();
     expect(validate({ ...d, moneroNode: MONERO_STAGENET_NODE_PRESET })).toBeNull();
   });
 });

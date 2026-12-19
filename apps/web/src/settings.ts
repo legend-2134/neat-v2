@@ -25,13 +25,25 @@ export const THORNODE: Record<ThorNet, string[]> = {
   stagenet: [],
 };
 
-/** Verified public HTTPS + CORS Monero Stagenet node for quick live send tests without a local monerod. */
+/** Verified public HTTPS + CORS Monero nodes (mainnet default + stagenet preset). */
+export const DEFAULT_MONERO_MAINNET_NODE = "https://node.sethforprivacy.com";
 export const MONERO_STAGENET_NODE_PRESET = "https://stagenet.xmr.kernal.eu:38089";
+
+export const DEFAULT_MEMOLESS_RELAY_URL = "https://neat-memoless-relay.neat-xmr.workers.dev";
+export const DEFAULT_XMR_PTLC_PROGRAM_ID = "69SqWpCE3NTdFzAQ7hrJrtADp8akAPhasDpCXs7FLK8c";
 
 export const DEFAULT_AFFILIATE_THORNAME = "neat";
 export const DEFAULT_AFFILIATE_BPS = 30;
 
 const KEY = "xmr-sol-settings-v1";
+
+function defaultOtcBoard(): string {
+  if (import.meta.env.VITE_OTC_BOARD_URL) return import.meta.env.VITE_OTC_BOARD_URL;
+  if (typeof location !== "undefined" && (location.protocol === "https:" || location.protocol === "http:")) {
+    return location.origin;
+  }
+  return "";
+}
 
 export function defaults(): Settings {
   const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? String(DEFAULT_AFFILIATE_BPS));
@@ -39,11 +51,11 @@ export function defaults(): Settings {
     thorNet: "mainnet",
     solanaRpc: "https://api.mainnet-beta.solana.com",
     moneroLws: "",
-    moneroNode: "",
+    moneroNode: import.meta.env.VITE_MONERO_NODE ?? DEFAULT_MONERO_MAINNET_NODE,
     affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? DEFAULT_AFFILIATE_THORNAME,
     affiliateBps: Number.isInteger(bps) && bps >= 0 && bps <= 1000 ? bps : 0,
-    memolessRelay: import.meta.env.VITE_MEMOLESS_RELAY_URL ?? "",
-    otcBoard: import.meta.env.VITE_OTC_BOARD_URL ?? "",
+    memolessRelay: import.meta.env.VITE_MEMOLESS_RELAY_URL ?? DEFAULT_MEMOLESS_RELAY_URL,
+    otcBoard: defaultOtcBoard(),
   };
 }
 

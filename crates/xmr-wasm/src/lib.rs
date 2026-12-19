@@ -294,6 +294,13 @@ pub fn piconeros_to_thor_1e8(piconeros: &str) -> Result<String, JsError> {
     Ok(thorchain_router::units::piconeros_to_thor_1e8(u64s(piconeros, "piconeros")?).to_string())
 }
 
+/// SOL → any THORChain L1 asset unsigned Transfer + SPL Memo transaction (JSON with `transaction_base64`).
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = buildSolInboundSwapTx)]
+pub fn build_sol_inbound_swap_tx(payer: &str, lamports: &str, recent_blockhash: &str, expected_to_asset: &str, expected_destination: &str, quote_body: &str, inbound_body: &str, now_unix: f64) -> Result<String, JsError> {
+    js(thor::build_sol_inbound_swap_tx(payer, u64s(lamports, "lamports")?, recent_blockhash, expected_to_asset, expected_destination, quote_body, inbound_body, now_unix as i64))
+}
+
 /// SOL → XMR unsigned Transfer + SPL Memo transaction (JSON with `transaction_base64`).
 #[wasm_bindgen(js_name = buildSolToXmrTx)]
 pub fn build_sol_to_xmr_tx(payer: &str, lamports: &str, recent_blockhash: &str, xmr_destination: &str, quote_body: &str, inbound_body: &str, now_unix: f64) -> Result<String, JsError> {
