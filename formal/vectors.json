@@ -1,0 +1,1334 @@
+{"spec": "formal/XmrPtlc/Spec.lean",
+ "scenarios":
+ [{"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 150,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 160,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": false, "code": 3},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 200,
+     "ix": {"signer": 2, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 200,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 210,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1500,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1500,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1600,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1600,
+     "ix": {"signer": 1, "secret": "0", "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 9},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1600,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "7237006811900152337429975575388673142091684249503364395014296617186688818879",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 9},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1600,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "7237005577332262213973186563042994240857116359379907606001950938285454250989",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 9},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1600,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 10},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2499,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 3,
+       "revealed":
+       "1234567890123456789012345678901234567890123456789012345678901234567890",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 2600,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 3,
+       "revealed":
+       "1234567890123456789012345678901234567890123456789012345678901234567890",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 2600,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 3,
+       "revealed":
+       "1234567890123456789012345678901234567890123456789012345678901234567890",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 2600,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 3,
+       "revealed":
+       "1234567890123456789012345678901234567890123456789012345678901234567890",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 2700,
+     "ix": {"signer": 2, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}},
+    {"slot": 2800,
+     "ix": {"signer": 2, "op": "close_escrow"},
+     "expect": {"ok": false, "code": 14},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}},
+    {"slot": 2800,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 14},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}}],
+   "name": "happy_claim",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 999,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": false, "code": 3},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1000,
+     "ix": {"signer": 1, "op": "lock_cancel"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1000,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1001,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1001,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1002,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 10},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1002,
+     "ix": {"signer": 2, "secret": "0", "op": "execute_refund"},
+     "expect": {"ok": false, "code": 9},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1002,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "7237006564986583312738618672919537451844770680478673038111827481496441905310",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 9},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1003,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 1004,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 1005,
+     "ix": {"signer": 2, "op": "close_escrow"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 1006,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19997494400, "balA": 5002505600}}],
+   "name": "refund_two_step",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 500,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2499,
+     "ix": {"signer": 2, "op": "expire_claim_lock"},
+     "expect": {"ok": false, "code": 3},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2500,
+     "ix": {"signer": 1, "op": "expire_claim_lock"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2500,
+     "ix": {"signer": 2, "op": "expire_claim_lock"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2600,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2600,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 2700,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19997494400, "balA": 5002505600}}],
+   "name": "alice_lock_and_vanish",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 500,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 2500,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "op": "finalize_claim"},
+     "expect": {"ok": false, "code": 4},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}}],
+   "name": "claim_window_expired",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20499,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": false, "code": 3},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 2, "op": "slash_grief"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20600,
+     "ix": {"signer": 2, "op": "close_escrow"},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20600,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 18997494400, "balA": 6002505600}}],
+   "name": "bob_passive_open_slash",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1000,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 4},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": false, "code": 4},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20501,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 18997494400, "balA": 6002505600}}],
+   "name": "bob_open_never_cancels",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 1000,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 4},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20501,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20502,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 18997494400, "balA": 6002505600}}],
+   "name": "cancel_locked_ransom",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 900,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 5, "revealed": null, "bal": 2505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 20501,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 18997494400, "balA": 6002505600}}],
+   "name": "claim_locked_slash",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20499,
+     "ix": {"signer": 2, "op": "lock_cancel"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 2, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 20499,
+     "ix":
+     {"signer": 2,
+      "secret":
+      "987654321098765432109876543210987654321098765432109876543210987654321",
+      "op": "execute_refund"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "slash_grief"},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 4,
+       "revealed":
+       "987654321098765432109876543210987654321098765432109876543210987654321",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 19997494400,
+      "balA": 5000000000}},
+    {"slot": 20500,
+     "ix": {"signer": 1, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19997494400, "balA": 5002505600}}],
+   "name": "late_refund_boundary",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "7237005577332262213973186563042994240857116359379907606001950938285454250988"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 200,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 1, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 300,
+     "ix":
+     {"signer": 1,
+      "secret":
+      "7237005577332262213973186563042994240857116359379907606001950938285454250988",
+      "op": "finalize_claim"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 3,
+       "revealed":
+       "7237005577332262213973186563042994240857116359379907606001950938285454250988",
+       "bal": 2505600,
+       "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 6000000000}},
+    {"slot": 400,
+     "ix": {"signer": 2, "op": "close_escrow"},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 19000000000, "balA": 6000000000}}],
+   "name": "max_canonical_secret",
+   "balB": 20000000000,
+   "balA": 5000000000},
+  {"steps":
+   [{"slot": 50,
+     "ix": {"signer": 1, "op": "lock_claim"},
+     "expect": {"ok": false, "code": 14},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 1,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 1},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 2},
+     "expect": {"ok": false, "code": 7},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 0,
+      "alice": 1},
+     "expect": {"ok": false, "code": 6},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 1000,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 5},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20499,
+      "t1r": 2499,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 5},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20499,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 5},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 999,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 5},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa": {"kind": "sub", "k": "0"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"ord": 2,
+       "kind": "torsion",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"ord": 4,
+       "kind": "torsion",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"ord": 8,
+       "kind": "torsion",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"ord": 8,
+       "kind": "torsion",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa": {"ord": 8, "kind": "torsion", "k": "0"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb": {"kind": "offCurve"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 8},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 12},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "7237004342764372090516397550697315339622548469256450816989605259384219683099"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 12},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 19998000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 11},
+     "after":
+     {"ext": 0, "escrow": null, "balB": 20000000000, "balA": 5000000000}},
+    {"slot": 100,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": true},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}},
+    {"slot": 101,
+     "ix":
+     {"t2": 20500,
+      "t1r": 2500,
+      "t1c": 1000,
+      "signer": 2,
+      "sb":
+      {"kind": "sub",
+       "k":
+       "987654321098765432109876543210987654321098765432109876543210987654321"},
+      "sa":
+      {"kind": "sub",
+       "k":
+       "1234567890123456789012345678901234567890123456789012345678901234567890"},
+      "op": "init",
+      "amount": 1000000000,
+      "alice": 1},
+     "expect": {"ok": false, "code": 2},
+     "after":
+     {"ext": 0,
+      "escrow":
+      {"state": 0, "revealed": null, "bal": 1002505600, "amount": 1000000000},
+      "balB": 18997494400,
+      "balA": 5000000000}}],
+   "name": "init_validation",
+   "balB": 20000000000,
+   "balA": 5000000000}],
+ "rent": 2505600,
+ "parties": {"mallory": 3, "bob": 2, "alice": 1},
+ "L":
+ "7237005577332262213973186563042994240857116359379907606001950938285454250989"}
