@@ -18,11 +18,13 @@ const origin = (u) => {
   return x.origin;
 };
 const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map(origin);
-const thor = list("CSP_THORNODE", "https://thornode.ninerealms.com,https://gateway.liquify.com,https://stagenet-thornode.ninerealms.com").map(origin);
+const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
 const monero = list("CSP_MONERO", "").map(origin);
 const services = list("CSP_SERVICES", "").map(origin);
 const overlap = monero.filter((m) => solana.some((s) => new URL(s).host === new URL(m).host));
 if (overlap.length) throw new Error(`Monero origins must not share a host with Solana RPC: ${overlap.join(", ")}`);
+const thorSolOverlap = thor.filter((t) => monero.some((m) => new URL(m).host === new URL(t).host));
+if (thorSolOverlap.length) throw new Error(`Monero origins must not share a host with THORNode: ${thorSolOverlap.join(", ")}`);
 
 // Turnstile (relay anti-abuse) is the only third-party origin, and only when opted in.
 const turnstile = process.env.CSP_TURNSTILE === "1" ? " https://challenges.cloudflare.com" : "";

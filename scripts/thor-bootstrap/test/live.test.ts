@@ -16,7 +16,7 @@ const log: string[] = [];
 const t = () => new Thornode({ bases: parseBases(undefined), log: (m) => log.push(m) });
 
 describe.skipIf(!LIVE)("LIVE read-only dry-runs", () => {
-  it("default base list survives ninerealms NXDOMAIN", async () => {
+  it("default base list reaches Liquify primary", async () => {
     const n = t();
     const inb = await n.inboundAddresses();
     expect(inb.find((x) => x.chain === "SOL")).toBeTruthy();

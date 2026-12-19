@@ -18,20 +18,29 @@ export interface Settings {
 }
 
 export const THORNODE: Record<ThorNet, string[]> = {
-  mainnet: ["https://thornode.ninerealms.com", "https://gateway.liquify.com/chain/thorchain_api"],
-  stagenet: ["https://stagenet-thornode.ninerealms.com"],
+  mainnet: [
+    "https://gateway.liquify.com/chain/thorchain_api",
+    "https://rest.cosmos.directory/thorchain",
+  ],
+  stagenet: [],
 };
+
+/** Verified public HTTPS + CORS Monero Stagenet node for quick live send tests without a local monerod. */
+export const MONERO_STAGENET_NODE_PRESET = "https://stagenet.xmr.kernal.eu:38089";
+
+export const DEFAULT_AFFILIATE_THORNAME = "neat";
+export const DEFAULT_AFFILIATE_BPS = 30;
 
 const KEY = "xmr-sol-settings-v1";
 
 export function defaults(): Settings {
-  const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? "30");
+  const bps = Number(import.meta.env.VITE_AFFILIATE_BPS ?? String(DEFAULT_AFFILIATE_BPS));
   return {
     thorNet: "mainnet",
     solanaRpc: "https://api.mainnet-beta.solana.com",
     moneroLws: "",
     moneroNode: "",
-    affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? "",
+    affiliate: import.meta.env.VITE_AFFILIATE_THORNAME ?? DEFAULT_AFFILIATE_THORNAME,
     affiliateBps: Number.isInteger(bps) && bps >= 0 && bps <= 1000 ? bps : 0,
     memolessRelay: import.meta.env.VITE_MEMOLESS_RELAY_URL ?? "",
     otcBoard: import.meta.env.VITE_OTC_BOARD_URL ?? "",

@@ -36,8 +36,9 @@ dev-dependency only.
 # Live probe (read-only GETs, 2026-12-19)
 
 - `https://thornode.ninerealms.com` and `https://stagenet-thornode.ninerealms.com`: **DNS
-  NXDOMAIN** (the hosts no longer resolve; `ninerealms.com` itself does). Mainnet data was
-  fetched from the configured fallback `https://gateway.liquify.com/chain/thorchain_api`.
+  NXDOMAIN** (the hosts no longer resolve; `ninerealms.com` itself does). Mainnet uses
+  `https://gateway.liquify.com/chain/thorchain_api` as primary with
+  `https://rest.cosmos.directory/thorchain` as verified secondary fallback (both 200 with CORS `*`).
   No reachable public stagenet THORNode was found (liquify stagenet path variants return 403).
 - Mainnet `/thorchain/pools`: 45 pools, **no `XMR.XMR` pool**; `SOL.SOL` is `Available`.
 - Mainnet `/thorchain/inbound_addresses`: **no `XMR` chain**; `SOL` present, not halted,

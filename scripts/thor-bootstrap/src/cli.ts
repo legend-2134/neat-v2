@@ -39,7 +39,7 @@ Commands:
 
 Global options:
   --thornode <URL[,URL...]>   THORNode API base(s), tried in order (env THORNODE_API).
-                              Default: https://thornode.ninerealms.com,https://gateway.liquify.com/chain/thorchain_api
+                              Default: https://gateway.liquify.com/chain/thorchain_api,https://rest.cosmos.directory/thorchain
   --secrets-dir <ABS PATH>    Secrets dir (env THOR_BOOTSTRAP_SECRETS_DIR). Default ~/.config/xmr-sol-ptlc/secrets
 `;
 

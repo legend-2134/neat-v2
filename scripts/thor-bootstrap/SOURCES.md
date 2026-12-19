@@ -101,7 +101,7 @@ So the memo is `~:NAME:CHAIN:ADDRESS:?OWNER:?PREFERRED_ASSET:?EXPIRE:?PREFERRED_
 - `POST /cosmos/tx/v1beta1/txs` takes `{tx_bytes, mode:"BROADCAST_MODE_SYNC"}`. `GET /cosmos/tx/v1beta1/txs/{hash}` is used for inclusion. This path is used only with `--execute`, and was **not exercised** while building the tool.
 - Base URLs:
   - `thornode.ninerealms.com` and `rpc.ninerealms.com`: NXDOMAIN on 2026-12-19.
-  - `https://gateway.liquify.com/chain/thorchain_api`: answers.
+  - `https://gateway.liquify.com/chain/thorchain_api` (primary) and `https://rest.cosmos.directory/thorchain` (verified fallback): both answer 200.
   - The fallback list treats DNS and transport errors, 5xx and 429 as "try next base".
 
 ## Library note

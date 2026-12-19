@@ -32,7 +32,7 @@ fn report(name: &str, c: &ThorClient<UreqTransport, SystemClock>) -> Result<(), 
 #[ignore = "network"]
 fn live_mainnet_probe() {
     let c = mainnet_client();
-    report("mainnet", &c).expect("mainnet probe (falls back to liquify)");
+    report("mainnet", &c).expect("mainnet probe (liquify primary)");
     let sol = c.fresh_inbound("SOL").expect("SOL inbound");
     assert!(sol.address.is_some());
     // Quote for SOL -> XMR documents the live state (errors while there is no XMR pool).

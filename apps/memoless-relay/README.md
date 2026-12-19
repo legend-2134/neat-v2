@@ -9,4 +9,4 @@ RUNE whenever THORChain's XMR chain is unavailable.
 npm ci && npx tsc --noEmit && npx vitest run
 # deploy (not done): npx wrangler secret put RELAY_MNEMONIC; npx wrangler secret put TURNSTILE_SECRET; npx wrangler deploy
 ```
-Env: `AFFILIATE_THORNAME`, `AFFILIATE_BPS` (30), `MEMOLESS_DEPOSIT_RUNE_1E8` (0), `MAX_DAILY_RUNE`, `CORS_ALLOWED_ORIGINS`, `THORNODE_BASES`.
+Env: `AFFILIATE_THORNAME` (`neat`), `AFFILIATE_BPS` (`30`), `MEMOLESS_DEPOSIT_RUNE_1E8` (`0`), `MAX_DAILY_RUNE_1E8`, `CORS_ALLOWED_ORIGINS`, `THORNODE_API_BASES` (Liquify primary, `rest.cosmos.directory/thorchain` fallback).

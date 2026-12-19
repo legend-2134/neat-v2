@@ -11,7 +11,10 @@ describe("config", () => {
     expect(c.rateLimitMax).toBe(5);
     expect(c.rateLimitWindowMs).toBe(600_000);
     expect(c.devBypassToken).toBeNull();
-    expect(loadConfig({ ...BASE_ENV, THORNODE_API_BASES: undefined }).thornodeBases).toEqual(["https://gateway.liquify.com/chain/thorchain_api"]);
+    expect(loadConfig({ ...BASE_ENV, THORNODE_API_BASES: undefined }).thornodeBases).toEqual([
+      "https://gateway.liquify.com/chain/thorchain_api",
+      "https://rest.cosmos.directory/thorchain",
+    ]);
   });
 
   it("refuses to start without our affiliate THORName/bps, mnemonic, Turnstile secret or CORS list", () => {

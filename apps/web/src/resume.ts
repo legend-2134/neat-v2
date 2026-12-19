@@ -73,7 +73,7 @@ export interface ResumeDeps extends TakerCore {
   /** `vault.journalUpdate(swapId, patch)` + persist the sealed blob; synchronous, before each broadcast. */
   journalUpdate(swapId: string, patch: Record<string, unknown>): void;
   /** `refundSweep` (xmr-send.ts) wired to the signer worker, the user's monerod and the current journal blob. */
-  refundSweep(req: SweepRequest): Promise<{ tx_hash: string }>;
+  refundSweep(req: SweepRequest): Promise<{ tx_hash: string; alreadySpentOnChain?: boolean }>;
   /** Needed only for `continue_or_abort` → continue. */
   lockXmr?: TakerDeps["lockXmr"];
 }
@@ -81,9 +81,10 @@ export interface ResumeDeps extends TakerCore {
 export interface ResumeOutcome { swapId: string; action: ResumeAction; note: string; result?: TakerResult; sigs: string[]; xmrSweepTx?: string }
 
 const STATE_NAMES = ["Open", "ClaimLocked", "CancelLocked", "Claimed", "Refunded", "Slashed"];
-// "sweep_signed" is NOT final: the broadcast may not have happened. Re-sweeping is safe (same key
-// image: a second broadcast is rejected as a double spend, surfaced as an error).
-const SWEPT_STEPS = new Set(["sweep_sent", "close_sent", "closed"]);
+// "sweep_signed" is NOT final: the broadcast may not have happened. Re-sweeping is safe:
+// same key image, so if a prior broadcast already landed on-chain, the duplicate is rejected as
+// a double spend, `refundSweep` confirms `is_key_image_spent` == 1, and resume proceeds to close.
+const SWEPT_STEPS = new Set(["sweep_sent", "sweep_recovered", "close_sent", "closed"]);
 
 /** Pending Alice-side ptlc entries from the journal's pending list. */
 export function resumableSwaps(pending: unknown[]): PendingPtlc[] {
@@ -223,12 +224,19 @@ export async function executeResume(
       } else if (!e.has_revealed_secret) {
         throw new TakerAbort("lock_xmr", "no_secret", "escrow closed and s_b was never journaled", true);
       }
+      const priorSweepHash = e.sweep_tx_hash;
       const swept = await deps.refundSweep({
         swapId: id, sB, lockTxHash: e.xmr_lock_tx_hash, lockOutput: e.lock_output,
         onSigned: (h) => rec("Broadcast", "sweep_signed", { sweep_tx_hash: h }),
       });
-      out.xmrSweepTx = swept.tx_hash;
-      rec("Broadcast", "sweep_sent");
+      if (swept.alreadySpentOnChain) {
+        out.xmrSweepTx = priorSweepHash || swept.tx_hash;
+        out.note = "XMR sweep key image already spent on-chain; closing escrow";
+        rec("Broadcast", "sweep_recovered", priorSweepHash ? { sweep_tx_hash: priorSweepHash } : {});
+      } else {
+        out.xmrSweepTx = swept.tx_hash;
+        rec("Broadcast", "sweep_sent");
+      }
       if (acct && acct.lamports > 0) out.sigs.push(await closeEscrow(deps, c, e, rec));
       else rec("Settled", "settled");
       return out;

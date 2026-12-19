@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { locateLockOutput, refundSweep, selectInputs, sendXmr, type MoneroIo, type SignerPort } from "../xmr-send";
+import { isKeyImageSpentOnChain, locateLockOutput, refundSweep, selectInputs, sendXmr, type MoneroIo, type SignerPort } from "../xmr-send";
 
 const out = (amount: string, gi: number) => ({
   amount, public_key: "aa".repeat(32), index: 0, global_index: gi, rct: "bb".repeat(40), tx_pub_key: "cc".repeat(32), height: 100,
@@ -90,5 +90,42 @@ describe("lock journaling hook + refund sweep orchestration", () => {
     await expect(refundSweep({ ...args, signer })).rejects.toThrow("double spend");
     expect(f.calls.filter((c) => c === "/get_outs")).toHaveLength(1);
     await expect(refundSweep({ ...args, signer: f.signer })).rejects.toThrow(/no ptlc_refund_sweep/);
+  });
+
+  it("double-spend sweep rejection queries is_key_image_spent: recovers only when spent on-chain (status 1)", async () => {
+    const ki = "ef".repeat(32);
+    const make = (spentResp: string, broadcastBody = JSON.stringify({ status: "Failed", double_spend: true, reason: "double spend" })) => {
+      const bodies: Array<{ path: string; body: string }> = [];
+      const f = fakes((p) => {
+        if (p === "/get_transactions") return txs({ in_pool: false, block_height: 10, output_indices: [42] });
+        if (p === "/send_raw_transaction") return broadcastBody;
+        if (p === "/is_key_image_spent") return spentResp;
+        return "{}";
+      });
+      const io: MoneroIo = { ...f.io, node: async (p, b) => { bodies.push({ path: p, body: b }); return f.io.node(p, b); } };
+      const signer: SignerPort = { ...f.signer, sweep: async () => JSON.stringify({ tx_hex: "00", tx_hash: "22".repeat(32), key_images: [ki], fee: "1", weight: 1, change: "0" }) };
+      return { io, signer, bodies, calls: f.calls };
+    };
+    const base = { swapId: "ab".repeat(32), network: "mainnet" as const, sealedHex: "x", pin: "123456", journalHex: "j", sB: "", lockTxHash: "ee".repeat(32), lockOutput: lockOut };
+
+    // status 1 = SPENT_IN_BLOCKCHAIN -> recovered
+    const ok = make(JSON.stringify({ status: "OK", untrusted: false, spent_status: [1] }));
+    const res = await refundSweep({ ...base, io: ok.io, signer: ok.signer });
+    expect(res.alreadySpentOnChain).toBe(true);
+    expect(ok.calls.filter((c) => c === "/get_outs")).toHaveLength(1);
+    expect(ok.calls.filter((c) => c === "/is_key_image_spent")).toHaveLength(1);
+    expect(JSON.parse(ok.bodies.find((b) => b.path === "/is_key_image_spent")!.body)).toEqual({ key_images: [ki] });
+
+    // status 0 (unspent), status 2 (mempool only), untrusted, or failed status -> fail closed
+    for (const bad of [
+      JSON.stringify({ status: "OK", untrusted: false, spent_status: [0] }),
+      JSON.stringify({ status: "OK", untrusted: false, spent_status: [2] }),
+      JSON.stringify({ status: "OK", untrusted: true, spent_status: [1] }),
+      JSON.stringify({ status: "Failed", spent_status: [1] }),
+    ]) {
+      const m = make(bad);
+      await expect(refundSweep({ ...base, io: m.io, signer: m.signer })).rejects.toThrow();
+    }
+    await expect(isKeyImageSpentOnChain(ok.io, "badhex")).rejects.toThrow(/malformed/);
   });
 });

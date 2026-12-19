@@ -9,5 +9,5 @@ npm run wasm && npm run signer-wasm   # build the two wasm modules (needs wasm-b
 npm run typecheck && npx vitest run
 npm run build                         # also generates strict CSP headers (see scripts/headers.mjs for CSP_* env vars)
 ```
-Config: `VITE_AFFILIATE_THORNAME`, `VITE_AFFILIATE_BPS` (default 30), `VITE_MEMOLESS_RELAY_URL`, `VITE_OTC_BOARD_URL`,
+Config: `VITE_AFFILIATE_THORNAME` (default `neat`), `VITE_AFFILIATE_BPS` (default `30`), `VITE_MEMOLESS_RELAY_URL`, `VITE_OTC_BOARD_URL`,
 `VITE_XMR_PTLC_PROGRAM_ID`, `VITE_TURNSTILE_SITEKEY`.

@@ -2,7 +2,7 @@ import init, * as wasm from "./wasm/xmr_wasm.js";
 import { formatUnits, format1e8, parseUnits, SOL_DECIMALS, XMR_DECIMALS } from "./amounts";
 import { base58Encode, base64ToBytes } from "./base58";
 import * as settingsMod from "./settings";
-import { THORNODE, type Settings } from "./settings";
+import { MONERO_STAGENET_NODE_PRESET, THORNODE, type Settings } from "./settings";
 import { balanceLamports, getAccountInfo, getSlot, latestBlockhash, sendTransaction, signatureStatus } from "./solana-rpc";
 import {
   OtcBoard, preferOtc, rankFills, runTaker, TAKER_STEPS, TakerAbort, verifiedOffers, DEFAULT_TAKER_CONFIG,
@@ -653,6 +653,10 @@ function bindSettings() {
     if (!err) { settings = next; settingsMod.save(settings); void refreshReceived(); }
   };
   for (const id of ["s-rpc", "s-lws", "s-node", "s-relay", "s-otc"]) $(id).addEventListener("change", apply);
+  $("s-node-stagenet").onclick = () => {
+    $<HTMLInputElement>("s-node").value = MONERO_STAGENET_NODE_PRESET;
+    apply();
+  };
   $("net").onclick = () => {
     settings = { ...settings, thorNet: settings.thorNet === "mainnet" ? "stagenet" : "mainnet" };
     settingsMod.save(settings);

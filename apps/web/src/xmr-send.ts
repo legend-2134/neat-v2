@@ -26,6 +26,11 @@ export interface OutputPublic { tx_pubkey: string; index_in_tx: string; one_time
 
 export interface SignedTx { tx_hex: string; tx_hash: string; key_images: string[]; fee: string; weight: number; change: string; payment_output?: OutputPublic }
 
+export interface RefundSweepResult extends SignedTx {
+  /** True when broadcast rejected as double spend and `is_key_image_spent` confirmed on-chain spend (status 1). */
+  alreadySpentOnChain?: boolean;
+}
+
 interface LwsOut { amount: string; public_key: string; index: number; global_index: number; rct: string; tx_pub_key: string; height: number; view_tag?: string }
 
 /** Greedy largest-first selection covering `amount` plus a fee margin. */
@@ -81,10 +86,45 @@ export async function sendXmr(opts: {
   return signed;
 }
 
-async function broadcast(io: MoneroIo, signed: SignedTx, step: (s: string) => void): Promise<void> {
+interface SendRawResponse {
+  status?: string;
+  double_spend?: boolean;
+  double_spend_seen?: boolean;
+  not_relayed?: boolean;
+  reason?: string;
+}
+
+function isDoubleSpendRejection(sent: SendRawResponse): boolean {
+  return Boolean(sent.double_spend || sent.double_spend_seen || /double[\s_-]?spend/i.test(sent.reason ?? ""));
+}
+
+async function postRawTx(io: MoneroIo, signed: SignedTx, step: (s: string) => void): Promise<SendRawResponse> {
   step("Broadcasting to your Monero node…");
-  const sent = JSON.parse(await io.node("/send_raw_transaction", JSON.stringify({ tx_as_hex: signed.tx_hex, do_not_relay: false })));
-  if (sent.status !== "OK" || sent.double_spend_seen || sent.not_relayed) throw new Error(`node rejected tx: ${sent.reason || sent.status}`);
+  return JSON.parse(await io.node("/send_raw_transaction", JSON.stringify({ tx_as_hex: signed.tx_hex, do_not_relay: false }))) as SendRawResponse;
+}
+
+async function broadcast(io: MoneroIo, signed: SignedTx, step: (s: string) => void): Promise<void> {
+  const sent = await postRawTx(io, signed, step);
+  if (sent.status !== "OK" || sent.double_spend || sent.double_spend_seen || sent.not_relayed) {
+    throw new Error(`node rejected tx: ${sent.reason || sent.status}`);
+  }
+}
+
+/**
+ * Queries `/is_key_image_spent` on the user's monerod. Returns `true` ONLY when the key image is
+ * confirmed spent on-chain (`spent_status[0] === 1`, i.e. `SPENT_IN_BLOCKCHAIN`; `0` = unspent,
+ * `2` = mempool only). Fails closed on untrusted or malformed responses.
+ */
+export async function isKeyImageSpentOnChain(io: MoneroIo, keyImage: string): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/i.test(keyImage)) throw new Error("sweep key image is malformed");
+  const r = JSON.parse(await io.node("/is_key_image_spent", JSON.stringify({ key_images: [keyImage] })));
+  if (r.status !== "OK" || r.untrusted === true) {
+    throw new Error(`node: is_key_image_spent status ${r.status}${r.untrusted ? " (untrusted)" : ""}`);
+  }
+  if (!Array.isArray(r.spent_status) || r.spent_status.length !== 1 || typeof r.spent_status[0] !== "number") {
+    throw new Error("node: is_key_image_spent returned malformed spent_status");
+  }
+  return r.spent_status[0] === 1;
 }
 
 /** The XMR lock output as journaled (`lock_output`), plus where it landed on chain. */
@@ -119,7 +159,7 @@ export async function refundSweep(opts: {
   sB: string;
   lockTxHash: string; lockOutput: LockOutputRecord;
   io: MoneroIo; signer: SignerPort; feePriority?: number; onStep?: (s: string) => void; onSigned?: (signed: SignedTx) => void;
-}): Promise<SignedTx> {
+}): Promise<RefundSweepResult> {
   const step = opts.onStep ?? (() => {});
   if (!opts.signer.sweep) throw new Error("this signer build has no ptlc_refund_sweep");
   step("Locating the XMR lock output on your node…");
@@ -143,7 +183,18 @@ export async function refundSweep(opts: {
     get_outs_response: getOuts, fee_estimate: feeResp, sealed_hex: opts.sealedHex, pin: opts.pin, journal_hex: opts.journalHex, intent_json: JSON.stringify(intent),
   }));
   opts.onSigned?.(signed);
-  await broadcast(opts.io, signed, step);
+  const sent = await postRawTx(opts.io, signed, step);
+  if (sent.status !== "OK" || sent.double_spend || sent.double_spend_seen || sent.not_relayed) {
+    if (isDoubleSpendRejection(sent) && signed.key_images.length === 1 && /^[0-9a-f]{64}$/i.test(signed.key_images[0])) {
+      step("Sweep rejected as double spend; checking is_key_image_spent on your node…");
+      if (await isKeyImageSpentOnChain(opts.io, signed.key_images[0])) {
+        step("Key image is already spent on-chain; XMR refund sweep already landed.");
+        return { ...signed, alreadySpentOnChain: true };
+      }
+      throw new Error(`node rejected tx: ${sent.reason || sent.status} (key image not yet spent on-chain)`);
+    }
+    throw new Error(`node rejected tx: ${sent.reason || sent.status}`);
+  }
   return signed;
 }
 

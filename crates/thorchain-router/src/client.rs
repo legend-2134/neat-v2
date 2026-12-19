@@ -10,8 +10,8 @@ use crate::quote::QuoteSwapParams;
 use crate::transport::{Clock, HttpResponse, RateLimiter, Transport};
 use crate::types::*;
 
-pub const MAINNET_NINEREALMS: &str = "https://thornode.ninerealms.com";
 pub const MAINNET_LIQUIFY: &str = "https://gateway.liquify.com/chain/thorchain_api";
+pub const MAINNET_COSMOS_DIRECTORY: &str = "https://rest.cosmos.directory/thorchain";
 pub const STAGENET_NINEREALMS: &str = "https://stagenet-thornode.ninerealms.com";
 /// THORChain's approximate block time (`common.THORChain.ApproximateBlockMilliseconds`).
 pub const THORCHAIN_BLOCK_SECS: u64 = 6;
@@ -35,7 +35,7 @@ impl ClientConfig {
     pub fn mainnet() -> Self {
         Self {
             network: ThorNetwork::Mainnet,
-            base_urls: vec![MAINNET_NINEREALMS.into(), MAINNET_LIQUIFY.into()],
+            base_urls: vec![MAINNET_LIQUIFY.into(), MAINNET_COSMOS_DIRECTORY.into()],
             quote_min_interval_ms: 1_000,
             xmr_policy: XmrAddressPolicy::default(),
         }

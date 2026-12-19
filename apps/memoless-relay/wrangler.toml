@@ -19,10 +19,10 @@ workers_dev = false
 
 [vars]
 RELAY_MODE = "production"
-# AFFILIATE_THORNAME = ""          # REQUIRED: our THORName (set before deploy)
+AFFILIATE_THORNAME = "neat"
 AFFILIATE_BPS = "30"                        # default affiliate fee (bps, 0..1000)
 # CORS_ALLOWED_ORIGINS = ""        # REQUIRED: comma-separated https origins
-THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api"
+THORNODE_API_BASES = "https://gateway.liquify.com/chain/thorchain_api,https://rest.cosmos.directory/thorchain"
 THOR_CHAIN_ID = "thorchain-1"
 RATE_LIMIT_MAX = "5"
 RATE_LIMIT_WINDOW_SECONDS = "600"

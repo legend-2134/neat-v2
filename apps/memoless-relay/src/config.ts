@@ -4,7 +4,10 @@
 
 import { isValidThorName, MAX_AFFILIATE_BPS } from "./memo.ts";
 
-export const DEFAULT_THORNODE_BASES = ["https://gateway.liquify.com/chain/thorchain_api"];
+export const DEFAULT_THORNODE_BASES = [
+  "https://gateway.liquify.com/chain/thorchain_api",
+  "https://rest.cosmos.directory/thorchain",
+];
 
 export interface Env {
   RELAY_MODE?: string;

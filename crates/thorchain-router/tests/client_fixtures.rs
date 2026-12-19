@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use thorchain_router::client::{paths, MAINNET_LIQUIFY, MAINNET_NINEREALMS};
+use thorchain_router::client::{paths, MAINNET_COSMOS_DIRECTORY, MAINNET_LIQUIFY};
 use thorchain_router::transport::mock::{ManualClock, MockTransport};
 use thorchain_router::{ClientConfig, Error, HttpResponse, PoolStatus, QuoteSwapParams, ThorClient};
 
@@ -152,14 +152,14 @@ fn quote_rate_limit_one_per_second() {
 #[test]
 fn falls_back_on_transport_error_5xx_and_429() {
     let t = MockTransport::new()
-        .route_err(MAINNET_NINEREALMS, "dns error: Could not resolve host: thornode.ninerealms.com")
-        .route_json(&format!("{MAINNET_LIQUIFY}/thorchain/inbound_addresses"), INBOUND);
+        .route_err(MAINNET_LIQUIFY, "connection reset by peer")
+        .route_json(&format!("{MAINNET_COSMOS_DIRECTORY}/thorchain/inbound_addresses"), INBOUND);
     let c = ThorClient::new(ClientConfig::mainnet(), t, ManualClock::at_ms(0));
     assert_eq!(c.fresh_inbound("SOL").unwrap().address.as_deref(), Some(SOL_VAULT));
     let urls: Vec<String> = c.transport().requests().into_iter().map(|r| r.url).collect();
     assert_eq!(urls, vec![
-        format!("{MAINNET_NINEREALMS}/thorchain/inbound_addresses"),
         format!("{MAINNET_LIQUIFY}/thorchain/inbound_addresses"),
+        format!("{MAINNET_COSMOS_DIRECTORY}/thorchain/inbound_addresses"),
     ]);
 
     for status in [500u16, 502, 503, 429] {

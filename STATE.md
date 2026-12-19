@@ -660,9 +660,7 @@ Solana ↔ Monero Wallet & Swap Terminal*. Rebranded user-facing strings only: w
   Continue/Abort, decision table. Signer `tests/refund_sweep.rs` (5, monero-oxide verification); xmr-core +3; xmr-wasm +2; swap-sim
   `wasm_bindings` +2 (real LiteSVM refund → reload → x = s_a + s_b, recovered one-time key·G == lock key, wasm close by Alice accepted;
   wasm slash at t2).
-* Limits: the sweep signer is faked in vitest (real crypto covered in Rust); no browser pass; maker entries are not resumed; a crash
-  between signing and broadcasting a sweep re-signs (a duplicate is rejected as a double spend and the swap stops for manual
-  attention, with no key-image-spent check).
+* Limits: the sweep signer is faked in vitest (real crypto covered in Rust); no browser pass; maker entries are not resumed.
 
 **Verification:** `./scripts/verify-all.sh` → ALL GATES GREEN, 0 warnings (xmr-core 90, signer 41, xmr-wasm 11, web 29 + smoke, …).
 
@@ -672,3 +670,38 @@ wallet with enough SOL; project-operational keys such as deploy/settle authoriti
 Quote: 0.320005 SOL total → expected **41.77252551 RUNE** to owner `thor1x94m…tqp`, fees 0.04181433 RUNE (9 bps),
 vault `7w8nPQFjvi8zZdFjfPfsfsziJfoqLjQZ11z2ZPUC4qkh` (matched fresh inbound; it rotated since the previous run),
 memo `=:r:thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp:4093707499`, expiry 2026-12-19T14:53:05Z (15 min).
+
+## Final pre-deploy pass (2026-12-19)
+
+**On-chain THORChain bootstrap (live mainnet, verified via Liquify):**
+* Bridge executed: `F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G` balance `0.192357354 SOL`.
+* THORName **`neat`** registered & live: owner `thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp` (**14.51887178 RUNE** remaining),
+  aliases `SOL` → `F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G`, `THOR` → `thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp`,
+  preferred asset `SOL.SOL`, outbound fee multiplier `50`, expire block height `44,933,377`.
+* Relay hot wallet `thor1ede6r0xgfgclygmaychkex2v3y3uq90xamtkwx` funded: **15.00000000 RUNE** (`1500000000`).
+* Live XMR gate status: `HALTXMRCHAIN=1`, `HALTSCANNERXMR=1`, `/thorchain/pool/XMR.XMR` → HTTP 400 (`pool: XMR.XMR doesn't exist`).
+
+**1. Liquify primary THORNode + verified fallback + CSP:**
+* Promoted `https://gateway.liquify.com/chain/thorchain_api` to primary and `https://rest.cosmos.directory/thorchain` as the verified
+  secondary fallback (both HTTP 200 with `Access-Control-Allow-Origin: *` across `/thorchain/*` and `/cosmos/*`; dead `ninerealms.com`
+  hosts removed from mainnet defaults) across `crates/thorchain-router`, `apps/memoless-relay`, `scripts/thor-bootstrap`, and `apps/web`.
+* Updated `apps/web/scripts/headers.mjs` (`public/_headers` + `vercel.json`): `CSP_THORNODE` defaults to
+  `https://gateway.liquify.com,https://rest.cosmos.directory`, keeping Solana RPC, THORNode, and Monero origins cleanly separated.
+
+**2. OTC refund-sweep double-spend recovery:**
+* `apps/web/src/xmr-send.ts`: added `isKeyImageSpentOnChain` (`/is_key_image_spent`, fail-closed on untrusted/malformed responses;
+  returns `true` ONLY for `spent_status[0] === 1` `SPENT_IN_BLOCKCHAIN`, refusing `0` unspent and `2` mempool-only). When `refundSweep`
+  broadcast is rejected as a double spend, it queries `/is_key_image_spent` and returns `alreadySpentOnChain: true` if spent on-chain.
+* `apps/web/src/resume.ts`: marks recovered swaps `sweep_recovered` (preserving prior `sweep_tx_hash` if present) and proceeds directly
+  to `close_escrow()` → `Settled` so escrow rent is never stranded.
+* Automated tests added in `xmr-send.test.ts` and `resume.test.ts` (full crash-after-broadcast reload → double-spend rejection →
+  `is_key_image_spent` status 1 → `close_escrow` → `Settled`, plus fail-closed check for status 2 mempool-only).
+
+**3. Locked `neat` prod configs + Monero Stagenet public node preset:**
+* `apps/web/src/settings.ts` defaults to `VITE_AFFILIATE_THORNAME=neat` and `VITE_AFFILIATE_BPS=30`; `apps/memoless-relay/wrangler.toml`
+  sets `AFFILIATE_THORNAME = "neat"`, `AFFILIATE_BPS = "30"`, and `THORNODE_API_BASES` (non-secret vars only).
+* Added built-in Monero Stagenet preset (`https://stagenet.xmr.kernal.eu:38089`) in `apps/web` Settings; live read-only check verified
+  HTTPS + `ACAO: *`, `stagenet: true`, height `2,275,528`, `untrusted: false`, `get_fee_estimate` (`fee: 20000`), `get_outs`,
+  `get_output_distribution`, and `is_key_image_spent`.
+
+**Verification:** `./scripts/verify-all.sh` → **ALL GATES GREEN, 0 failures, 0 warnings** (web 32 + 1 smoke; clippy 0 warnings).

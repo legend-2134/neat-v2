@@ -210,10 +210,16 @@ async function world(opts: Opts) {
 
   // ---- after the reload: monerod + signer fakes for the refund sweep
   const io = { calls: [] as string[], bodies: [] as string[] };
+  let sweepBroadcastHook: ((path: string, body: string) => string | undefined) | null = null;
+  let sweepAttempt = 0;
   const moneroIo: MoneroIo = {
     lws: async () => { throw new Error("no LWS needed for a sweep"); },
     node: async (path, b) => {
       io.calls.push(path); io.bodies.push(b);
+      if (sweepBroadcastHook) {
+        const overridden = sweepBroadcastHook(path, b);
+        if (overridden !== undefined) return overridden;
+      }
       if (path === "/get_transactions") return JSON.stringify({ status: "OK", untrusted: false, txs: [{ tx_hash: LOCK_TX, block_height: 3_000_123, in_pool: false, output_indices: [91_000_000, 91_000_001] }] });
       if (path === "/send_raw_transaction") { log.push("xmr:sweep_broadcast"); return JSON.stringify({ status: "OK" }); }
       return JSON.stringify({ result: { status: "OK" } });
@@ -224,7 +230,11 @@ async function world(opts: Opts) {
     requests: async () => ({ distribution: '{"method":"get_output_distribution"}', fee: '{"method":"get_fee_estimate"}' }),
     plan: async (_id, req) => { signerCalls.plans.push(req); return { get_outs_body: '{"outputs":[]}', count: 75 }; },
     sign: async () => { throw new Error("not a lock"); },
-    sweep: async (_id, a) => { signerCalls.sweeps.push(a); log.push("signer:sweep"); return JSON.stringify({ tx_hex: "00", tx_hash: "cd".repeat(32), key_images: ["ef".repeat(32)], fee: "30000000", weight: 1500, change: "399970000000" }); },
+    sweep: async (_id, a) => {
+      signerCalls.sweeps.push(a); log.push("signer:sweep");
+      const hash = (++sweepAttempt === 1 ? "cd" : "dc").repeat(32);
+      return JSON.stringify({ tx_hex: "00", tx_hash: hash, key_images: ["ef".repeat(32)], fee: "30000000", weight: 1500, change: "399970000000" });
+    },
   };
 
   /** A fresh page: unlock a new Vault from the sealed blobs and wire the resume driver to it. */
@@ -255,6 +265,7 @@ async function world(opts: Opts) {
 
   return {
     runUntilCrash, reload, cfg, chain, accounts, log, io, signerCalls, bobSecret, storage, taker,
+    setSweepNodeHook: (fn: ((path: string, body: string) => string | undefined) | null) => { sweepBroadcastHook = fn; },
     get finalizeTx() { return finalizeTx; }, get escrow() { return accounts.get(chain.escrow); },
   };
 }
@@ -381,6 +392,78 @@ describe("resume after a mid-swap browser reload (real wasm vault + journal)", (
     expect(w.signerCalls.sweeps).toEqual([]);
   });
 
+  it("refund crash-after-broadcast recovery: duplicate sweep rejected as double spend -> is_key_image_spent confirms on-chain -> close_escrow recovers rent", async () => {
+    const w = await world({ crash: "after_lock", makerCosigns: false });
+    await w.runUntilCrash();
+    const sB = w.bobSecret();
+    w.chain.slot = w.chain.t1c + 10;
+    w.escrow!.data[1] = 4;
+    w.escrow!.data.set(hexToBytes(sB), 168);
+    w.escrow!.lamports -= 1_000_000_000;
+
+    // Attempt 1: sweep is signed and broadcast to monerod, then browser crashes BEFORE sweep_sent / close_escrow.
+    w.setSweepNodeHook((path) => {
+      if (path === "/send_raw_transaction") {
+        w.log.push("xmr:sweep_broadcast_then_crash");
+        throw new Error("simulated crash right after monerod accepted broadcast");
+      }
+      return undefined;
+    });
+    const first = w.reload();
+    const [e1] = resumableSwaps(JSON.parse(first.v.journalPending()));
+    await expect(driveResume(first.deps, w.cfg, e1.swap_id)).rejects.toThrow(/simulated crash/);
+    first.v.free();
+    expect(w.escrow).toBeDefined(); // escrow rent still locked on-chain!
+
+    // Attempt 2 (fresh reload): journal is stuck at sweep_signed with the first sweep tx hash.
+    // Re-signed sweep is rejected as a double spend, and monerod reports the key image spent on-chain (status 1).
+    const ki = "ef".repeat(32);
+    w.setSweepNodeHook((path) => {
+      if (path === "/send_raw_transaction") {
+        w.log.push("xmr:sweep_double_spend");
+        return JSON.stringify({ status: "Failed", double_spend: true, reason: "double spend" });
+      }
+      if (path === "/is_key_image_spent") {
+        return JSON.stringify({ status: "OK", untrusted: false, spent_status: [1] });
+      }
+      return undefined;
+    });
+    const second = w.reload();
+    const [e2] = resumableSwaps(JSON.parse(second.v.journalPending()));
+    expect(e2).toMatchObject({ step: "sweep_signed", sweep_tx_hash: "cd".repeat(32) });
+
+    const out = await driveResume(second.deps, w.cfg, e2.swap_id);
+    expect(out.map((o) => o.action)).toEqual(["sweep"]);
+    expect(out[0].xmrSweepTx).toBe("cd".repeat(32)); // preserves the original broadcast tx hash
+    expect(out[0].sigs).toHaveLength(1); // close_escrow landed
+    expect(w.io.calls).toContain("/is_key_image_spent");
+    const kiIdx = w.io.calls.lastIndexOf("/is_key_image_spent");
+    expect(JSON.parse(w.io.bodies[kiIdx])).toEqual({ key_images: [ki] });
+    expect(second.patches.map((p) => p.step)).toEqual(["refund_secret_read", "sweep_signed", "sweep_recovered", "close_sent", "closed"]);
+    expect(w.escrow).toBeUndefined(); // escrow closed, rent recovered!
+    expect(JSON.parse(second.v.journalPending())).toEqual([]);
+    second.v.free();
+
+    // Negative check: if key image is only in mempool (status 2), fail closed and do NOT close the escrow.
+    const wPool = await world({ crash: "after_lock", makerCosigns: false });
+    await wPool.runUntilCrash();
+    const sB2 = wPool.bobSecret();
+    wPool.chain.slot = wPool.chain.t1c + 10;
+    wPool.escrow!.data[1] = 4;
+    wPool.escrow!.data.set(hexToBytes(sB2), 168);
+    wPool.escrow!.lamports -= 1_000_000_000;
+    wPool.setSweepNodeHook((path) => {
+      if (path === "/send_raw_transaction") return JSON.stringify({ status: "Failed", double_spend: true, reason: "double spend" });
+      if (path === "/is_key_image_spent") return JSON.stringify({ status: "OK", untrusted: false, spent_status: [2] });
+      return undefined;
+    });
+    const rPool = wPool.reload();
+    const [ePool] = resumableSwaps(JSON.parse(rPool.v.journalPending()));
+    await expect(driveResume(rPool.deps, wPool.cfg, ePool.swap_id)).rejects.toThrow(/not yet spent on-chain/);
+    expect(wPool.escrow).toBeDefined(); // escrow NOT closed while key image is unconfirmed
+    rPool.v.free();
+  });
+
   it("slash path: past t2 with the escrow still Open -> slash_grief then close_escrow -> Settled", async () => {
     const w = await world({ crash: "after_lock", makerCosigns: false });
     await w.runUntilCrash();
@@ -456,6 +539,7 @@ describe("planResume decision table", () => {
     expect(act(entry(), esc(4), 0)).toBe("sweep");
     expect(act(entry({ step: "sweep_signed" }), esc(4), 0)).toBe("sweep"); // broadcast may not have happened
     expect(act(entry({ step: "sweep_sent" }), esc(4), 0)).toBe("close");
+    expect(act(entry({ step: "sweep_recovered" }), esc(4), 0)).toBe("close");
     expect(act(entry({ xmr_lock_tx_hash: "" }), esc(4), 0)).toBe("close");
     expect(act(entry(), esc(5), 0)).toBe("close");
     expect(act(entry(), null, 0)).toBe("settle");

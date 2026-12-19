@@ -25,8 +25,8 @@ export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 
 /** Base URL fallback list for the THORNode REST API (order matters). */
 export const DEFAULT_THORNODE_BASES = [
-  "https://thornode.ninerealms.com",
   "https://gateway.liquify.com/chain/thorchain_api",
+  "https://rest.cosmos.directory/thorchain",
 ];
 export const DEFAULT_SOLANA_RPC = "https://api.mainnet-beta.solana.com";
 
