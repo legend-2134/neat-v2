@@ -344,16 +344,21 @@ export interface PtlcSessionLike {
   announce(): string;
   handshakeMessage(counterpartyAnnounceJson: string): string;
   verify(counterpartyAnnounceJson: string, counterpartyMsgJson: string, network: string): string;
-  journalEntryStatus(pda: string, counterpartySol: string, t1c: bigint, t1r: bigint, t2: bigint, status: string): string;
+  /** Full journal entry (shares + verified counterparty added inside wasm) from public progress JSON. */
+  journalEntryProgress(progressJson: string, status: string): string;
   finalizeClaimTx(programId: string, alice: string, escrow: string, recentBlockhash: string): string;
 }
 
-export interface TakerWasm {
-  newSession(role: "alice", swapIdHex: string, alice: string, bob: string): PtlcSessionLike;
-  escrowPda(programId: string, swapIdHex: string, bob: string): string;
+/** The wasm helpers both the live taker and the resume driver use. */
+export interface TakerCoreWasm {
   decodeEscrow(dataBase64: string): string;
   verifyLockClaimPartial(txBase64: string, programId: string, alice: string, bob: string, escrow: string): string;
   verifyLockClaimSigned(txBase64: string, programId: string, alice: string, bob: string, escrow: string): string;
+}
+
+export interface TakerWasm extends TakerCoreWasm {
+  newSession(role: "alice", swapIdHex: string, alice: string, bob: string): PtlcSessionLike;
+  escrowPda(programId: string, swapIdHex: string, bob: string): string;
 }
 
 export interface TakerSolana {
@@ -365,6 +370,12 @@ export interface TakerSolana {
 }
 
 export interface XmrLockIntent { swapId: string; network: "mainnet" | "stagenet"; destination: string; amount: string }
+
+/** Public data of the XMR lock output (journal `lock_output`; what a refund sweep spends). */
+export interface LockOutputJson { tx_pubkey: string; index_in_tx: string | number; one_time_key: string; amount_xor: string; commitment: string; view_tag?: number | null }
+
+/** What the signer produced for the lock, handed over BEFORE the broadcast so it can be journaled. */
+export interface XmrLockSigned { tx_hash: string; payment_output?: LockOutputJson }
 
 export interface TakerProgress {
   swap_id: string; offer_id: string; maker: string; step: TakerStepId | "done" | "aborted";
@@ -394,31 +405,40 @@ export const DEFAULT_TAKER_CONFIG: Omit<TakerConfig, "programId" | "network"> = 
   waitMs: 20_000, pollMs: 2_000, maxPolls: 360, maxStatusPolls: 300, revealGuardSlots: 300, slotsPerConf: 300,
 };
 
-export interface TakerDeps {
+/** Dependencies shared by the live taker and the crash-recovery resume driver. */
+export interface TakerCore {
   board: BoardApi;
   signer: MsgSigner;
   verify: VerifyFn;
-  wasm: TakerWasm;
+  wasm: TakerCoreWasm;
   solana: TakerSolana;
   /** Wallet Standard `solana:signTransaction` (returns signed wire bytes). */
   signTransaction(tx: Uint8Array): Promise<Uint8Array>;
-  /** Builds, signs (zero-network worker) and broadcasts the XMR lock; resolves after the node accepted it. */
-  lockXmr(intent: XmrLockIntent): Promise<{ tx_hash: string; fee: string }>;
-  /** `vault.journalRecord(entry)` + persist the sealed blob (must complete before returning). */
-  journal(entryJson: string): void;
   /** Non-secret progress record (UI / resume hints). */
   progress(p: TakerProgress): void;
   nowUnix(): number;
   sleep(ms: number): Promise<void>;
-  randomBytes(n: number): Uint8Array;
   onStep?(step: TakerStepId, state: StepState, note: string): void;
+}
+
+export interface TakerDeps extends TakerCore {
+  wasm: TakerWasm;
+  /**
+   * Builds, signs (zero-network worker) and broadcasts the XMR lock; resolves after the node
+   * accepted it. Implementations call `onSigned` after signing and BEFORE broadcasting (it
+   * journals the tx hash + lock output synchronously).
+   */
+  lockXmr(intent: XmrLockIntent, onSigned?: (s: XmrLockSigned) => void): Promise<{ tx_hash: string; fee: string; payment_output?: LockOutputJson }>;
+  /** `vault.journalRecord(entry)` + persist the sealed blob (must complete before returning). */
+  journal(entryJson: string): void;
+  randomBytes(n: number): Uint8Array;
 }
 
 export interface TakerInput { offer: OfferView; solLamports: bigint }
 
 export interface TakerResult { swapId: string; escrow: string; xmrTxHash: string; lockClaimSig: string; finalizeSig: string }
 
-interface EscrowJson {
+export interface EscrowJson {
   version: number; state: number; state_name: string; bump: number; swap_id: string; alice: string; bob: string;
   s_a_point: string; s_b_point: string; revealed_secret: string; amount: string;
   t1_cancel_start: string; t1_claim_reveal_end: string; t2_slash_start: string;
@@ -426,12 +446,60 @@ interface EscrowJson {
 
 interface EscrowInitBody { escrow_pda: string; init_tx_sig: string; amount_lamports: number; t1_cancel_start: number; t1_claim_reveal_end: number; t2_slash_start: number }
 
-const ESCROW_STATE_OPEN = 0;
-const ESCROW_STATE_CLAIM_LOCKED = 1;
+export const ESCROW_STATE = { Open: 0, ClaimLocked: 1, CancelLocked: 2, Claimed: 3, Refunded: 4, Slashed: 5 } as const;
+const ESCROW_STATE_OPEN = ESCROW_STATE.Open;
+const ESCROW_STATE_CLAIM_LOCKED = ESCROW_STATE.ClaimLocked;
+
+/**
+ * Journal `step` markers written by the taker (and the resume driver), each recorded before
+ * the broadcast it precedes: taken → escrow_verified → xmr_lock_signed → xmr_locked →
+ * claim_lock_sent → claim_locked → finalize_sent → settled (or failed).
+ */
+export type JournalRecorder = (status: "Prepared" | "Broadcast" | "Settled" | "Failed", step: string, extra?: Record<string, unknown>) => void;
 
 /** Runs the whole taker flow. Throws `TakerAbort` on any refusal. */
 export async function runTaker(deps: TakerDeps, cfg: TakerConfig, input: TakerInput): Promise<TakerResult> {
-  return new TakerRun(deps, cfg, input).run();
+  const run = new TakerRun(deps, cfg, input.offer.maker_sol_pubkey, input);
+  return run.run(() => run.flow(deps));
+}
+
+/** Everything the post-lock phases need, rebuilt from the journal after a reload. */
+export interface ResumedSwap {
+  swapId: string;
+  maker: string;
+  escrow: string;
+  t1c: bigint; t1r: bigint; t2: bigint;
+  requiredConfs: number;
+  xmrPiconeros: bigint;
+  solLamports: bigint;
+  xmrTxHash: string;
+  /** Shared Monero address (needed only for `from = "lock"`). */
+  sharedAddress?: string;
+  /** Unsigned finalize_claim (base64) from the wasm session rebuilt from the journal. */
+  finalizeClaimTx(programId: string, alice: string, escrow: string, recentBlockhash: string): string;
+  /** Journal patch (`vault.journalUpdate` + persist), synchronous, before each broadcast. */
+  record: JournalRecorder;
+}
+
+/**
+ * Crash recovery for Alice: re-enters the live flow with the same checks as `runTaker`:
+ * `from = "lock"` (escrow verified, XMR not yet sent: lock it now, then continue),
+ * `"cosign"` (after the XMR lock: wait for the maker's co-signed lock_claim, submit, wait
+ * FINALIZED, finalize) or `"finalize"` (the escrow is ClaimLocked for us).
+ */
+export async function resumeTaker(
+  deps: TakerCore & Partial<Pick<TakerDeps, "lockXmr">>, cfg: TakerConfig, swap: ResumedSwap, from: "lock" | "cosign" | "finalize",
+): Promise<TakerResult> {
+  const run = new TakerRun(deps, cfg, swap.maker, null);
+  run.restore(swap);
+  return run.run(async () => {
+    if (from === "lock") {
+      if (!deps.lockXmr || !swap.sharedAddress) throw new TakerAbort("lock_xmr", "config", "resume from the lock step needs lockXmr and the shared address");
+      await run.lockPhase({ lockXmr: deps.lockXmr }, swap.sharedAddress, swap.xmrPiconeros);
+      return run.afterLock();
+    }
+    return from === "cosign" ? run.afterLock() : run.finalizePhase();
+  });
 }
 
 class TakerRun {
@@ -442,14 +510,35 @@ class TakerRun {
   private readonly inbox = new Map<string, MessageView[]>();
   private prog: TakerProgress;
   private readonly me: string;
-  private readonly maker: string;
+  // Post-escrow state (set by the live flow or restored from the journal).
+  private escrow = "";
+  private t1c = 0n;
+  private t1r = 0n;
+  private confs = 0;
+  private xmrTxHash = "";
+  private rec: JournalRecorder = () => {};
+  private finalizeTx: (bh: string) => string = () => { throw new Error("no session"); };
 
-  constructor(private d: TakerDeps, private cfg: TakerConfig, private input: TakerInput) {
+  constructor(private d: TakerCore, private cfg: TakerConfig, private readonly maker: string, private input: TakerInput | null) {
     this.me = d.signer.address;
-    this.maker = input.offer.maker_sol_pubkey;
     this.prog = {
-      swap_id: "", offer_id: input.offer.offer_id, maker: this.maker, step: "take",
-      sol_lamports: input.solLamports.toString(), xmr_piconeros: "0", network: cfg.network, program_id: cfg.programId, updated_at: 0,
+      swap_id: "", offer_id: input?.offer.offer_id ?? "", maker: this.maker, step: "take",
+      sol_lamports: input?.solLamports.toString() ?? "0", xmr_piconeros: "0", network: cfg.network, program_id: cfg.programId, updated_at: 0,
+    };
+  }
+
+  restore(s: ResumedSwap) {
+    this.swapId = s.swapId;
+    this.escrow = s.escrow;
+    this.t1c = s.t1c; this.t1r = s.t1r;
+    this.confs = s.requiredConfs;
+    this.xmrTxHash = s.xmrTxHash;
+    this.rec = s.record;
+    this.finalizeTx = (bh) => s.finalizeClaimTx(this.cfg.programId, this.me, s.escrow, bh);
+    this.xmrLocked = s.xmrTxHash !== "";
+    this.prog = {
+      ...this.prog, swap_id: s.swapId, escrow_pda: s.escrow, sol_lamports: s.solLamports.toString(), xmr_piconeros: s.xmrPiconeros.toString(),
+      t1_cancel_start: s.t1c.toString(), t1_claim_reveal_end: s.t1r.toString(), t2_slash_start: s.t2.toString(), xmr_tx_hash: s.xmrTxHash,
     };
   }
 
@@ -474,9 +563,9 @@ class TakerRun {
     throw new TakerAbort(this.step, reason, message, xmrAtRisk);
   }
 
-  async run(): Promise<TakerResult> {
+  async run(body: () => Promise<TakerResult>): Promise<TakerResult> {
     try {
-      return await this.flow();
+      return await body();
     } catch (e) {
       const msg = (e as Error).message ?? String(e);
       // Nothing left the wallet yet: close the journal entry so it stops showing as pending.
@@ -491,30 +580,41 @@ class TakerRun {
   private xmrLocked = false;
   private markFailed: (() => void) | null = null;
 
-  private async flow(): Promise<TakerResult> {
-    const { offer, solLamports } = this.input;
+  async flow(d: TakerDeps): Promise<TakerResult> {
+    const input = this.input!;
+    const { offer, solLamports } = input;
     const { programId } = this.cfg;
 
     // ---- 1. take (offer signature + terms re-derived locally; the board is untrusted)
     this.enter("take", "verifying the maker's signed offer");
     if (offer.side !== "XMR_TO_SOL") this.abort("side", "only XMR_TO_SOL offers can be taken here (maker funds SOL)");
-    if (!(await verifyOffer(offer, this.d.verify))) this.abort("offer_signature", "offer signature does not verify for the maker");
+    if (!(await verifyOffer(offer, d.verify))) this.abort("offer_signature", "offer signature does not verify for the maker");
     if (this.maker === this.me) this.abort("self", "cannot take your own offer");
     if (solLamports < BigInt(offer.min_sol_lamports) || solLamports > BigInt(offer.max_sol_lamports)) this.abort("size", "amount outside the offer's size range");
     const xmr = xmrFor(BigInt(offer.rate_piconeros_per_sol), solLamports);
     if (xmr <= 0n || xmr > BigInt(Number.MAX_SAFE_INTEGER)) this.abort("size", "XMR amount out of range");
-    this.swapId = bytesToHex(this.d.randomBytes(32));
+    this.swapId = bytesToHex(d.randomBytes(32));
     if (!/^[0-9a-f]{64}$/.test(this.swapId)) this.abort("rng", "random swap id unavailable");
-    const escrow = this.d.wasm.escrowPda(programId, this.swapId, this.maker);
+    const escrow = d.wasm.escrowPda(programId, this.swapId, this.maker);
+    this.escrow = escrow;
     this.save({ swap_id: this.swapId, xmr_piconeros: xmr.toString(), escrow_pda: escrow });
-    const session = this.d.wasm.newSession("alice", this.swapId, this.me, this.maker);
+    const session = d.wasm.newSession("alice", this.swapId, this.me, this.maker);
+    // Public journal fields; the session adds our shares and (once verified) the counterparty.
+    const jp: Record<string, unknown> = {
+      pda: escrow, counterparty_sol: this.maker, program_id: programId, amount_piconeros: xmr.toString(),
+      amount_lamports: solLamports.toString(), required_xmr_confs: offer.required_xmr_confs,
+    };
+    this.rec = (status, step, extra = {}) => {
+      Object.assign(jp, extra);
+      d.journal(session.journalEntryProgress(JSON.stringify({ ...jp, step }), status));
+    };
+    this.finalizeTx = (bh) => session.finalizeClaimTx(programId, this.me, escrow, bh);
     // Secrets are journaled before the room even exists (nothing is broadcast yet).
-    const record = (status: string, t1c = 0n, t1r = 0n, t2 = 0n) =>
-      this.d.journal(session.journalEntryStatus(escrow, this.maker, t1c, t1r, t2, status));
-    record("Prepared");
-    this.markFailed = () => record("Failed");
-    const room = await this.d.board.take(await signTake(this.d.signer, this.swapId, offer.offer_id, solLamports, this.d.nowUnix()));
+    this.rec("Prepared", "taken");
+    this.markFailed = () => this.rec("Failed", "failed");
+    const room = await d.board.take(await signTake(d.signer, this.swapId, offer.offer_id, solLamports, d.nowUnix()));
     this.checkRoom(room, xmr);
+    this.confs = room.required_xmr_confs;
 
     // ---- 2. PoK handshake
     this.enter("handshake", "posting round 1 (S_a, V_a)");
@@ -547,36 +647,53 @@ class TakerRun {
       this.abort("escrow_mismatch", "escrow timelocks do not honour the offer's windows");
     }
     this.note("reading the escrow account from Solana");
-    const acct = await this.d.solana.getAccountInfo(escrow, "confirmed");
-    if (!acct) this.abort("escrow_mismatch", "escrow account not found on chain");
-    if (acct.owner !== programId) this.abort("escrow_mismatch", "escrow account is not owned by the xmr-ptlc program");
-    let e: EscrowJson;
-    try { e = JSON.parse(this.d.wasm.decodeEscrow(acct.dataBase64)); } catch (err) { this.abort("escrow_mismatch", `escrow does not decode: ${(err as Error).message}`); }
+    const e = await this.readEscrow("confirmed", "escrow_mismatch");
+    if (!e) this.abort("escrow_mismatch", "escrow account not found on chain");
+    const acctLamports = this.lastLamports;
     const want: [string, unknown, unknown][] = [
       ["state", e.state, ESCROW_STATE_OPEN], ["swap_id", e.swap_id, this.swapId], ["alice", e.alice, this.me], ["bob", e.bob, this.maker],
       ["s_a_point", e.s_a_point, shared.s_a_point], ["s_b_point", e.s_b_point, shared.s_b_point], ["amount", e.amount, solLamports.toString()],
       ["t1_cancel_start", e.t1_cancel_start, t1c.toString()], ["t1_claim_reveal_end", e.t1_claim_reveal_end, t1r.toString()], ["t2_slash_start", e.t2_slash_start, t2.toString()],
     ];
     for (const [k, got, exp] of want) if (got !== exp) this.abort("escrow_mismatch", `on-chain escrow ${k} is ${String(got)}, expected ${String(exp)}`);
-    if (BigInt(acct.lamports) < solLamports) this.abort("escrow_mismatch", "escrow holds less SOL than agreed");
-    const slot = BigInt(await this.d.solana.getSlot());
+    if (BigInt(acctLamports) < solLamports) this.abort("escrow_mismatch", "escrow holds less SOL than agreed");
+    const slot = BigInt(await d.solana.getSlot());
     if (t1c <= slot || t1c - slot < BigInt(room.required_xmr_confs) * BigInt(this.cfg.slotsPerConf)) {
       this.abort("escrow_timing", `t1_cancel_start (${t1c}) leaves too little time for ${room.required_xmr_confs} XMR confirmations (slot ${slot})`);
     }
+    this.t1c = t1c; this.t1r = t1r;
     this.save({ t1_cancel_start: t1c.toString(), t1_claim_reveal_end: t1r.toString(), t2_slash_start: t2.toString() });
-    record("Prepared", t1c, t1r, t2);
+    this.rec("Prepared", "escrow_verified", { t1_cancel_start: t1c.toString(), t1_claim_reveal_end: t1r.toString(), t2_slash_start: t2.toString() });
 
     // ---- 4. lock XMR (journal before broadcast; exact piconeros from the room)
-    this.enter("lock_xmr", `sending exactly ${xmr} piconero to ${shared.address}`);
+    await this.lockPhase(d, shared.address, xmr);
+    return this.afterLock();
+  }
+
+  /** Step 4, shared with the resume driver's "continue" action. */
+  async lockPhase(d: Pick<TakerDeps, "lockXmr">, sharedAddress: string, xmr: bigint): Promise<void> {
+    this.enter("lock_xmr", `sending exactly ${xmr} piconero to ${sharedAddress}`);
     this.xmrLocked = true; // from here an abort may leave XMR in the shared address
-    const lock = await this.d.lockXmr({ swapId: this.swapId, network: this.cfg.network, destination: shared.address, amount: xmr.toString() });
+    let signedJournaled = false;
+    const lock = await d.lockXmr({ swapId: this.swapId, network: this.cfg.network, destination: sharedAddress, amount: xmr.toString() }, (sg) => {
+      if (!/^[0-9a-f]{64}$/.test(sg.tx_hash)) throw new Error("signer returned a malformed tx hash");
+      this.rec("Broadcast", "xmr_lock_signed", { xmr_lock_tx_hash: sg.tx_hash, lock_output: sg.payment_output ?? null });
+      signedJournaled = true;
+    });
     if (!/^[0-9a-f]{64}$/.test(lock.tx_hash)) this.abort("xmr_lock", "signer returned a malformed tx hash", true);
-    record("Broadcast", t1c, t1r, t2);
+    this.rec("Broadcast", "xmr_locked", signedJournaled && !lock.payment_output
+      ? { xmr_lock_tx_hash: lock.tx_hash }
+      : { xmr_lock_tx_hash: lock.tx_hash, lock_output: lock.payment_output ?? null });
+    this.xmrTxHash = lock.tx_hash;
     this.save({ xmr_tx_hash: lock.tx_hash });
     await this.post(ROUND.coordination, KIND.xmrLock, `{"tx_hash":"${lock.tx_hash}","amount_piconero":${xmr.toString()}}`);
+  }
 
-    // ---- 5/6. maker co-signs lock_claim → Alice signs → submit → wait FINALIZED
-    this.enter("cosign", `waiting for ${room.required_xmr_confs} XMR confirmations and the maker's co-signature`);
+  /** Steps 5/6/7: maker co-signs lock_claim → Alice signs → submit → wait FINALIZED → finalize. */
+  async afterLock(): Promise<TakerResult> {
+    const { programId } = this.cfg;
+    const { escrow, t1c } = this;
+    this.enter("cosign", `waiting for ${this.confs} XMR confirmations and the maker's co-signature`);
     let lockClaimSig = "";
     const tried = new Set<number>();
     for (let attempt = 0; !lockClaimSig; attempt++) {
@@ -602,7 +719,7 @@ class TakerRun {
         this.abort("wallet_tx", `wallet returned a different / unsigned lock_claim: ${(err as Error).message}`, true);
       }
       if (BigInt(await this.d.solana.getSlot()) >= t1c) this.abort("cosign_timeout", "t1_cancel_start reached before lock_claim could be submitted", true);
-      record("Broadcast", t1c, t1r, t2);
+      this.rec("Broadcast", "claim_lock_sent");
       try {
         lockClaimSig = await this.d.solana.sendTransaction(signedB64);
       } catch (err) {
@@ -613,13 +730,20 @@ class TakerRun {
     this.save({ lock_claim_sig: lockClaimSig });
     this.note(`lock_claim ${lockClaimSig} sent; waiting for FINALIZED`);
     await this.waitStatus(lockClaimSig, "finalized", "lock_claim");
-    const after = await this.d.solana.getAccountInfo(escrow, "finalized");
-    const ae: EscrowJson | null = after && after.owner === programId ? JSON.parse(this.d.wasm.decodeEscrow(after.dataBase64)) : null;
+    const r = await this.finalizePhase(true);
+    return { ...r, lockClaimSig };
+  }
+
+  /** Step 7 (reveal guard checked before building AND before sending). */
+  async finalizePhase(afterLiveClaim = false): Promise<TakerResult> {
+    const { escrow, t1r } = this;
+    if (!afterLiveClaim) this.enter("claim_lock", "confirming the escrow is ClaimLocked for us at FINALIZED");
+    const ae = await this.readEscrow("finalized", "claim_lock");
     if (!ae || ae.state !== ESCROW_STATE_CLAIM_LOCKED || ae.alice !== this.me) {
       this.abort("claim_lock", `escrow is not ClaimLocked for us after a finalized lock_claim (${ae?.state_name ?? "missing"})`, true);
     }
+    this.rec("Broadcast", "claim_locked");
 
-    // ---- 7. finalize_claim (reveal guard checked before building AND before sending)
     this.enter("finalize", "checking the reveal guard");
     const guard = t1r - BigInt(this.cfg.revealGuardSlots);
     const checkGuard = async () => {
@@ -628,9 +752,9 @@ class TakerRun {
     };
     await checkGuard();
     const bh = await this.d.solana.latestBlockhash();
-    const unsignedB64 = session.finalizeClaimTx(programId, this.me, escrow, bh);
+    const unsignedB64 = this.finalizeTx(bh);
     const unsigned = base64ToBytes(unsignedB64);
-    record("Broadcast", t1c, t1r, t2);
+    this.rec("Broadcast", "finalize_sent");
     this.note("sign finalize_claim in your wallet (this reveals s_a on-chain and releases the SOL to you)");
     const fsigned = await this.d.signTransaction(unsigned);
     const pu = parseTx(unsigned), ps = parseTx(fsigned);
@@ -641,7 +765,7 @@ class TakerRun {
     this.save({ finalize_sig: finalizeSig });
     this.note(`finalize_claim ${finalizeSig} sent; waiting for confirmation`);
     await this.waitStatus(finalizeSig, "confirmed", "finalize_claim");
-    record("Settled", t1c, t1r, t2);
+    this.rec("Settled", "settled");
     try {
       await this.post(ROUND.coordination, KIND.finalizeNotice, JSON.stringify({ tx_sig: finalizeSig }));
     } catch (err) {
@@ -649,17 +773,28 @@ class TakerRun {
     }
     this.d.onStep?.("finalize", "done", finalizeSig);
     this.save({ step: "done", note: "SOL claimed" });
-    return { swapId: this.swapId, escrow, xmrTxHash: lock.tx_hash, lockClaimSig, finalizeSig };
+    return { swapId: this.swapId, escrow, xmrTxHash: this.xmrTxHash, lockClaimSig: "", finalizeSig };
+  }
+
+  private lastLamports = 0;
+
+  /** Reads + decodes the escrow (owner must be the program); null when the account is gone. */
+  private async readEscrow(commitment: "confirmed" | "finalized", reason: string): Promise<EscrowJson | null> {
+    const acct = await this.d.solana.getAccountInfo(this.escrow, commitment);
+    if (!acct) return null;
+    if (acct.owner !== this.cfg.programId) this.abort(reason, "escrow account is not owned by the xmr-ptlc program", this.xmrLocked);
+    this.lastLamports = acct.lamports;
+    try { return JSON.parse(this.d.wasm.decodeEscrow(acct.dataBase64)); } catch (err) { this.abort(reason, `escrow does not decode: ${(err as Error).message}`, this.xmrLocked); }
   }
 
   private checkRoom(room: RoomView, xmr: bigint) {
-    const o = this.input.offer;
+    const o = this.input!.offer;
     const bad = (k: string) => this.abort("room_mismatch", `board room ${k} differs from the signed offer / our request`);
     if (room.swap_id !== this.swapId) bad("swap_id");
     if (room.offer_id !== o.offer_id || room.side !== "XMR_TO_SOL") bad("offer");
     if (room.alice_sol_pubkey !== this.me || room.taker_sol_pubkey !== this.me) bad("taker");
     if (room.bob_sol_pubkey !== this.maker || room.maker_sol_pubkey !== this.maker) bad("maker");
-    if (BigInt(room.sol_lamports) !== this.input.solLamports) bad("sol_lamports");
+    if (BigInt(room.sol_lamports) !== this.input!.solLamports) bad("sol_lamports");
     if (!Number.isSafeInteger(room.xmr_piconeros) || BigInt(room.xmr_piconeros) !== xmr) bad("xmr_piconeros");
     if (room.required_xmr_confs !== o.required_xmr_confs || room.t1_window_slots !== o.t1_window_slots || room.t2_window_slots !== o.t2_window_slots) bad("windows");
   }

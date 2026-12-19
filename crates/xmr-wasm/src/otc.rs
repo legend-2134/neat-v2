@@ -17,6 +17,8 @@ pub const ESCROW_LEN: usize = 232;
 pub const ESCROW_VERSION: u8 = 1;
 pub const TAG_LOCK_CLAIM: u8 = 1;
 pub const TAG_FINALIZE_CLAIM: u8 = 2;
+pub const TAG_SLASH_GRIEF: u8 = 6;
+pub const TAG_CLOSE_ESCROW: u8 = 7;
 /// Solana's maximum serialized transaction size.
 pub const MAX_TX_BYTES: usize = 1232;
 
@@ -105,6 +107,43 @@ pub fn finalize_claim_tx_bytes(program_id: &str, alice: &str, escrow: &str, rece
         data,
     };
     compile_legacy_message(&alice, &[ix], bh).and_then(|m| m.serialize_unsigned_transaction()).map_err(|e| e.to_string())
+}
+
+/// Unsigned single-signer escrow operation (`signer` is the fee payer and only signer):
+/// accounts `[signer (signer, writable), escrow (writable)]`, data `[tag]`.
+fn op_tx_bytes(tag: u8, program_id: &str, signer: &str, escrow: &str, recent_blockhash: &str) -> R<Vec<u8>> {
+    let (program, signer, escrow) = (pk(program_id)?, pk(signer)?, pk(escrow)?);
+    if signer == escrow || signer == program || escrow == program {
+        return Err("program, signer and escrow must be distinct".into());
+    }
+    let bh = sol_key(recent_blockhash).map_err(|_| "recent_blockhash must be a base58 32-byte hash".to_string())?;
+    let ix = Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta { pubkey: signer, is_signer: true, is_writable: true },
+            AccountMeta { pubkey: escrow, is_signer: false, is_writable: true },
+        ],
+        data: vec![tag],
+    };
+    compile_legacy_message(&signer, &[ix], bh).and_then(|m| m.serialize_unsigned_transaction()).map_err(|e| e.to_string())
+}
+
+/// Unsigned `slash_grief` (Alice, any non-terminal state at slot >= t2): data `[6]`.
+pub fn slash_grief_tx_bytes(program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> R<Vec<u8>> {
+    op_tx_bytes(TAG_SLASH_GRIEF, program_id, alice, escrow, recent_blockhash)
+}
+
+/// Unsigned `close_escrow` (Alice after Refunded / Slashed, Bob after Claimed): data `[7]`.
+pub fn close_escrow_tx_bytes(program_id: &str, closer: &str, escrow: &str, recent_blockhash: &str) -> R<Vec<u8>> {
+    op_tx_bytes(TAG_CLOSE_ESCROW, program_id, closer, escrow, recent_blockhash)
+}
+
+pub fn slash_grief_tx_b64(program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> R<String> {
+    slash_grief_tx_bytes(program_id, alice, escrow, recent_blockhash).map(|b| base64_encode(&b))
+}
+
+pub fn close_escrow_tx_b64(program_id: &str, closer: &str, escrow: &str, recent_blockhash: &str) -> R<String> {
+    close_escrow_tx_bytes(program_id, closer, escrow, recent_blockhash).map(|b| base64_encode(&b))
 }
 
 pub fn ed25519_verify_strict(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
@@ -264,6 +303,33 @@ mod tests {
         assert_eq!(&m[139..], &s_a);
         assert!(finalize_claim_tx_bytes(PROGRAM, &alice, &alice, BH, &s_a).is_err());
         assert!(finalize_claim_tx_bytes(PROGRAM, &alice, ESCROW, "xyz", &s_a).is_err());
+    }
+
+    #[test]
+    fn slash_and_close_layouts() {
+        let alice = addr(&key(1));
+        for (tag, tx) in [
+            (TAG_SLASH_GRIEF, slash_grief_tx_bytes(PROGRAM, &alice, ESCROW, BH).unwrap()),
+            (TAG_CLOSE_ESCROW, close_escrow_tx_bytes(PROGRAM, &alice, ESCROW, BH).unwrap()),
+        ] {
+            assert_eq!(tx[0], 1, "one signature slot");
+            assert!(tx[1..65].iter().all(|&b| b == 0), "unsigned");
+            let m = &tx[65..];
+            assert_eq!(&m[..4], &[1, 0, 1, 3], "header (1,0,1), 3 keys");
+            assert_eq!(&m[4..36], &pk(&alice).unwrap().0);
+            assert_eq!(&m[36..68], &pk(ESCROW).unwrap().0);
+            assert_eq!(&m[68..100], &pk(PROGRAM).unwrap().0);
+            assert_eq!(&m[100..132], &pk(BH).unwrap().0);
+            assert_eq!(&m[132..], &[1, 2, 2, 0, 1, 1, tag]);
+        }
+        assert!(slash_grief_tx_bytes(PROGRAM, &alice, &alice, BH).is_err());
+        assert!(close_escrow_tx_bytes(PROGRAM, &alice, ESCROW, "nope").is_err());
+        assert!(close_escrow_b64_roundtrip());
+    }
+
+    fn close_escrow_b64_roundtrip() -> bool {
+        let alice = addr(&key(2));
+        base64_decode(&close_escrow_tx_b64(PROGRAM, &alice, ESCROW, BH).unwrap()).unwrap() == close_escrow_tx_bytes(PROGRAM, &alice, ESCROW, BH).unwrap()
     }
 
     #[test]

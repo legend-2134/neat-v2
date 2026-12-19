@@ -63,7 +63,11 @@ pub struct SignedTx {
     pub key_images: Vec<[u8; 32]>,
     pub fee: u64,
     pub weight: u64,
+    /// Amount returned to the vault (the change, or the whole sweep minus fee).
     pub change: u64,
+    /// Public data of the output paying the destination (`None` for a sweep to the vault).
+    /// For a PTLC lock this is what crash recovery journals before the broadcast.
+    pub payment_output: Option<TxOutput>,
 }
 
 /// Validated destination for the intent.
@@ -146,6 +150,71 @@ fn spendable(keys: &MoneroKeys, input: &OwnedInput, ring: &Ring) -> Result<Spend
     Ok(Spendable { amount: scanned.amount, serialized })
 }
 
+/// Signs `inputs` (owned by `signing_keys`) to `payments` + `change` and runs the library
+/// verifiers (CLSAG / BP+ / balance) on the serialized result. Returns the raw tx, what it
+/// verified to, and the input total.
+fn sign_verified<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    signing_keys: &MoneroKeys,
+    inputs: &[OwnedInput],
+    rings: &[Ring],
+    payments: Vec<(OxAddress, u64)>,
+    change: Change,
+    fee_rate: FeeRate,
+) -> Result<(Vec<u8>, crate::verify::VerifiedTx, u64)> {
+    if inputs.is_empty() || inputs.len() != rings.len() {
+        return Err(Error::Send("inputs and rings must be non-empty and aligned".into()));
+    }
+    let mut total_in: u64 = 0;
+    let mut owd = Vec::with_capacity(inputs.len());
+    for (input, ring) in inputs.iter().zip(rings) {
+        let s = spendable(signing_keys, input, ring)?;
+        total_in = total_in.checked_add(s.amount).ok_or(Error::Send("input sum overflows".into()))?;
+        owd.push(
+            OutputWithDecoys::read(&mut s.serialized.as_slice())
+                .map_err(|e| Error::Send(format!("output encoding: {e}")))?,
+        );
+    }
+
+    // Seeds the library's tx keys; fresh per signing so a rebuilt tx over the same inputs never
+    // reuses ephemeral secrets (see `SignableTransaction::new` docs).
+    let mut ovk = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(ovk.as_mut());
+    let signable = SignableTransaction::new(RctType::ClsagBulletproofPlus, ovk, owd, payments, change, vec![], fee_rate)
+        .map_err(|e| Error::Send(e.to_string()))?;
+    let spend = Zeroizing::new(OxScalar::from(*signing_keys.spend));
+    let tx = signable.sign(rng, &spend).map_err(|e| Error::Send(e.to_string()))?;
+    let raw = tx.serialize();
+
+    // Fail closed: nothing leaves unless the library's own verifiers accept it.
+    let v = verify_tx(rng, &raw, rings)?;
+    if fee_rate.calculate_fee_from_weight(v.weight as u64) != u128::from(v.fee) {
+        return Err(Error::Verify("fee does not match weight * rate"));
+    }
+    check_key_images(signing_keys, inputs, &v.key_images)?;
+    Ok((raw, v, total_in))
+}
+
+/// Key images must match xmr-core's independent derivation (x_out * H_p(P_out)); the library
+/// orders inputs by key image, so compare as sets.
+fn check_key_images(keys: &MoneroKeys, inputs: &[OwnedInput], got: &[[u8; 32]]) -> Result<()> {
+    let mut expected = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let scanned = l1::scan_output(&keys.view, &keys.spend_pub(), &input.output)
+            .map_err(|e| Error::Ownership(e.to_string()))?;
+        let x = scanned.one_time_spend_key(&keys.spend).map_err(|e| Error::Ownership(e.to_string()))?;
+        let p = xmr_core::crypto::decode_point(&input.output.one_time_key).ok_or(Error::Verify("input key"))?;
+        expected.push(xmr_core::crypto::key_image(&x, &p).compress().to_bytes());
+    }
+    let mut got = got.to_vec();
+    got.sort_unstable();
+    expected.sort_unstable();
+    if got != expected {
+        return Err(Error::Verify("key images differ from xmr-core derivation"));
+    }
+    Ok(())
+}
+
 /// Builds, signs and self-verifies the transaction. Inputs and rings are index-aligned.
 pub fn build_and_sign<R: RngCore + CryptoRng>(
     rng: &mut R,
@@ -163,49 +232,30 @@ pub fn build_and_sign<R: RngCore + CryptoRng>(
     if dest.spend_pub == own.spend_pub {
         return Err(Error::Address("destination is this vault".into()));
     }
-
-    let mut total_in: u64 = 0;
-    let mut owd = Vec::with_capacity(inputs.len());
-    for (input, ring) in inputs.iter().zip(rings) {
-        let s = spendable(keys, input, ring)?;
-        total_in = total_in.checked_add(s.amount).ok_or(Error::Send("input sum overflows".into()))?;
-        owd.push(
-            OutputWithDecoys::read(&mut s.serialized.as_slice())
-                .map_err(|e| Error::Send(format!("output encoding: {e}")))?,
-        );
-    }
-
-    // Seeds the library's tx keys; fresh per signing so a rebuilt tx over the same inputs never
-    // reuses ephemeral secrets (see `SignableTransaction::new` docs).
-    let mut ovk = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(ovk.as_mut());
     let view_pair = ViewPair::new(Point::from(keys.spend_pub()), Zeroizing::new(OxScalar::from(*keys.view)))
         .map_err(|e| Error::Send(e.to_string()))?;
-    let signable = SignableTransaction::new(
-        RctType::ClsagBulletproofPlus,
-        ovk,
-        owd,
+    let (raw, v, total_in) = sign_verified(
+        rng,
+        keys,
+        inputs,
+        rings,
         vec![(ox_address(&dest)?, intent.amount)],
         Change::new(view_pair, None),
-        vec![],
         fee_rate,
-    )
-    .map_err(|e| Error::Send(e.to_string()))?;
-    let spend = Zeroizing::new(OxScalar::from(*keys.spend));
-    let tx = signable.sign(rng, &spend).map_err(|e| Error::Send(e.to_string()))?;
-    let raw = tx.serialize();
+    )?;
 
-    // Fail closed: nothing leaves unless the library's own verifiers accept it.
-    let v = verify_tx(rng, &raw, rings)?;
     if v.outputs.len() != 2 {
         return Err(Error::Verify("expected payment + change"));
     }
     let mut change = None;
+    let mut payment = None;
     for out in &v.outputs {
         if let Ok(s) = l1::scan_output(&keys.view, &keys.spend_pub(), out) {
             if change.replace(s.amount).is_some() {
                 return Err(Error::Verify("more than one change output"));
             }
+        } else {
+            payment = Some(*out);
         }
     }
     let change = change.ok_or(Error::Verify("change output not scannable by the vault"))?;
@@ -216,25 +266,6 @@ pub fn build_and_sign<R: RngCore + CryptoRng>(
     if change != expected {
         return Err(Error::Verify("change amount != inputs - payment - fee"));
     }
-    if fee_rate.calculate_fee_from_weight(v.weight as u64) != u128::from(v.fee) {
-        return Err(Error::Verify("fee does not match weight * rate"));
-    }
-    // key images must match xmr-core's independent derivation (x_out * H_p(P_out)); the library
-    // orders inputs by key image, so compare as sets
-    let mut expected_kis = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let scanned = l1::scan_output(&keys.view, &keys.spend_pub(), &input.output)
-            .map_err(|e| Error::Ownership(e.to_string()))?;
-        let x = scanned.one_time_spend_key(&keys.spend).map_err(|e| Error::Ownership(e.to_string()))?;
-        let p = xmr_core::crypto::decode_point(&input.output.one_time_key).ok_or(Error::Verify("input key"))?;
-        expected_kis.push(xmr_core::crypto::key_image(&x, &p).compress().to_bytes());
-    }
-    let mut got = v.key_images.clone();
-    got.sort_unstable();
-    expected_kis.sort_unstable();
-    if got != expected_kis {
-        return Err(Error::Verify("key images differ from xmr-core derivation"));
-    }
 
     Ok(SignedTx {
         tx: raw,
@@ -243,5 +274,56 @@ pub fn build_and_sign<R: RngCore + CryptoRng>(
         fee: v.fee,
         weight: v.weight as u64,
         change,
+        payment_output: payment,
+    })
+}
+
+/// Sweeps every input (owned by `input_keys`, e.g. the recovered shared swap wallet) in full,
+/// minus the fee, to `vault`'s primary address on `network`. Two outputs, both to the vault
+/// (the amount-carrying one plus a zero-amount one, so the tx has Monero's two-output shape).
+///
+/// Self-verified like [`build_and_sign`]: CLSAG / BP+ / balance via the library verifiers,
+/// key images against xmr-core, and both outputs must scan with the vault keys and sum to
+/// exactly `inputs - fee`.
+pub fn build_and_sign_sweep<R: RngCore + CryptoRng>(
+    rng: &mut R,
+    input_keys: &MoneroKeys,
+    inputs: &[OwnedInput],
+    rings: &[Ring],
+    vault: &MoneroKeys,
+    network: Network,
+    fee_rate: FeeRate,
+) -> Result<SignedTx> {
+    let own = vault.address(network);
+    if input_keys.address(network).spend_pub == own.spend_pub {
+        return Err(Error::Address("sweep source is the vault itself".into()));
+    }
+    let view_pair = ViewPair::new(Point::from(vault.spend_pub()), Zeroizing::new(OxScalar::from(*vault.view)))
+        .map_err(|e| Error::Send(e.to_string()))?;
+    let (raw, v, total_in) =
+        sign_verified(rng, input_keys, inputs, rings, vec![(ox_address(&own)?, 0)], Change::new(view_pair, None), fee_rate)?;
+
+    if v.outputs.len() != 2 {
+        return Err(Error::Verify("expected two outputs"));
+    }
+    let mut received: u64 = 0;
+    for out in &v.outputs {
+        let s = l1::scan_output(&vault.view, &vault.spend_pub(), out)
+            .map_err(|_| Error::Verify("sweep output not scannable by the vault"))?;
+        received = received.checked_add(s.amount).ok_or(Error::Verify("amounts overflow"))?;
+    }
+    let expected = total_in.checked_sub(v.fee).ok_or(Error::Verify("amounts underflow"))?;
+    if received != expected || received == 0 {
+        return Err(Error::Verify("sweep outputs != inputs - fee"));
+    }
+
+    Ok(SignedTx {
+        tx: raw,
+        tx_hash: v.tx_hash,
+        key_images: v.key_images,
+        fee: v.fee,
+        weight: v.weight as u64,
+        change: received,
+        payment_output: None,
     })
 }

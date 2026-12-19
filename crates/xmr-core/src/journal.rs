@@ -17,6 +17,12 @@ use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use curve25519_dalek::edwards::EdwardsPoint;
+use curve25519_dalek::scalar::Scalar;
+
+use crate::monero::{MoneroAddress, MoneroKeys, Network};
+use crate::scalar::{canonical_nonzero, decode_prime_order_point};
+use crate::swap::reconstruct_spend_key;
 use crate::{Error, Result};
 
 pub const JOURNAL_MAGIC: &[u8; 4] = b"XSPJ";
@@ -64,6 +70,91 @@ pub struct PtlcEntry {
     pub t1_claim_reveal_end: u64,
     pub t2_slash_start: u64,
     pub status: SwapStatus,
+    /// Everything crash recovery needs beyond the original fields. Flattened and fully
+    /// defaulted, so journals written before it existed still open.
+    #[serde(flatten)]
+    pub resume: PtlcResume,
+}
+
+/// Public chain data of the XMR lock output (what the refund sweep spends).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockOutput {
+    pub tx_pubkey: String,
+    pub index_in_tx: u64,
+    pub one_time_key: String,
+    /// 8-byte compact `ecdhInfo.amount` (hex).
+    pub amount_xor: String,
+    pub commitment: String,
+    #[serde(default)]
+    pub view_tag: Option<u8>,
+}
+
+/// Resume material for an `xmr-ptlc` swap. Zero arrays / empty strings mean "not known yet".
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtlcResume {
+    /// Our own Solana address (Alice for the taker).
+    #[serde(default)]
+    pub local_sol: String,
+    /// The counterparty's view share (secret-ish: with ours it opens the shared view key).
+    #[serde(default, with = "hex32")]
+    pub v_counterparty: [u8; 32],
+    /// The counterparty's verified spend point.
+    #[serde(default, with = "hex32")]
+    pub counterparty_spend_pub: [u8; 32],
+    /// `P_swap = S_a + S_b`.
+    #[serde(default, with = "hex32")]
+    pub p_swap: [u8; 32],
+    /// Shared standard address (also fixes the Monero network).
+    #[serde(default)]
+    pub shared_address: String,
+    #[serde(default)]
+    pub program_id: String,
+    #[serde(default)]
+    pub amount_piconeros: u64,
+    #[serde(default)]
+    pub amount_lamports: u64,
+    #[serde(default)]
+    pub required_xmr_confs: u32,
+    /// Last step reached (see the web taker / resume driver for the vocabulary).
+    #[serde(default)]
+    pub step: String,
+    /// XMR lock tx hash, journaled after signing and BEFORE the broadcast.
+    #[serde(default)]
+    pub xmr_lock_tx_hash: String,
+    #[serde(default)]
+    pub lock_output: Option<LockOutput>,
+    /// Refund sweep tx hash, journaled after signing and BEFORE its broadcast.
+    #[serde(default)]
+    pub sweep_tx_hash: String,
+    /// The counterparty's revealed spend share (s_b read from a Refunded escrow before
+    /// `close_escrow` wipes it). Secret: with `s_local` it is the full spend key.
+    #[serde(default, with = "opt_hex32")]
+    pub revealed_secret: Option<[u8; 32]>,
+}
+
+impl Drop for PtlcResume {
+    fn drop(&mut self) {
+        self.v_counterparty.zeroize();
+        if let Some(s) = self.revealed_secret.as_mut() {
+            s.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for PtlcResume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PtlcResume")
+            .field("local_sol", &self.local_sol)
+            .field("v_counterparty", &"<redacted>")
+            .field("counterparty_spend_pub", &hex::encode(self.counterparty_spend_pub))
+            .field("shared_address", &self.shared_address)
+            .field("program_id", &self.program_id)
+            .field("amount_piconeros", &self.amount_piconeros)
+            .field("step", &self.step)
+            .field("xmr_lock_tx_hash", &self.xmr_lock_tx_hash)
+            .field("revealed_secret", &self.revealed_secret.map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for PtlcEntry {
@@ -82,10 +173,53 @@ impl fmt::Debug for PtlcEntry {
             .field("v_local", &"<redacted>")
             .field("pda", &self.pda)
             .field("status", &self.status)
+            .field("resume", &self.resume)
             .finish_non_exhaustive()
     }
 }
 
+impl PtlcEntry {
+    /// Spend + view keys of the shared swap address from our journaled share and the
+    /// counterparty's revealed share (`s_b` read from a Refunded escrow, for Alice).
+    ///
+    /// Refuses, before any key exists, unless: the revealed share opens the journaled
+    /// counterparty spend point, `S_local + S_cp == P_swap`, `x·G == P_swap`, and the
+    /// journaled shared address is exactly `(P_swap, (v_local + v_cp)·G)`. Returns the keys
+    /// and the address network.
+    pub fn refund_keys(&self, revealed: &[u8; 32]) -> Result<(MoneroKeys, Network)> {
+        let r = &self.resume;
+        if r.counterparty_spend_pub == [0u8; 32] || r.p_swap == [0u8; 32] || r.v_counterparty == [0u8; 32] {
+            return Err(Error::Journal("entry lacks the counterparty keys (journaled before the handshake)"));
+        }
+        let s_local = Zeroizing::new(canonical_nonzero(&self.s_local).ok_or(Error::InvalidScalar)?);
+        let s_cp = Zeroizing::new(canonical_nonzero(revealed).ok_or(Error::InvalidScalar)?);
+        let cp_pub = decode_prime_order_point(&r.counterparty_spend_pub)?;
+        if EdwardsPoint::mul_base(&s_cp) != cp_pub {
+            return Err(Error::KeyMismatch);
+        }
+        let p_swap = decode_prime_order_point(&r.p_swap)?;
+        if EdwardsPoint::mul_base(&s_local) + cp_pub != p_swap {
+            return Err(Error::Journal("journaled P_swap is not S_local + S_counterparty"));
+        }
+        let x = reconstruct_spend_key(&s_local, &s_cp, &p_swap)?;
+        let v_local = Zeroizing::new(canonical_nonzero(&self.v_local).ok_or(Error::InvalidScalar)?);
+        let v_cp = Zeroizing::new(canonical_nonzero(&r.v_counterparty).ok_or(Error::InvalidScalar)?);
+        let v = Zeroizing::new(*v_local + *v_cp);
+        if *v == Scalar::ZERO {
+            return Err(Error::InvalidScalar);
+        }
+        let addr = MoneroAddress::from_base58(&r.shared_address)?;
+        let keys = MoneroKeys { spend: x, view: v };
+        if keys.address(addr.network) != addr {
+            return Err(Error::Journal("journaled shared address does not match the recovered keys"));
+        }
+        Ok((keys, addr.network))
+    }
+}
+
+// Entries live in a `Vec` (a handful per wallet), so the size gap is irrelevant and boxing the
+// variant would break every `Entry::Ptlc(PtlcEntry { .. })` constructor.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
@@ -223,6 +357,23 @@ mod hex32 {
     }
 }
 
+mod opt_hex32 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => super::hex32::serialize(b, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+        #[derive(Deserialize)]
+        struct W(#[serde(with = "super::hex32")] [u8; 32]);
+        Ok(Option::<W>::deserialize(d)?.map(|w| w.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +405,7 @@ mod tests {
             t1_claim_reveal_end: 2_500,
             t2_slash_start: 20_500,
             status: SwapStatus::Prepared,
+            resume: PtlcResume::default(),
         })
     }
 
@@ -302,6 +454,68 @@ mod tests {
         // ...but a stale backup cannot roll back newer state.
         assert!(fresh.import(&old, &key).is_err());
         assert_eq!(fresh, j);
+    }
+
+    /// A full Alice entry for a real handshake, plus Bob's spend share.
+    fn resumable_alice() -> (PtlcEntry, Zeroizing<Scalar>) {
+        use crate::pok::Role;
+        use crate::swap::PartyKeys;
+        let alice = PartyKeys::generate(Role::Alice, &mut OsRng);
+        let bob = PartyKeys::generate(Role::Bob, &mut OsRng);
+        let p = EdwardsPoint::mul_base(&alice.spend_share()) + EdwardsPoint::mul_base(&bob.spend_share());
+        let v = *alice.view_share() + *bob.view_share();
+        let addr = MoneroAddress::from_points(Network::Stagenet, &p, &EdwardsPoint::mul_base(&v));
+        let Entry::Ptlc(mut e) = ptlc() else { unreachable!() };
+        e.s_local = alice.spend_share().to_bytes();
+        e.v_local = alice.view_share().to_bytes();
+        e.resume.v_counterparty = bob.view_share().to_bytes();
+        e.resume.counterparty_spend_pub = bob.spend_pub();
+        e.resume.p_swap = p.compress().to_bytes();
+        e.resume.shared_address = addr.to_base58();
+        e.resume.step = "xmr_locked".into();
+        (e, bob.spend_share())
+    }
+
+    #[test]
+    fn entries_without_resume_fields_still_open() {
+        // An entry exactly as the pre-resume code serialized it.
+        let old = r#"{"seq":1,"entries":[{"kind":"ptlc","swap_id":"0707070707070707070707070707070707070707070707070707070707070707","role":"alice","s_local":"1111111111111111111111111111111111111111111111111111111111111111","v_local":"2222222222222222222222222222222222222222222222222222222222222222","pda":"PdA","counterparty_sol":"Bob","t1_cancel_start":1000,"t1_claim_reveal_end":2500,"t2_slash_start":20500,"status":"Broadcast"}]}"#;
+        let j: Journal = serde_json::from_str(old).unwrap();
+        let Entry::Ptlc(p) = &j.entries[0] else { panic!() };
+        assert_eq!(p.resume, PtlcResume::default());
+        assert_eq!(p.status, SwapStatus::Broadcast);
+        // ...and a resumable entry round-trips through seal/open with every field.
+        let (mut e, _) = resumable_alice();
+        e.resume.lock_output = Some(LockOutput { tx_pubkey: "aa".repeat(32), index_in_tx: 1, one_time_key: "bb".repeat(32), amount_xor: "cc".repeat(8), commitment: "dd".repeat(32), view_tag: Some(7) });
+        e.resume.revealed_secret = Some([5; 32]);
+        e.resume.amount_piconeros = 42;
+        let mut j = Journal::new();
+        let blob = j.record_before_broadcast(Entry::Ptlc(e.clone()), &[3; 32], &mut OsRng).unwrap();
+        let back = Journal::open(&blob, &[3; 32]).unwrap();
+        assert_eq!(back.entries[0], Entry::Ptlc(e));
+    }
+
+    #[test]
+    fn refund_keys_recover_the_shared_wallet_and_refuse_a_wrong_share() {
+        let (e, s_b) = resumable_alice();
+        let (keys, net) = e.refund_keys(&s_b.to_bytes()).unwrap();
+        assert_eq!(net, Network::Stagenet);
+        assert_eq!(keys.address(net).to_base58(), e.resume.shared_address);
+        assert_eq!(keys.spend_pub().compress().to_bytes(), e.resume.p_swap);
+        // wrong s_b: refused before any key is formed
+        assert_eq!(e.refund_keys(&Scalar::from(7u64).to_bytes()).unwrap_err(), Error::KeyMismatch);
+        assert_eq!(e.refund_keys(&[0xff; 32]).unwrap_err(), Error::InvalidScalar);
+        // a tampered address / P_swap / missing handshake data are refused
+        let mut t = e.clone();
+        t.resume.v_counterparty = Scalar::from(9u64).to_bytes();
+        assert!(matches!(t.refund_keys(&s_b.to_bytes()), Err(Error::Journal(_))));
+        let mut t = e.clone();
+        t.resume.p_swap = EdwardsPoint::mul_base(&Scalar::from(3u64)).compress().to_bytes();
+        assert!(matches!(t.refund_keys(&s_b.to_bytes()), Err(Error::Journal(_))));
+        let Entry::Ptlc(bare) = ptlc() else { unreachable!() };
+        assert!(matches!(bare.refund_keys(&s_b.to_bytes()), Err(Error::Journal(_))));
+        let dbg = format!("{e:?}");
+        assert!(!dbg.contains(&hex::encode(e.resume.v_counterparty)));
     }
 
     #[test]

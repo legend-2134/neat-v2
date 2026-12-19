@@ -8,6 +8,8 @@
 //! feeEstimateRequest()                 -> JSON-RPC body  (host POSTs /json_rpc)
 //! buildAndSign(plan, getOuts, fee, sealedHex, pin, sigEntropy, intent)
 //!                                      -> {tx_hex, tx_hash, key_images, fee, weight, change}
+//! buildRefundSweep(plan, getOuts, fee, sealedHex, pin, sigEntropy, journalHex, intent)
+//!                                      -> same shape (ptlc_refund_sweep: lock output -> vault)
 //! ```
 //!
 //! `buildAndSign` takes the plan by value: wasm-bindgen invalidates the JS handle, so a second call
@@ -75,6 +77,37 @@ pub fn build_and_sign(
         sealed_hex,
         pin,
         sig_entropy,
+        intent_json,
+    ))?;
+    serde_json::to_string(&signed).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// `ptlc_refund_sweep`: the plan must hold exactly the XMR lock output. Unseals the vault and the
+/// sealed journal (`journal_hex`) inside the call, recovers `x = s_a + s_b` / `v_swap` from the
+/// journaled share and the intent's `s_b` (checked against `P_swap` and the shared address before
+/// anything is signed), and sweeps the lock output minus fee to the vault's primary address.
+/// Intent: `{"network", "kind": "ptlc_refund_sweep", "swap_id", "s_b"?, "fee_priority"?, "max_fee_per_weight"?}`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = buildRefundSweep)]
+pub fn build_refund_sweep(
+    plan: DecoyPlan,
+    get_outs_response: &str,
+    fee_estimate: &str,
+    sealed_hex: &str,
+    pin: &str,
+    sig_entropy: &[u8],
+    journal_hex: &str,
+    intent_json: &str,
+) -> Result<String, JsError> {
+    let signed = js(api::refund_sweep_with_vault(
+        &mut OsRng,
+        plan.0,
+        get_outs_response,
+        fee_estimate,
+        sealed_hex,
+        pin,
+        sig_entropy,
+        journal_hex,
         intent_json,
     ))?;
     serde_json::to_string(&signed).map_err(|e| JsError::new(&e.to_string()))

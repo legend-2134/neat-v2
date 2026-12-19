@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker that registers THORChain memoless (REFERENCE) memos for XMR->SOL swaps, paying RUNE from a relay hot wallet.",
+  "description": "Neat memoless relay: Cloudflare Worker that registers THORChain memoless (REFERENCE) memos for Neat XMR->SOL swaps, paying the RUNE fee from a dedicated hot wallet.",
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

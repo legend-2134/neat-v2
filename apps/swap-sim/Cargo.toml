@@ -31,6 +31,8 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] 
 # Host build of the program crate: only its constants / layout are used here.
 xmr-ptlc = { path = "../../programs/xmr-ptlc" }
 xmr-wasm = { path = "../../crates/xmr-wasm" }
+# Refund-sweep key recovery (the signer path) for the crash-recovery cross-check.
+xmr-signer-wasm = { path = "../../crates/xmr-signer-wasm" }
 # Wire (de)serialization of the wasm-built / maker-built transactions in the cross-checks.
 solana-transaction = { version = "4.1", features = ["serde"] }
 solana-message = "4.4"

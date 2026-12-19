@@ -388,7 +388,7 @@ recorded in `crates/thorchain-router/SOURCES.md`. Fixtures in `tests/fixtures/` 
   route pill THORChain vs xmr-ptlc P2P fallback, fee breakdown: liquidity / outbound / affiliate bps / total bps / est. time),
   settings (Solana RPC and **separate** Monero LWS/node URL, rejected if it shares a host; memoless relay URL; affiliate from
   `VITE_AFFILIATE_THORNAME` / `VITE_AFFILIATE_BPS`), pending-swap journal. Copy: "Non-custodial Solana ↔ Monero wallet & THORChain
-  swap interface" (no mixer/tumbler wording).
+  swap interface" (strictly non-custodial positioning).
   * SOL→XMR: fresh quote + fresh inbound + blockhash immediately before signing → `buildSolToXmrTx` → wallet signs → poll
     `/thorchain/tx/status/{txid}` → LWS balance refresh.
   * XMR→SOL: refund = vault mainnet address → memo → relay registration → poll `/thorchain/memo/{hash}` → encode exact amount →
@@ -623,3 +623,52 @@ vercel --prod
 3. **THORName config:** preferred-asset outbound fee multiplier stays **50** (`register-thorname` default); default affiliate fee
    **30 bps**: relay `AFFILIATE_BPS = "30"` in `wrangler.toml`, web `VITE_AFFILIATE_BPS` default 30, and `thor-bootstrap --write-public`
    now also writes `VITE_AFFILIATE_BPS=30` (validated 0..1000).
+
+## Neat: brand, OTC crash-recovery resume, funding dry-run (2026-12-19)
+
+**Brand.** Product name **Neat**: "Native XMR on Solana. Straight, unfreezable, no wrappers." Positioning: *Neat — Non-Custodial
+Solana ↔ Monero Wallet & Swap Terminal*. Rebranded user-facing strings only: web title/meta/header/tagline/footer and package
+(`neat-web`), relay package description + worker name `neat-memoless-relay`, OTC board CLI `about` + crate description, new READMEs
+(root, `apps/web`, `apps/memoless-relay`, `apps/otc-board`). Crate, program, binary and Durable Object identifiers are unchanged
+(`xmr-ptlc`, `otc-board`, `RelayLimiter`, …). A repo-wide scan finds no mixer/tumbler-style wording in UI or docs.
+
+**THORName availability** (live THORChain via liquify, height 29,165,212, `check-name`):
+| name | status |
+|---|---|
+| `neat` | **AVAILABLE** (not registered) |
+| `neatxmr` | AVAILABLE |
+| `neatsol` | AVAILABLE |
+| `getneat` | AVAILABLE |
+
+**OTC crash-recovery resume (taker = Alice).**
+* Journal: `PtlcEntry.resume` (flattened, serde defaults so old journals open): local_sol, counterparty view share (redacted, wiped),
+  counterparty spend pub, P_swap, shared address, program id, amounts, conf tier, step marker, XMR lock tx + lock output, sweep tx,
+  revealed `s_b` (redacted; journaled before `close_escrow` wipes the PDA). `refund_keys(s_b)` refuses unless s_b·G = S_b,
+  S_a + S_b = P_swap, x·G = P_swap and the journaled address == (P_swap, v_swap·G).
+* xmr-wasm: `PtlcSession.fromJournal(vault, swapId)` rebuilds the session inside wasm (s_a leaves only inside the finalize tx), plus
+  `journalEntryProgress`, `Vault.journalUpdate` (key allowlist; a wrong `revealed_secret` is rejected), `slashGriefTx`, `closeEscrowTx`.
+* Signer: `buildRefundSweep` (`ptlc_refund_sweep`) unseals vault + journal inside the zero-network worker, recovers x = (s_a + s_b) mod L
+  and v_swap, checks the lock output against the journal, refuses a wrong `s_b` before reading `get_outs`, and sweeps the full output
+  minus fee to the vault with the same self-verification (CLSAG/BP+/balance/key image).
+* Web `resume.ts`: on unlock / wallet connect, each Prepared/Broadcast ptlc entry is inspected (PDA via `getAccountInfo` + `decodeEscrow`,
+  slot) and driven by a pure decision table: Open before lock → Continue/Abort; Open/ClaimLocked/CancelLocked at slot ≥ t2 →
+  `slash_grief` + `close_escrow`; ClaimLocked before the reveal guard → finalize; past the guard → wait (countdown to t2);
+  Claimed → Settled; Refunded → journal `s_b` → refund sweep (one `get_outs`, fail-closed) → broadcast → `close_escrow` → Settled;
+  Slashed → `close_escrow`; chain/journal mismatch → error state. "Resume in-flight swaps" card in the UI.
+* Tests: web `resume.test.ts` (7): a real wasm Vault + journal, reloaded before the lock, after the lock and at ClaimLocked → happy
+  finalize, refund sweep (signer called with the on-chain s_b, 1 get_outs, broadcast, close), wrong s_b refused, slash past t2,
+  Continue/Abort, decision table. Signer `tests/refund_sweep.rs` (5, monero-oxide verification); xmr-core +3; xmr-wasm +2; swap-sim
+  `wasm_bindings` +2 (real LiteSVM refund → reload → x = s_a + s_b, recovered one-time key·G == lock key, wasm close by Alice accepted;
+  wasm slash at t2).
+* Limits: the sweep signer is faked in vitest (real crypto covered in Rust); no browser pass; maker entries are not resumed; a crash
+  between signing and broadcasting a sweep re-signs (a duplicate is rejected as a double spend and the swap stops for manual
+  attention, with no key-image-spent check).
+
+**Verification:** `./scripts/verify-all.sh` → ALL GATES GREEN, 0 warnings (xmr-core 90, signer 41, xmr-wasm 11, web 29 + smoke, …).
+
+**Funding dry-run** (`bridge-sol-to-rune --amount-sol 0.32`, DRY-RUN only; nothing signed or broadcast). Owner asked me to pick a funded wallet.
+Chosen: **`F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G`** (`~/wallets/…`, balance 0.512362353 SOL; the only general-purpose
+wallet with enough SOL; project-operational keys such as deploy/settle authorities and treasuries were deliberately not considered).
+Quote: 0.320005 SOL total → expected **41.77252551 RUNE** to owner `thor1x94m…tqp`, fees 0.04181433 RUNE (9 bps),
+vault `7w8nPQFjvi8zZdFjfPfsfsziJfoqLjQZ11z2ZPUC4qkh` (matched fresh inbound; it rotated since the previous run),
+memo `=:r:thor1x94mtgd4e3t4dpyyyycfk4ajck8y5t4nunstqp:4093707499`, expiry 2026-12-19T14:53:05Z (15 min).

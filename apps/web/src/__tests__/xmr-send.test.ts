@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { selectInputs, sendXmr, type MoneroIo, type SignerPort } from "../xmr-send";
+import { locateLockOutput, refundSweep, selectInputs, sendXmr, type MoneroIo, type SignerPort } from "../xmr-send";
 
 const out = (amount: string, gi: number) => ({
   amount, public_key: "aa".repeat(32), index: 0, global_index: gi, rct: "bb".repeat(40), tx_pub_key: "cc".repeat(32), height: 100,
@@ -47,5 +47,48 @@ describe("sendXmr", () => {
     const f = fakes((p) => (p === "/send_raw_transaction" ? JSON.stringify({ status: "Failed", double_spend_seen: true, reason: "double spend" }) : "{}"));
     await expect(sendXmr({ swapId: "s3", intent, sealedHex: "x", pin: "123456", unspentRequest: "{}", io: f.io, signer: f.signer })).rejects.toThrow("double spend");
     expect(() => selectInputs([out("10", 1)], 100n, 0n)).toThrow(/insufficient/);
+  });
+});
+
+describe("lock journaling hook + refund sweep orchestration", () => {
+  it("calls onSigned after signing and before the broadcast", async () => {
+    const f = fakes();
+    const order: string[] = [];
+    const io: MoneroIo = { ...f.io, node: async (p, b) => { if (p === "/send_raw_transaction") order.push("broadcast"); return f.io.node(p, b); } };
+    await sendXmr({ swapId: "s4", intent, sealedHex: "x", pin: "123456", unspentRequest: "{}", io, signer: f.signer, onSigned: (s) => order.push(`signed:${s.tx_hash}`) });
+    expect(order).toEqual(["signed:11", "broadcast"]);
+  });
+
+  const lockOut = { tx_pubkey: "aa".repeat(32), index_in_tx: 0, one_time_key: "bb".repeat(32), amount_xor: "cc".repeat(8), commitment: "dd".repeat(32), view_tag: 3 };
+  const txs = (t: object) => JSON.stringify({ status: "OK", untrusted: false, txs: [{ tx_hash: "ee".repeat(32), ...t }] });
+
+  it("fails closed when the lock is unmined, unknown, untrusted or lacks an output index (no get_outs, no signing)", async () => {
+    for (const body of [
+      txs({ in_pool: true, block_height: 0, output_indices: [5] }),
+      txs({ in_pool: false, block_height: 10, output_indices: [] }),
+      JSON.stringify({ status: "OK", untrusted: true, txs: [] }),
+      JSON.stringify({ status: "OK", txs: [] }),
+    ]) {
+      const f = fakes((p) => (p === "/get_transactions" ? body : "{}"));
+      const sweeps: string[] = [];
+      const signer: SignerPort = { ...f.signer, sweep: async (id) => { sweeps.push(id); return "{}"; } };
+      await expect(refundSweep({ swapId: "ab".repeat(32), network: "mainnet", sealedHex: "x", pin: "123456", journalHex: "j", sB: "01".repeat(32),
+        lockTxHash: "ee".repeat(32), lockOutput: lockOut, io: f.io, signer })).rejects.toThrow();
+      expect(f.calls.filter((c) => c === "/get_outs")).toHaveLength(0);
+      expect(sweeps).toHaveLength(0);
+    }
+    expect(await locateLockOutput(fakes((p) => (p === "/get_transactions" ? txs({ in_pool: false, block_height: 10, output_indices: [42] }) : "{}")).io, "ee".repeat(32), lockOut))
+      .toEqual({ global_index: "42", height: "10" });
+    await expect(locateLockOutput(fakes().io, "nothex", lockOut)).rejects.toThrow(/malformed/);
+  });
+
+  it("refuses a rejected sweep broadcast and a signer without the sweep intent", async () => {
+    const f = fakes((p) => p === "/get_transactions" ? txs({ in_pool: false, block_height: 10, output_indices: [42] })
+      : p === "/send_raw_transaction" ? JSON.stringify({ status: "Failed", double_spend_seen: true, reason: "double spend" }) : "{}");
+    const signer: SignerPort = { ...f.signer, sweep: async () => JSON.stringify({ tx_hex: "00", tx_hash: "22", key_images: [], fee: "1", weight: 1, change: "0" }) };
+    const args = { swapId: "ab".repeat(32), network: "mainnet" as const, sealedHex: "x", pin: "123456", journalHex: "j", sB: "", lockTxHash: "ee".repeat(32), lockOutput: lockOut, io: f.io };
+    await expect(refundSweep({ ...args, signer })).rejects.toThrow("double spend");
+    expect(f.calls.filter((c) => c === "/get_outs")).toHaveLength(1);
+    await expect(refundSweep({ ...args, signer: f.signer })).rejects.toThrow(/no ptlc_refund_sweep/);
   });
 });

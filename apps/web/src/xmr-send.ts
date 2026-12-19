@@ -6,7 +6,11 @@ export interface SignerPort {
   requests(): Promise<{ distribution: string; fee: string }>;
   plan(id: string, requestJson: string): Promise<{ get_outs_body: string; count: number }>;
   sign(id: string, args: { get_outs_response: string; fee_estimate: string; sealed_hex: string; pin: string; intent_json: string }): Promise<string>;
+  /** `ptlc_refund_sweep` (wasm `buildRefundSweep`): consumes the plan like `sign`. */
+  sweep?(id: string, args: SweepArgs): Promise<string>;
 }
+
+export interface SweepArgs { get_outs_response: string; fee_estimate: string; sealed_hex: string; pin: string; journal_hex: string; intent_json: string }
 
 export interface MoneroIo {
   /** POST to the user's LWS (Monero side only). */
@@ -17,7 +21,10 @@ export interface MoneroIo {
 
 export interface Intent { network: "mainnet" | "stagenet"; kind: "thorchain" | "ptlc_lock"; destination: string; amount: string }
 
-export interface SignedTx { tx_hex: string; tx_hash: string; key_images: string[]; fee: string; weight: number; change: string }
+/** Public data of a tx output (the signer reports the destination output of a PTLC lock). */
+export interface OutputPublic { tx_pubkey: string; index_in_tx: string; one_time_key: string; amount_xor: string; commitment: string; view_tag: number | null }
+
+export interface SignedTx { tx_hex: string; tx_hash: string; key_images: string[]; fee: string; weight: number; change: string; payment_output?: OutputPublic }
 
 interface LwsOut { amount: string; public_key: string; index: number; global_index: number; rct: string; tx_pub_key: string; height: number; view_tag?: string }
 
@@ -47,6 +54,8 @@ function toSignerInput(o: LwsOut) {
 export async function sendXmr(opts: {
   swapId: string; intent: Intent; sealedHex: string; pin: string; unspentRequest: string;
   io: MoneroIo; signer: SignerPort; feeMargin?: bigint; onStep?: (s: string) => void;
+  /** Called after signing, BEFORE the broadcast (journal the tx hash / lock output here). */
+  onSigned?: (signed: SignedTx) => void;
 }): Promise<SignedTx> {
   const step = opts.onStep ?? (() => {});
   step("Fetching spendable outputs from your LWS…");
@@ -67,9 +76,74 @@ export async function sendXmr(opts: {
     get_outs_response: getOuts, fee_estimate: feeResp, sealed_hex: opts.sealedHex, pin: opts.pin, intent_json: JSON.stringify(opts.intent),
   }));
 
+  opts.onSigned?.(signed);
+  await broadcast(opts.io, signed, step);
+  return signed;
+}
+
+async function broadcast(io: MoneroIo, signed: SignedTx, step: (s: string) => void): Promise<void> {
   step("Broadcasting to your Monero node…");
-  const sent = JSON.parse(await opts.io.node("/send_raw_transaction", JSON.stringify({ tx_as_hex: signed.tx_hex, do_not_relay: false })));
+  const sent = JSON.parse(await io.node("/send_raw_transaction", JSON.stringify({ tx_as_hex: signed.tx_hex, do_not_relay: false })));
   if (sent.status !== "OK" || sent.double_spend_seen || sent.not_relayed) throw new Error(`node rejected tx: ${sent.reason || sent.status}`);
+}
+
+/** The XMR lock output as journaled (`lock_output`), plus where it landed on chain. */
+export interface LockOutputRecord { tx_pubkey: string; index_in_tx: string | number; one_time_key: string; amount_xor: string; commitment: string; view_tag?: number | null }
+
+/**
+ * Locates the lock output on the user's monerod: `/get_transactions` must report the lock tx
+ * mined (not in the pool) with an `output_indices` entry for our output. Fail-closed.
+ */
+export async function locateLockOutput(io: MoneroIo, txHash: string, out: LockOutputRecord): Promise<{ global_index: string; height: string }> {
+  if (!/^[0-9a-f]{64}$/.test(txHash)) throw new Error("journaled XMR lock tx hash is malformed");
+  const r = JSON.parse(await io.node("/get_transactions", JSON.stringify({ txs_hashes: [txHash], decode_as_json: false })));
+  if (r.status !== "OK" || r.untrusted === true) throw new Error(`node: get_transactions status ${r.status}${r.untrusted ? " (untrusted)" : ""}`);
+  const tx = (r.txs ?? []).find((t: { tx_hash?: string }) => t.tx_hash === txHash);
+  if (!tx) throw new Error("the XMR lock transaction is unknown to your node");
+  if (tx.in_pool || !Number.isSafeInteger(tx.block_height) || tx.block_height <= 0) throw new Error("the XMR lock transaction is not mined yet");
+  const idx = Number(out.index_in_tx);
+  const gi = tx.output_indices?.[idx];
+  if (!Number.isSafeInteger(gi) || gi < 0) throw new Error("node did not report the lock output's global index");
+  return { global_index: String(gi), height: String(tx.block_height) };
+}
+
+/**
+ * Refund sweep of the XMR lock (escrow Refunded: Bob's execute_refund revealed s_b): locate the
+ * lock output, ONE sorted get_outs, sign `ptlc_refund_sweep` in the zero-network worker (it
+ * unseals the vault + journal and recovers x = s_a + s_b itself), broadcast once to the user's
+ * own node. `onSigned` runs before the broadcast. Nothing is retried.
+ */
+export async function refundSweep(opts: {
+  swapId: string; network: "mainnet" | "stagenet"; sealedHex: string; pin: string; journalHex: string;
+  /** Counterparty share read from the escrow (hex), or "" to use the journaled one. */
+  sB: string;
+  lockTxHash: string; lockOutput: LockOutputRecord;
+  io: MoneroIo; signer: SignerPort; feePriority?: number; onStep?: (s: string) => void; onSigned?: (signed: SignedTx) => void;
+}): Promise<SignedTx> {
+  const step = opts.onStep ?? (() => {});
+  if (!opts.signer.sweep) throw new Error("this signer build has no ptlc_refund_sweep");
+  step("Locating the XMR lock output on your node…");
+  const where = await locateLockOutput(opts.io, opts.lockTxHash, opts.lockOutput);
+  const o = opts.lockOutput;
+  const input = {
+    tx_pubkey: o.tx_pubkey, index_in_tx: String(o.index_in_tx), one_time_key: o.one_time_key, amount_xor: o.amount_xor,
+    commitment: o.commitment, view_tag: o.view_tag ?? null, global_index: where.global_index, height: where.height,
+  };
+  const { distribution, fee } = await opts.signer.requests();
+  step("Fetching the output distribution from your node…");
+  const distResp = await opts.io.node("/json_rpc", distribution);
+  const id = `sweep:${opts.swapId}`;
+  const { get_outs_body } = await opts.signer.plan(id, JSON.stringify({ inputs: [input], distribution: JSON.parse(distResp) }));
+  step("Fetching ring members (one sorted request)…");
+  const getOuts = await opts.io.node("/get_outs", get_outs_body); // exactly once, never retried
+  const feeResp = await opts.io.node("/json_rpc", fee);
+  step("Recovering the swap key and signing the sweep inside the zero-network worker…");
+  const intent = { network: opts.network, kind: "ptlc_refund_sweep", swap_id: opts.swapId, s_b: opts.sB, fee_priority: opts.feePriority ?? 2 };
+  const signed: SignedTx = JSON.parse(await opts.signer.sweep(id, {
+    get_outs_response: getOuts, fee_estimate: feeResp, sealed_hex: opts.sealedHex, pin: opts.pin, journal_hex: opts.journalHex, intent_json: JSON.stringify(intent),
+  }));
+  opts.onSigned?.(signed);
+  await broadcast(opts.io, signed, step);
   return signed;
 }
 
@@ -92,6 +166,7 @@ export function workerSigner(worker: Worker): SignerPort {
     requests: () => call<{ distribution: string; fee: string }>({ type: "requests" }, "requests"),
     plan: (id, request_json) => call<{ get_outs_body: string; count: number }>({ type: "plan", id, request_json }, "plan"),
     sign: async (id, a) => (await call<{ result: string }>({ type: "sign", id, ...a }, "signed")).result,
+    sweep: async (id, a) => (await call<{ result: string }>({ type: "sweep", id, ...a }, "signed")).result,
   };
 }
 

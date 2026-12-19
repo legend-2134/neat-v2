@@ -12,7 +12,7 @@
 # TURNSTILE_DEV_BYPASS_TOKEN (>= 16 chars, put it in .dev.vars). Setting either bypass var while
 # RELAY_MODE is "production" makes the Worker refuse to start.
 
-name = "memoless-relay"
+name = "neat-memoless-relay"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
 workers_dev = false

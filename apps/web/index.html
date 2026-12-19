@@ -4,13 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
-    <title>SOL ⇄ XMR Wallet</title>
+    <title>Neat — Non-Custodial Solana ↔ Monero Wallet &amp; Swap Terminal</title>
+    <meta name="description" content="Neat: native XMR on Solana. Straight, unfreezable, no wrappers. Non-custodial Solana ↔ Monero wallet and swap terminal." />
+    <meta name="application-name" content="Neat" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <header>
-      <h1>SOL ⇄ XMR</h1>
-      <p class="sub">Non-custodial Solana ↔ Monero wallet &amp; THORChain swap interface</p>
+      <h1>Neat</h1>
+      <p class="tagline">Native XMR on Solana. Straight, unfreezable, no wrappers.</p>
+      <p class="sub">Non-Custodial Solana ↔ Monero Wallet &amp; Swap Terminal</p>
     </header>
     <main>
       <section class="card" id="wallet-card">
@@ -80,12 +83,19 @@
         <div id="settings-error" class="err"></div>
       </section>
 
+      <section class="card hidden" id="resume-card">
+        <h2>Resume in-flight swaps</h2>
+        <p class="small muted">Swaps interrupted by a reload or crash. Each row reads the escrow on Solana and offers the one safe next step (journaled before every broadcast).</p>
+        <div id="resume-list"></div>
+        <div id="resume-status" class="status"></div>
+      </section>
+
       <section class="card" id="journal-card">
         <h2>Pending swaps</h2>
         <pre id="journal" class="mono small">—</pre>
       </section>
     </main>
-    <footer>Keys never leave this browser. THORChain swaps settle through THORChain vaults; P2P swaps use the xmr-ptlc escrow.</footer>
+    <footer>Neat is non-custodial: keys never leave this browser. THORChain swaps settle through THORChain vaults; P2P swaps settle through the open-source xmr-ptlc escrow program on Solana.</footer>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

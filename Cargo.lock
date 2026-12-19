@@ -4713,6 +4713,7 @@ dependencies = [
  "solana-transaction-error",
  "xmr-core",
  "xmr-ptlc",
+ "xmr-signer-wasm",
  "xmr-wasm",
  "zeroize",
 ]

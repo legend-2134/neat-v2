@@ -296,6 +296,7 @@ impl<S: SolanaChain, T: HttpTransport> Maker<S, T> {
             t1_claim_reveal_end: init.t1r,
             t2_slash_start: init.t2,
             status,
+            resume: Default::default(),
         }))
     }
 

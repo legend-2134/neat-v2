@@ -8,7 +8,8 @@ import {
   OtcBoard, preferOtc, rankFills, runTaker, TAKER_STEPS, TakerAbort, verifiedOffers, DEFAULT_TAKER_CONFIG,
   type Fill, type PoolStatus, type StepState, type TakerDeps, type TakerStepId,
 } from "./otc";
-import { sendXmr, startSigner, type SignerPort } from "./xmr-send";
+import { refundSweep, sendXmr, startSigner, type SignerPort } from "./xmr-send";
+import { executeResume, inspectSwap, resumableSwaps, type PendingPtlc, type ResumeDeps, type ResumePlan } from "./resume";
 import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
 import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
@@ -43,6 +44,7 @@ function persistJournal(blobHex: string) {
 
 function renderJournal() {
   $("journal").textContent = vault ? JSON.stringify(JSON.parse(vault.journalPending()), null, 1) : "unlock the vault";
+  renderResume();
 }
 
 function row(label: string, value: string): HTMLElement {
@@ -69,6 +71,7 @@ function renderWallets(ws: StdWallet[]) {
         account = await connect(w);
         wallet = w;
         $("sol-account").textContent = account.address;
+        void inspectAll();
         if (dir === "xmr_to_sol" && !$<HTMLInputElement>("dest").value) $<HTMLInputElement>("dest").value = account.address;
       } catch (e) { status((e as Error).message, true); }
     };
@@ -89,6 +92,7 @@ function onVault(v: wasm.Vault) {
   if (dir === "sol_to_xmr") $<HTMLInputElement>("dest").value = v.address("mainnet");
   renderJournal();
   void refreshReceived();
+  void inspectAll();
 }
 
 async function refreshReceived() {
@@ -313,13 +317,7 @@ async function takeOtc(fill: Fill) {
         signatureStatus: (sg) => signatureStatus(rpcUrl, sg),
       },
       signTransaction: (tx) => signTransaction(w, acct, tx, SOL_CHAIN),
-      lockXmr: (intent) => sendXmr({
-        swapId: intent.swapId,
-        intent: { network: intent.network, kind: "ptlc_lock", destination: intent.destination, amount: intent.amount },
-        sealedHex: v.sealedHex(), pin, unspentRequest: v.lwsRequest(intent.network, "unspent_outs"),
-        io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
-        signer: sp, onStep: (m) => otcStatus(m),
-      }),
+      lockXmr: lockXmrWith(v, pin, sp, (m) => otcStatus(m)),
       journal: (entry) => persistJournal(v.journalRecord(entry)),
       progress: (p) => { store.set(`xmr-sol-otc-${p.swap_id || "new"}`, JSON.stringify(p)); store.set("xmr-sol-otc-last", p.swap_id); },
       nowUnix,
@@ -336,6 +334,152 @@ async function takeOtc(fill: Fill) {
       : a ? "\nNothing was sent from your vault." : ""), true);
   } finally {
     otcBusy = false;
+  }
+}
+
+function lockXmrWith(v: wasm.Vault, pin: string, sp: SignerPort, onStep: (m: string) => void): TakerDeps["lockXmr"] {
+  return (intent, onSigned) => sendXmr({
+    swapId: intent.swapId,
+    intent: { network: intent.network, kind: "ptlc_lock", destination: intent.destination, amount: intent.amount },
+    sealedHex: v.sealedHex(), pin, unspentRequest: v.lwsRequest(intent.network, "unspent_outs"),
+    io: { lws: (p, b) => moneroPost(settings.moneroLws, p, b), node: (p, b) => moneroPost(settings.moneroNode, p, b) },
+    signer: sp, onStep,
+    // Journals the lock tx hash + output BEFORE the broadcast.
+    onSigned: (sg) => onSigned?.({ tx_hash: sg.tx_hash, payment_output: sg.payment_output }),
+  });
+}
+
+// ---------------------------------------------------------------- resume in-flight swaps (crash recovery)
+
+const resumePlans = new Map<string, ResumePlan>();
+let resumeBusy = false;
+
+function resumeStatus(msg: string, bad = false) {
+  const el = $("resume-status");
+  el.textContent = msg;
+  el.className = bad ? "status bad" : "status";
+}
+
+function pendingPtlc(): PendingPtlc[] {
+  return vault ? resumableSwaps(JSON.parse(vault.journalPending())) : [];
+}
+
+function renderResume() {
+  const card = $("resume-card");
+  const swaps = pendingPtlc();
+  card.classList.toggle("hidden", swaps.length === 0);
+  $("resume-list").replaceChildren(...swaps.map((e) => {
+    const div = document.createElement("div");
+    div.className = "resume-row";
+    const plan = resumePlans.get(e.swap_id);
+    const head = document.createElement("div");
+    head.className = "mono small";
+    head.textContent = `${short(e.swap_id)} · ${e.status} · step ${e.step || "—"} · ${formatUnits(BigInt(e.amount_piconeros || "0"), XMR_DECIMALS)} XMR → ${formatUnits(BigInt(e.amount_lamports || "0"), SOL_DECIMALS)} SOL`;
+    const note = document.createElement("div");
+    note.className = "small muted";
+    note.textContent = plan
+      ? `escrow ${plan.escrowState} @ slot ${plan.slot}: ${plan.note}${plan.slotsToT2 !== undefined ? ` (~${Math.max(0, Math.round(Number(plan.slotsToT2) * 0.4 / 60))} min)` : ""}`
+      : "not inspected yet";
+    const buttons = document.createElement("div");
+    buttons.className = "buttons";
+    const btn = (label: string, fn: () => void, primary = false) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.disabled = resumeBusy;
+      if (primary) b.className = "primary";
+      b.onclick = fn;
+      buttons.append(b);
+    };
+    btn("Check", () => void inspectOne(e));
+    if (plan?.action === "continue_or_abort") {
+      btn("Continue (lock XMR)", () => void runResume(e, plan, "continue"), true);
+      btn("Abort", () => void runResume(e, plan, "abort"));
+    } else if (plan && plan.action !== "wait" && plan.action !== "error") {
+      btn(plan.label, () => void runResume(e, plan), true);
+    }
+    div.append(head, note, buttons);
+    return div;
+  }));
+}
+
+function resumeDeps(): ResumeDeps {
+  if (!wallet || !account) throw new Error("connect the Solana wallet that took the swap");
+  if (!vault) throw new Error("unlock the vault");
+  const w = wallet, acct = account, v = vault;
+  const rpcUrl = settings.solanaRpc;
+  const pin = $<HTMLInputElement>("pin").value;
+  const io = { lws: (p: string, b: string) => moneroPost(settings.moneroLws, p, b), node: (p: string, b: string) => moneroPost(settings.moneroNode, p, b) };
+  const signer = async () => (signerPort ??= await startSigner(signerWasmUrl));
+  return {
+    board: new OtcBoard(settings.otcBoard),
+    signer: { address: acct.address, signMessage: (m) => signMessage(w, acct, m) },
+    verify: (p, m, sg) => wasm.ed25519Verify(p, m, sg),
+    wasm: {
+      decodeEscrow: (d) => wasm.decodeEscrow(d),
+      verifyLockClaimPartial: (t, p, a, b, e) => wasm.verifyLockClaimPartial(t, p, a, b, e),
+      verifyLockClaimSigned: (t, p, a, b, e) => wasm.verifyLockClaimSigned(t, p, a, b, e),
+      finalizeClaimTx: (id, p, a, e, bh) => {
+        const s = wasm.PtlcSession.fromJournal(v, id);
+        try { return s.finalizeClaimTx(p, a, e, bh); } finally { s.free(); }
+      },
+      slashGriefTx: (p, a, e, bh) => wasm.slashGriefTx(p, a, e, bh),
+      closeEscrowTx: (p, c, e, bh) => wasm.closeEscrowTx(p, c, e, bh),
+    },
+    solana: {
+      getAccountInfo: (a, c) => getAccountInfo(rpcUrl, a, c),
+      getSlot: () => getSlot(rpcUrl, "processed"),
+      latestBlockhash: () => latestBlockhash(rpcUrl),
+      sendTransaction: (t) => sendTransaction(rpcUrl, t),
+      signatureStatus: (sg) => signatureStatus(rpcUrl, sg),
+    },
+    signTransaction: (tx) => signTransaction(w, acct, tx, SOL_CHAIN),
+    progress: (p) => store.set(`xmr-sol-otc-${p.swap_id}`, JSON.stringify(p)),
+    nowUnix,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    pending: () => JSON.parse(v.journalPending()),
+    journalUpdate: (id, patch) => persistJournal(v.journalUpdate(id, JSON.stringify(patch))),
+    refundSweep: async (req) => {
+      if (pin.length < 6) throw new Error("enter the vault PIN (the signer re-unseals the vault and journal for the sweep)");
+      if (!settings.moneroNode) throw new Error("configure your Monero node URL in Settings");
+      return refundSweep({
+        swapId: req.swapId, network: OTC_XMR_NET, sealedHex: v.sealedHex(), pin, journalHex: store.get("xmr-sol-journal"),
+        sB: req.sB, lockTxHash: req.lockTxHash, lockOutput: req.lockOutput, io, signer: await signer(),
+        onStep: (m) => resumeStatus(m), onSigned: (sg) => req.onSigned(sg.tx_hash),
+      });
+    },
+    lockXmr: (intent, onSigned) => signer().then((sp) => lockXmrWith(v, pin, sp, (m) => resumeStatus(m))(intent, onSigned)),
+  };
+}
+
+async function inspectOne(e: PendingPtlc) {
+  try {
+    const { plan } = await inspectSwap(resumeDeps(), e, DEFAULT_TAKER_CONFIG.revealGuardSlots);
+    resumePlans.set(e.swap_id, plan);
+    resumeStatus("");
+  } catch (err) { resumeStatus((err as Error).message, true); }
+  renderResume();
+}
+
+async function inspectAll() {
+  if (!vault || !account || !settings.solanaRpc) return;
+  for (const e of pendingPtlc()) await inspectOne(e);
+}
+
+async function runResume(e: PendingPtlc, plan: ResumePlan, choice?: "continue" | "abort") {
+  if (resumeBusy) return;
+  resumeBusy = true;
+  renderResume();
+  try {
+    const out = await executeResume(resumeDeps(), { ...DEFAULT_TAKER_CONFIG, programId: e.program_id || PROGRAM_ID_ENV, network: OTC_XMR_NET }, e, plan, choice);
+    resumeStatus(`${short(e.swap_id)}: ${out.action} done${out.sigs.length ? ` (${out.sigs.join(", ")})` : ""}${out.xmrSweepTx ? `\nXMR sweep ${out.xmrSweepTx}` : ""}${out.result ? `\nfinalize_claim ${out.result.finalizeSig}` : ""}`);
+  } catch (err) {
+    const a = err instanceof TakerAbort ? err : null;
+    resumeStatus(`${short(e.swap_id)}: ${a ? `${a.reason}: ` : ""}${(err as Error).message}`, true);
+  } finally {
+    resumeBusy = false;
+    resumePlans.delete(e.swap_id);
+    renderJournal();
+    void inspectOne(e);
   }
 }
 

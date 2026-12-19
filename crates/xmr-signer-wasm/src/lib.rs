@@ -11,6 +11,10 @@
 //! 4. `get_fee_estimate` (caller) -> [`fee::parse_fee_estimate`]
 //! 5. [`tx::build_and_sign`] -> raw tx, hash, key images, fee, weight (self-verified)
 //!
+//! The `ptlc_refund_sweep` intent ([`api::refund_sweep_with_vault`]) reuses steps 1-4 for the
+//! XMR lock output and, after recovering the shared wallet from the sealed journal and the
+//! counterparty's revealed share, sweeps it to the vault with [`tx::build_and_sign_sweep`].
+//!
 //! [`api`] holds the JSON-level pure functions; [`bindings`] the thin `wasm-bindgen` wrappers.
 
 pub mod api;
@@ -67,6 +71,8 @@ pub enum Error {
     Ownership(String),
     #[error("vault: {0}")]
     Vault(String),
+    #[error("refund recovery: {0}")]
+    Recovery(String),
     #[error("transaction construction: {0}")]
     Send(String),
     #[error("self-verification failed: {0}")]

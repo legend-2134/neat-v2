@@ -12,7 +12,7 @@ use otc_board::rpc::JsonRpcSolana;
 use solana_address::Address;
 
 #[derive(Parser, Debug)]
-#[command(name = "otc-board", about = "Zero-custody XMR<->SOL OTC board and handshake relay")]
+#[command(name = "otc-board", about = "Neat OTC board: zero-custody XMR<->SOL offer board and handshake relay")]
 struct Cli {
     /// Listen address.
     #[arg(long, env = "OTC_BIND", default_value = "127.0.0.1:8787")]

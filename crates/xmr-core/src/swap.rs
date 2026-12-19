@@ -50,6 +50,16 @@ impl PartyKeys {
         Self { role, s, v, spend_pub, view_pub }
     }
 
+    /// Rebuilds a party from journaled shares (crash recovery). Both shares must be
+    /// canonical and non-zero, exactly as [`generate`](Self::generate) produces them.
+    pub fn from_shares(role: Role, s: &[u8; 32], v: &[u8; 32]) -> Result<Self> {
+        let s = Zeroizing::new(canonical_nonzero(s).ok_or(Error::InvalidScalar)?);
+        let v = Zeroizing::new(canonical_nonzero(v).ok_or(Error::InvalidScalar)?);
+        let spend_pub = EdwardsPoint::mul_base(&s);
+        let view_pub = EdwardsPoint::mul_base(&v);
+        Ok(Self { role, s, v, spend_pub, view_pub })
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -275,6 +285,16 @@ mod tests {
 
     fn ctx() -> SwapContext {
         SwapContext { swap_id: [9; 32], alice_sol_pubkey: [0xa1; 32], bob_sol_pubkey: [0xb0; 32] }
+    }
+
+    #[test]
+    fn from_shares_rebuilds_the_same_party() {
+        let a = PartyKeys::generate(Role::Alice, &mut OsRng);
+        let b = PartyKeys::from_shares(Role::Alice, &a.spend_share().to_bytes(), &a.view_share().to_bytes()).unwrap();
+        assert_eq!(a.announce(), b.announce());
+        assert_eq!(b.role(), Role::Alice);
+        assert_eq!(PartyKeys::from_shares(Role::Bob, &[0; 32], &[1; 32]).unwrap_err(), Error::InvalidScalar);
+        assert_eq!(PartyKeys::from_shares(Role::Bob, &[1; 32], &[0xff; 32]).unwrap_err(), Error::InvalidScalar);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 // Zero-network signing worker. The main thread transfers the signer wasm bytes in;
 // the worker instantiates them synchronously and then deletes every network API from
 // its own global scope before handling any request. Spend keys exist only inside
-// the wasm call (`buildAndSign` unseals the vault from the sealed blob + PIN).
-import { buildAndSign, decoyRequest, distributionRequest, feeEstimateRequest, initSync, type DecoyPlan } from "./signer-wasm/xmr_signer_wasm.js";
+// the wasm call (`buildAndSign` unseals the vault from the sealed blob + PIN;
+// `buildRefundSweep` also unseals the journal and recovers the swap key there).
+import { buildAndSign, buildRefundSweep, decoyRequest, distributionRequest, feeEstimateRequest, initSync, type DecoyPlan } from "./signer-wasm/xmr_signer_wasm.js";
 
 const scope = self as unknown as Record<string, unknown> & { postMessage(m: unknown): void };
 const plans = new Map<string, DecoyPlan>();
@@ -39,6 +40,15 @@ self.onmessage = (ev: MessageEvent) => {
         plans.delete(m.id as string); // consumed by buildAndSign; never reusable
         const out = buildAndSign(plan, m.get_outs_response as string, m.fee_estimate as string, m.sealed_hex as string,
           m.pin as string, new Uint8Array(), m.intent_json as string);
+        scope.postMessage({ type: "signed", id: m.id, result: out });
+        return;
+      }
+      case "sweep": {
+        const plan = plans.get(m.id as string);
+        if (!plan) throw new Error("no decoy plan for this sweep (plans are single-use)");
+        plans.delete(m.id as string);
+        const out = buildRefundSweep(plan, m.get_outs_response as string, m.fee_estimate as string, m.sealed_hex as string,
+          m.pin as string, new Uint8Array(), m.journal_hex as string, m.intent_json as string);
         scope.postMessage({ type: "signed", id: m.id, result: out });
         return;
       }

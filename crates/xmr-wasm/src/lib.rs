@@ -87,6 +87,14 @@ impl Vault {
     pub fn journal_pending(&self) -> String {
         self.0.journal_pending_json()
     }
+
+    /// Patches a journaled xmr-ptlc entry (`{status?, step?, xmr_lock_tx_hash?, lock_output?,
+    /// sweep_tx_hash?, revealed_secret?}`) and returns the sealed journal blob (hex) to persist BEFORE the next
+    /// broadcast. A `revealed_secret` must open the journaled counterparty spend point.
+    #[wasm_bindgen(js_name = journalUpdate)]
+    pub fn journal_update(&mut self, swap_id_hex: &str, patch_json: &str) -> Result<String, JsError> {
+        js(self.0.journal_update(swap_id_hex, patch_json))
+    }
 }
 
 /// Validates a THORChain XMR destination / refund address (standard mainnet or
@@ -106,6 +114,14 @@ impl PtlcSession {
     #[wasm_bindgen(constructor)]
     pub fn new(role: &str, swap_id_hex: &str, alice_sol: &str, bob_sol: &str) -> Result<PtlcSession, JsError> {
         js(core::Session::new(role, swap_id_hex, alice_sol, bob_sol)).map(PtlcSession)
+    }
+
+    /// Crash recovery: rebuilds the session for `swap_id_hex` from the vault's loaded journal
+    /// inside wasm (shares, swap context, verified counterparty). Nothing secret is returned;
+    /// `finalizeClaimTx` works on the rebuilt session exactly as before the reload.
+    #[wasm_bindgen(js_name = fromJournal)]
+    pub fn from_journal(vault: &Vault, swap_id_hex: &str) -> Result<PtlcSession, JsError> {
+        js(core::Session::from_journal(&vault.0, swap_id_hex)).map(PtlcSession)
     }
 
     /// Round 1: JSON `{spend_pub, view_pub}` (hex).
@@ -139,6 +155,14 @@ impl PtlcSession {
         js(self.0.journal_entry_with_status(pda, counterparty_sol, t1c, t1r, t2, status))
     }
 
+    /// Journal entry from public progress JSON (see `core::Session::journal_entry_progress`);
+    /// includes our shares and the counterparty's view share: feed straight into
+    /// `Vault.journalRecord`, never display.
+    #[wasm_bindgen(js_name = journalEntryProgress)]
+    pub fn journal_entry_progress(&self, progress_json: &str, status: &str) -> Result<String, JsError> {
+        js(self.0.journal_entry_progress(progress_json, status))
+    }
+
     /// Unsigned `finalize_claim` transaction (base64, zero signatures): accounts
     /// `[alice (signer, writable), escrow (writable)]`, data `[2] || s_a`. Alice only,
     /// after `verify`. `s_a` leaves wasm only inside this transaction (revealed on-chain by design).
@@ -146,6 +170,20 @@ impl PtlcSession {
     pub fn finalize_claim_tx(&self, program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> Result<String, JsError> {
         js(self.0.finalize_claim_tx(program_id, alice, escrow, recent_blockhash))
     }
+}
+
+/// Unsigned `slash_grief` (base64, one zeroed signature slot): accounts `[alice (signer,
+/// writable), escrow (writable)]`, data `[6]`. Valid in any non-terminal state at slot >= t2.
+#[wasm_bindgen(js_name = slashGriefTx)]
+pub fn slash_grief_tx(program_id: &str, alice: &str, escrow: &str, recent_blockhash: &str) -> Result<String, JsError> {
+    js(otc::slash_grief_tx_b64(program_id, alice, escrow, recent_blockhash))
+}
+
+/// Unsigned `close_escrow` (base64): accounts `[closer (signer, writable), escrow (writable)]`,
+/// data `[7]`. Alice closes after Refunded / Slashed, Bob after Claimed (recovers the rent).
+#[wasm_bindgen(js_name = closeEscrowTx)]
+pub fn close_escrow_tx(program_id: &str, closer: &str, escrow: &str, recent_blockhash: &str) -> Result<String, JsError> {
+    js(otc::close_escrow_tx_b64(program_id, closer, escrow, recent_blockhash))
 }
 
 /// Decodes the 232-byte xmr-ptlc escrow account (base64 account data) into JSON

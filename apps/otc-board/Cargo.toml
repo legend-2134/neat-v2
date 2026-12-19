@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Zero-custody OTC board for XMR<->SOL PTLC swaps: signed offers, anti-spam, and a signed handshake relay that hard-rejects secret spend scalars."
+description = "Neat zero-custody OTC board for XMR<->SOL PTLC swaps: signed offers, anti-spam, and a signed handshake relay that hard-rejects secret spend scalars."
 
 [lib]
 path = "src/lib.rs"

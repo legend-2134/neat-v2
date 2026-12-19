@@ -1,5 +1,5 @@
 {
-  "name": "xmr-sol-web",
+  "name": "neat-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -20,5 +20,6 @@
   },
   "dependencies": {
     "qrcode-generator": "^2.0.4"
-  }
+  },
+  "description": "Neat \u2014 Non-Custodial Solana \u2194 Monero Wallet & Swap Terminal"
 }
