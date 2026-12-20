@@ -21,9 +21,22 @@ import {
   deriveRouteKeyset,
   getUnlockedZkVault,
   loadEncryptedZkVault,
+  loadZkRoute,
   lockZkVault,
+  saveZkRoute,
   unlockZkVault,
+  type ZkRouteRecord,
 } from "../railgun/vault";
+import {
+  assertBroadcasterSolvency,
+  assertNoEntryEoaInLeg2,
+  assertNonGaslessSwiftQuote,
+  buildAtomicRelayAdaptMayanCalls,
+  computeExactPostUnshieldWeth,
+  computeZkQuoteClarity,
+  generateUnevenChunkSplitsBps,
+  planStaggeredExitChunks,
+} from "../railgun/exit";
 import {
   buildDebridgeUrl,
   buildRelayAdaptMayanExitCalldata,
@@ -177,15 +190,19 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
   const mayanForwarder = "0x337685fdaB40D39bd02028545a4FfA7D287cC3E2";
   const dummyMayanCalldata = "0x123456780000000000000000000000000000000000000000000000000000000000000001";
 
-  it("constructs exact unshield -> ERC20.approve -> MayanSwift calldata pinned to RelayAdapt and exitRecoveryEOA", () => {
-    const amount = 250_000_000_000_000_000n;
+  it("constructs exact 3-call sequence: WETH.approve(exactNet) -> MayanForwarder -> WETH.approve(0)", () => {
+    const grossAmount = 250_000_000_000_000_000n;
+    const { unshieldFeeWei, exactNetWethWei } = computeExactPostUnshieldWeth(grossAmount);
+    expect(unshieldFeeWei).toBe((grossAmount * 25n) / 10_000n);
+    expect(exactNetWethWei).toBe(grossAmount - unshieldFeeWei);
+
     const plan = buildRelayAdaptMayanExitCalldata({
       chain: "arbitrum",
       ppoiStatus: "spendable",
       entryEoaAddress: ks.entryWallet.address,
       exitRecoveryEoaAddress: ks.exitRecoveryWallet.address,
       unshieldTokenAddress: ZK_CHAINS.arbitrum.wethAddress,
-      unshieldAmountWei: amount,
+      unshieldAmountWei: grossAmount,
       mayanForwarderAddress: mayanForwarder,
       mayanSwapCalldata: dummyMayanCalldata,
     });
@@ -193,23 +210,170 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
     expect(plan.relayAdaptContract).toBe(ZK_CHAINS.arbitrum.relayAdapt);
     expect(plan.refundAddress).toBe(ks.exitRecoveryWallet.address);
     expect(plan.refundAddress.toLowerCase()).not.toBe(ks.entryWallet.address.toLowerCase());
+    expect(plan.grossUnshieldWethWei).toBe(grossAmount);
+    expect(plan.exactNetWethWei).toBe(exactNetWethWei);
     expect(plan.unshieldERC20Amounts).toEqual([
-      { tokenAddress: ZK_CHAINS.arbitrum.wethAddress, amount },
+      { tokenAddress: ZK_CHAINS.arbitrum.wethAddress, amount: grossAmount },
     ]);
-    expect(plan.crossContractCalls).toHaveLength(2);
+    expect(plan.crossContractCalls).toHaveLength(3);
 
-    // Call 0: WETH.approve(mayanForwarder, amount)
+    const iface = new Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
+
+    // Call 0: WETH.approve(mayanForwarder, exactNetWethWei) — exact post-0.25%-unshield amount!
     const approveCall = plan.crossContractCalls[0];
     expect(approveCall.to).toBe(ZK_CHAINS.arbitrum.wethAddress);
-    const iface = new Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
-    const decoded = iface.decodeFunctionData("approve", approveCall.data!);
-    expect(decoded[0]).toBe(mayanForwarder);
-    expect(decoded[1]).toBe(amount);
+    const decodedApprove = iface.decodeFunctionData("approve", approveCall.data!);
+    expect(decodedApprove[0]).toBe(mayanForwarder);
+    expect(decodedApprove[1]).toBe(exactNetWethWei);
 
     // Call 1: MayanSwift forwarder swap
     const swapCall = plan.crossContractCalls[1];
     expect(swapCall.to).toBe(mayanForwarder);
     expect(swapCall.data).toBe(dummyMayanCalldata);
+    expect(swapCall.value).toBe(0n);
+
+    // Call 2: WETH.approve(mayanForwarder, 0n) — leaves ZERO residual allowance on shared RelayAdapt!
+    const revokeCall = plan.crossContractCalls[2];
+    expect(revokeCall.to).toBe(ZK_CHAINS.arbitrum.wethAddress);
+    const decodedRevoke = iface.decodeFunctionData("approve", revokeCall.data!);
+    expect(decodedRevoke[0]).toBe(mayanForwarder);
+    expect(decodedRevoke[1]).toBe(0n);
+  });
+
+  it("enforces Broadcaster fee solvency, rejects Blink/gasless quotes, and hard-bans entryEOA in any Leg 2 path", () => {
+    // Broadcaster fee solvency check
+    expect(() => assertBroadcasterSolvency(1_000n, 900n, 100n)).not.toThrow();
+    expect(() => assertBroadcasterSolvency(1_000n, 900n, 101n)).toThrow(/Insufficient spendable 0zk WETH/);
+
+    // Non-gasless SWIFT quote guard
+    const relayAdapt = ZK_CHAINS.arbitrum.relayAdapt;
+    expect(() =>
+      assertNonGaslessSwiftQuote({ type: "SWIFT", gasless: false }, relayAdapt, ks.exitRecoveryWallet.address),
+    ).not.toThrow();
+    expect(() =>
+      assertNonGaslessSwiftQuote({ type: "BLINK" }, relayAdapt, ks.exitRecoveryWallet.address),
+    ).toThrow(/gasless\/Blink quotes are forbidden/);
+    expect(() =>
+      assertNonGaslessSwiftQuote({ type: "SWIFT", gasless: true }, relayAdapt, ks.exitRecoveryWallet.address),
+    ).toThrow(/gasless\/Blink quotes are forbidden/);
+    expect(() =>
+      assertNonGaslessSwiftQuote({ type: "MCTP" }, relayAdapt, ks.exitRecoveryWallet.address),
+    ).toThrow(/Expected non-gasless Mayan SWIFT/);
+
+    // Hard ban on entryEOA in any Leg 2 role
+    expect(() =>
+      assertNoEntryEoaInLeg2(ks.entryWallet.address, {
+        exitRecoveryEoa: ks.entryWallet.address,
+      }),
+    ).toThrow(/SECURITY ABORT: entryEOA/);
+    expect(() =>
+      assertNoEntryEoaInLeg2(ks.entryWallet.address, {
+        mayanForwarder: ks.entryWallet.address.toLowerCase(),
+      }),
+    ).toThrow(/SECURITY ABORT: entryEOA/);
+    expect(() =>
+      buildAtomicRelayAdaptMayanCalls({
+        chain: "arbitrum",
+        ppoiStatus: "spendable",
+        entryEoaAddress: ks.entryWallet.address,
+        exitRecoveryEoaAddress: ks.entryWallet.address,
+        grossUnshieldWethWei: 100_000_000_000_000_000n,
+        mayanForwarderAddress: mayanForwarder,
+        mayanSwapCalldata: dummyMayanCalldata,
+      }),
+    ).toThrow(/SECURITY ABORT: entryEOA/);
+  });
+
+  it("plans staggered multi-chunk exits with uneven CSPRNG splits, persists them cleanly, and separates Actual Fees vs Kept in Vault", async () => {
+    for (let k = 0; k < 20; k++) {
+      const s2 = generateUnevenChunkSplitsBps(2);
+      expect(s2.reduce((a, b) => a + b, 0)).toBe(10_000);
+      expect(s2[0]).not.toBe(5_000); // avoids exact 50/50 fingerprint
+      const s3 = generateUnevenChunkSplitsBps(3);
+      expect(s3.reduce((a, b) => a + b, 0)).toBe(10_000);
+      expect(s3.every((v) => v >= 2_000)).toBe(true);
+    }
+
+    const ppoiUntil = 1_800_000_000;
+    const totalWeth = 1_000_000_000_000_000_000n;
+    const splits = generateUnevenChunkSplitsBps(3);
+    const chunks = planStaggeredExitChunks(
+      totalWeth,
+      [
+        { address: "F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G", shareBps: splits[0] },
+        { address: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM", shareBps: splits[1] },
+        { address: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j", shareBps: splits[2] },
+      ],
+      ppoiUntil,
+    );
+    expect(chunks).toHaveLength(3);
+    expect(chunks.reduce((acc, c) => acc + BigInt(c.grossUnshieldWethWei), 0n)).toBe(totalWeth);
+    expect(chunks[0].releaseAfterUnix).toBeGreaterThanOrEqual(ppoiUntil);
+    expect(chunks[1].releaseAfterUnix).toBeGreaterThanOrEqual(chunks[0].releaseAfterUnix + 25 * 60);
+    expect(chunks[2].releaseAfterUnix).toBeGreaterThanOrEqual(chunks[1].releaseAfterUnix + 25 * 60);
+
+    // Multi-chunk persistence round-trip
+    const rec: ZkRouteRecord = {
+      id: "zk_test_chunks_1",
+      chain: "arbitrum",
+      routeIndex: 3,
+      createdAtUnix: ppoiUntil - 3600,
+      updatedAtUnix: ppoiUntil - 3600,
+      phase: "ppoi_standby",
+      ppoiStatus: "pending_standby",
+      ppoiStandbyUntilUnix: ppoiUntil,
+      solSender: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j",
+      solDestination: chunks[0].destinationSol,
+      solAmountLamports: "10000000000",
+      entryEoaAddress: ks.entryWallet.address,
+      exitRecoveryEoaAddress: ks.exitRecoveryWallet.address,
+      railgunAddress: "0zk1test",
+      residualPct: 10,
+      gasReserveWei: ZK_CHAINS.arbitrum.gasReserveWei.toString(),
+      exitChunks: chunks,
+    };
+    await saveZkRoute(rec);
+    const loaded = await loadZkRoute("zk_test_chunks_1");
+    expect(loaded?.exitChunks).toHaveLength(3);
+    expect(loaded?.exitChunks?.[1].grossUnshieldWethWei).toBe(chunks[1].grossUnshieldWethWei);
+
+    // Fee vs Kept in Vault clarity math: 10% residual MUST NOT be counted as a fee!
+    const quote = await estimateZkMultiLegQuote({
+      chain: "arbitrum",
+      solLamports: 10_000_000_000n, // 10 SOL (~$1,000)
+      residualPct: 10,
+      fetchDebridgeImpl: async () => ({
+        chain: "arbitrum",
+        srcLamportsIn: 10_010_000_000n,
+        srcOperatingExpenseLamports: 10_000_000n,
+        srcUsdValue: 1_000,
+        dstEthOutWei: 400_500_000_000_000_000n, // 0.4005 ETH
+        dstUsdValue: 998,
+        recommendedSlippageBps: 50,
+        etaSeconds: 10,
+      }),
+      fetchMayanImpl: async (p) => ({
+        quoteType: "SWIFT",
+        inputWethWei: p.amountInWei,
+        // At 25 SOL/ETH, ~0.3578 WETH -> ~8.93 SOL
+        expectedSolOut: (Number(p.amountInWei) / 1e18) * 24.95,
+        minSolOut: (Number(p.amountInWei) / 1e18) * 24.7,
+        etaSeconds: 6,
+        clientEta: "6s",
+        rawQuote: {} as never,
+      }),
+    });
+    const clarity = computeZkQuoteClarity(quote);
+    // Kept in vault (~10% residual + 0.0005 ETH reserve) is ~1 SOL (~$100)
+    expect(clarity.keptInVault.approxSolValue).toBeGreaterThan(0.95);
+    expect(clarity.keptInVault.approxSolValue).toBeLessThan(1.05);
+    // True actual fees should be ~0.8%-1.5% (NOT 11%!)
+    expect(clarity.actualFees.effectiveFeePct).toBeGreaterThan(0.4);
+    expect(clarity.actualFees.effectiveFeePct).toBeLessThan(2.0);
+    expect(clarity.totalValuePreservedSol).toBeCloseTo(
+      clarity.estimatedNetSolOut + clarity.keptInVault.approxSolValue,
+      6,
+    );
   });
 
   it("hard-aborts if PPOI is not spendable or if exitRecoveryEOA collides with entryEOA", () => {
@@ -239,7 +403,7 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
         mayanForwarderAddress: mayanForwarder,
         mayanSwapCalldata: dummyMayanCalldata,
       }),
-    ).toThrow(/exitRecoveryEOA must differ from entryEOA/);
+    ).toThrow(/SECURITY ABORT: entryEOA/);
   });
 
   it("contains zero innerHTML/outerHTML/insertAdjacentHTML/eval/Math.random sinks in all new ZK files", () => {
@@ -247,6 +411,8 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
       "../railgun/constants.ts",
       "../railgun/vault.ts",
       "../railgun/engine.ts",
+      "../railgun/broadcaster.ts",
+      "../railgun/exit.ts",
       "../railgun/ui.ts",
       "../lib/zkRoute.ts",
     ];

@@ -1335,6 +1335,51 @@ dialog details {
 #zk-recovery-panel .choices {
   flex-wrap: wrap;
 }
+.zk-dest-list,
+.zk-chunk-list,
+#zk-proof-box {
+  display: grid;
+  gap: 8px;
+}
+.zk-dest-row {
+  gap: 6px;
+}
+.zk-dest-row input {
+  flex: 1;
+}
+.zk-section-head {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--amber);
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+.zk-section-head:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.zk-section-vault {
+  color: var(--green);
+}
+.zk-waku-bar {
+  flex-wrap: wrap;
+}
+#zk-proof-bar {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--green);
+}
+.zk-chunk-row {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #10131a;
+  display: grid;
+  gap: 6px;
+}
 @media (max-width: 520px) {
   .rail-switch {
     grid-template-columns: 1fr;

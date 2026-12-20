@@ -5,7 +5,7 @@
 //
 // 100% browser-side, zero Neat servers, zero custody, CSPRNG jitter only.
 
-import { Interface, formatEther, isAddress, type ContractTransaction } from "ethers";
+import { formatEther } from "ethers";
 import type { Quote as MayanQuote } from "@mayanfinance/swap-sdk";
 import { base58Encode } from "../base58";
 import { signAndSend, type StdAccount, type StdWallet } from "../wallet";
@@ -31,21 +31,48 @@ import {
   getUnlockedZkVault,
   loadZkRoute,
   saveZkRoute,
-  type ZkPpoiStatus,
   type ZkRouteRecord,
 } from "../railgun/vault";
 import {
-  createPrimaryJsonRpcProvider,
-  ensureRailgunChainLoaded,
   ensureRailgunWallet,
   getEvmNativeBalance,
   shieldEntryEoaEth,
   syncZkBalancesAndPpoi,
 } from "../railgun/engine";
 
-const ERC20_APPROVE_IFACE = new Interface([
-  "function approve(address spender, uint256 amount) returns (bool)",
-]);
+import {
+  assertNoEntryEoaInLeg2,
+  buildAtomicRelayAdaptMayanCalls,
+  computeExactPostUnshieldWeth,
+  computeZkQuoteClarity,
+  executeGaslessRailgunMayanExit,
+  fetchMayanExplorerStatus,
+  generateUnevenChunkSplitsBps,
+  planStaggeredExitChunks,
+  pollZkExitMayanDelivery,
+  type AtomicRelayAdaptMayanInput,
+  type AtomicRelayAdaptMayanPlan,
+  type GaslessExitExecutionResult,
+  type MayanExplorerStatus,
+  type ZkQuoteClarityBreakdown,
+} from "../railgun/exit";
+
+export {
+  assertNoEntryEoaInLeg2,
+  buildAtomicRelayAdaptMayanCalls,
+  computeExactPostUnshieldWeth,
+  computeZkQuoteClarity,
+  executeGaslessRailgunMayanExit,
+  fetchMayanExplorerStatus,
+  generateUnevenChunkSplitsBps,
+  planStaggeredExitChunks,
+  pollZkExitMayanDelivery,
+  type AtomicRelayAdaptMayanInput,
+  type AtomicRelayAdaptMayanPlan,
+  type GaslessExitExecutionResult,
+  type MayanExplorerStatus,
+  type ZkQuoteClarityBreakdown,
+};
 
 /** Rejection-sampled CSPRNG integer in [min, max] inclusive (uses crypto.getRandomValues). */
 export function csprngIntInclusive(min: number, max: number): number {
@@ -404,6 +431,8 @@ export interface ExecuteZkLeg1Params {
   solLamports: bigint;
   residualPct: number;
   solDestination: string;
+  /** Optional 1-3 destination wallets with CSPRNG split weights summing to 10,000 bps. */
+  solDestinations?: { address: string; shareBps: number }[];
   wallet: StdWallet;
   account: StdAccount;
   onStatus?: (msg: string, route: ZkRouteRecord) => void;
@@ -446,6 +475,10 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
     ppoiStatus: "none",
     solSender: params.account.address,
     solDestination: params.solDestination,
+    solDestinations:
+      params.solDestinations && params.solDestinations.length > 0
+        ? params.solDestinations
+        : [{ address: params.solDestination, shareBps: 10_000 }],
     solAmountLamports: params.solLamports.toString(),
     entryEoaAddress: keyset.entryWallet.address,
     exitRecoveryEoaAddress: keyset.exitRecoveryWallet.address,
@@ -562,6 +595,21 @@ export async function shieldAndTrackZkRoute(
     route.ppoiStatus = "pending_standby";
     route.ppoiStandbyUntilUnix = now + PPOI_MIN_STANDBY_SECS;
     route.recommendedExitAfterUnix = now + PPOI_MIN_STANDBY_SECS + sampleRecommendedJitterSecs();
+    // Pre-compute and persist staggered multi-chunk exit schedule in IndexedDB
+    const netShieldedAfterFee = res.shieldedWei - (res.shieldedWei * RAILGUN_SHIELD_FEE_BPS) / BPS_DENOM;
+    const residualWei = (netShieldedAfterFee * BigInt(route.residualPct)) / 100n;
+    const totalExitGross = netShieldedAfterFee - residualWei;
+    const dests =
+      route.solDestinations && route.solDestinations.length > 0
+        ? route.solDestinations
+        : [{ address: route.solDestination, shareBps: 10_000 }];
+    if (totalExitGross > 0n) {
+      route.exitChunks = planStaggeredExitChunks(
+        totalExitGross,
+        dests,
+        route.ppoiStandbyUntilUnix,
+      );
+    }
     route.lastError = undefined;
     await saveZkRoute(route);
   }
@@ -588,182 +636,63 @@ export async function refreshZkRoutePpoi(
   if (summary.ppoiStatus === "spendable" && route.phase === "ppoi_standby") {
     route.phase = "ready_for_exit";
   }
+  if (route.exitChunks && summary.ppoiStatus === "spendable") {
+    const now = Math.floor(Date.now() / 1000);
+    for (const c of route.exitChunks) {
+      if (c.status === "pending_ppoi" || c.status === "waiting_timer") {
+        c.status = now >= c.releaseAfterUnix ? "ready" : "waiting_timer";
+      }
+    }
+  }
   await saveZkRoute(route);
   return route;
 }
 
 // ============================================================================
-// Phase 2 Leg 2 Exit Scaffold: Railgun RelayAdapt -> Approve -> Mayan Swift
+// Phase 2 Leg 2 Exit: Gasless Waku Broadcaster + RelayAdapt -> Mayan Swift
 // ============================================================================
 
-export interface RelayAdaptMayanExitInput {
-  chain: ZkChainKey;
-  ppoiStatus: ZkPpoiStatus;
-  entryEoaAddress: string;
-  exitRecoveryEoaAddress: string;
+export type RelayAdaptMayanExitInput = Omit<AtomicRelayAdaptMayanInput, "wethAddress" | "grossUnshieldWethWei"> & {
   unshieldTokenAddress: string;
   unshieldAmountWei: bigint;
-  mayanForwarderAddress: string;
-  mayanSwapCalldata: string;
   mayanValueWei?: bigint;
-}
+};
 
-export interface RelayAdaptMayanExitPlan {
-  chain: ZkChainKey;
-  relayAdaptContract: string;
-  refundAddress: string;
-  unshieldERC20Amounts: { tokenAddress: string; amount: bigint }[];
-  crossContractCalls: ContractTransaction[];
-}
+export type RelayAdaptMayanExitPlan = AtomicRelayAdaptMayanPlan;
 
 /**
- * Pure, unit-testable builder for the Phase 2 RelayAdapt cross-contract call sequence:
- *   Step 1 (inside RelayAdapt): unshield WETH/USDC from Railgun 0zk -> RelayAdapt
- *   Step 2 (cross-contract call 0): ERC20.approve(mayanForwarder, unshieldAmountWei)
- *   Step 3 (cross-contract call 1): MayanSwift forwarder swap calldata (refundAddress = exitRecoveryEOA)
- *
- * Enforces:
- * - PPOI MUST be "spendable" before building exit calls.
- * - exitRecoveryEoaAddress MUST strictly differ from entryEoaAddress so expired Mayan orders
- *   never refund back to RelayAdapt or link back to entryEOA.
+ * Pure builder for the atomic 3-call RelayAdapt -> Mayan Swift exit:
+ *   Call 1: WETH.approve(mayanForwarder, exactNetWeth)
+ *   Call 2: MayanForwarder swap calldata (refundAddress = exitRecoveryEOA)
+ *   Call 3: WETH.approve(mayanForwarder, 0n)
  */
 export function buildRelayAdaptMayanExitCalldata(
   input: RelayAdaptMayanExitInput,
 ): RelayAdaptMayanExitPlan {
-  if (input.ppoiStatus !== "spendable") {
-    throw new Error(
-      `Exit blocked: Railgun PPOI status is "${input.ppoiStatus}". Wait until PPOI marks funds Spendable (or use Unshield to Origin).`,
-    );
-  }
-  if (!isAddress(input.entryEoaAddress) || !isAddress(input.exitRecoveryEoaAddress)) {
-    throw new Error("Invalid entry or exit recovery EVM address.");
-  }
-  if (input.entryEoaAddress.toLowerCase() === input.exitRecoveryEoaAddress.toLowerCase()) {
-    throw new Error("Privacy & recovery invariant violated: exitRecoveryEOA must differ from entryEOA.");
-  }
-  if (!isAddress(input.unshieldTokenAddress) || !isAddress(input.mayanForwarderAddress)) {
-    throw new Error("Invalid unshield token or Mayan forwarder address.");
-  }
-  if (input.unshieldAmountWei <= 0n) {
-    throw new Error("Unshield exit amount must be positive.");
-  }
-  if (!input.mayanSwapCalldata || !input.mayanSwapCalldata.startsWith("0x") || input.mayanSwapCalldata.length < 10) {
-    throw new Error("Invalid Mayan Swift calldata.");
-  }
-
-  const cfg = ZK_CHAINS[input.chain];
-  const approveData = ERC20_APPROVE_IFACE.encodeFunctionData("approve", [
-    input.mayanForwarderAddress,
-    input.unshieldAmountWei,
-  ]);
-
-  const crossContractCalls: ContractTransaction[] = [
-    {
-      to: input.unshieldTokenAddress,
-      data: approveData,
-      value: 0n,
-    },
-    {
-      to: input.mayanForwarderAddress,
-      data: input.mayanSwapCalldata,
-      value: input.mayanValueWei ?? 0n,
-    },
-  ];
-
-  return {
+  return buildAtomicRelayAdaptMayanCalls({
     chain: input.chain,
-    relayAdaptContract: cfg.relayAdapt,
-    refundAddress: input.exitRecoveryEoaAddress,
-    unshieldERC20Amounts: [
-      { tokenAddress: input.unshieldTokenAddress, amount: input.unshieldAmountWei },
-    ],
-    crossContractCalls,
-  };
-}
-
-export interface ExecuteRailgunExitResult {
-  routeId: string;
-  status: "ready_for_broadcaster_exit";
-  plan: RelayAdaptMayanExitPlan;
-  mayanQuote: MayanExitQuoteSummary;
-  note: string;
+    ppoiStatus: input.ppoiStatus,
+    entryEoaAddress: input.entryEoaAddress,
+    exitRecoveryEoaAddress: input.exitRecoveryEoaAddress,
+    wethAddress: input.unshieldTokenAddress,
+    grossUnshieldWethWei: input.unshieldAmountWei,
+    mayanForwarderAddress: input.mayanForwarderAddress,
+    mayanSwapCalldata: input.mayanSwapCalldata,
+  });
 }
 
 /**
- * Phase 2 Leg 2 Exit entry point (`Ready for Broadcaster Exit` once PPOI marks tokens Spendable):
- *   1. Asserts PPOI === "spendable" and distinct exitRecoveryEOA.
- *   2. Fetches a fresh Mayan Swift quote and builds EVM tx payload with refundAddress = exitRecoveryEOA.
- *   3. Constructs the exact RelayAdapt cross-contract call sequence (`unshield -> approve -> MayanSwift`).
- *   4. Returns the verified RelayAdapt exit plan ready for Waku Broadcaster proof & relay submission.
+ * Live Phase 2 Leg 2 Gasless Exit via Waku Broadcaster + Railgun RelayAdapt -> Mayan Swift.
+ * Never signs or broadcasts from entryEOA.
  */
 export async function executeRailgunToMayanExit(
   routeId: string,
-  exitAmountWeiOverride?: bigint,
-): Promise<ExecuteRailgunExitResult> {
-  const vault = getUnlockedZkVault();
-  if (!vault) throw new Error("Unlock your ZK Vault first.");
-  const route = await loadZkRoute(routeId);
-  if (!route) throw new Error(`ZK route ${routeId} not found.`);
-  if (route.ppoiStatus !== "spendable") {
-    throw new Error(
-      `Route is not Spendable yet (current PPOI: ${route.ppoiStatus}). Wait for 1h PPOI standby or use Unshield to Origin.`,
-    );
-  }
-
-  await ensureRailgunChainLoaded(route.chain);
-  const cfg = ZK_CHAINS[route.chain];
-  const shieldedWei = BigInt(route.shieldedWei ?? "0");
-  const residualWei = (shieldedWei * BigInt(route.residualPct)) / 100n;
-  const exitAmountWei = exitAmountWeiOverride ?? (shieldedWei - residualWei);
-  if (exitAmountWei <= 0n) throw new Error("No spendable WETH available for exit after residual hold.");
-
-  const mayanQuote = await fetchMayanLeg2Quote({
-    chain: route.chain,
-    amountInWei: exitAmountWei,
-    destinationAddress: route.solDestination,
-    refundAddress: route.exitRecoveryEoaAddress,
+  chunkIndex = 0,
+  onProgress?: (pct: number, status: string) => void,
+): Promise<GaslessExitExecutionResult> {
+  return executeGaslessRailgunMayanExit({
+    routeId,
+    chunkIndex,
+    onProgress,
   });
-
-  const { getSwapFromEvmTxPayload } = await import("@mayanfinance/swap-sdk");
-  const evmProvider = createPrimaryJsonRpcProvider(route.chain);
-  const txPayload = await getSwapFromEvmTxPayload(
-    mayanQuote.rawQuote,
-    cfg.relayAdapt, // swapperAddress = Railgun RelayAdapt contract
-    route.solDestination,
-    null,
-    cfg.relayAdapt, // signerAddress
-    cfg.chainId,
-    null,
-    null,
-    {
-      evmProvider,
-      allowBlinkEvmDirectTransfer: false,
-      refundAddress: route.exitRecoveryEoaAddress,
-      swiftRefundAddress: route.exitRecoveryEoaAddress,
-    },
-  );
-
-  const forwarderTo = String(txPayload.to ?? "");
-  const swapData = String(txPayload.data ?? "");
-  const swapValue = txPayload.value !== undefined && txPayload.value !== null ? BigInt(txPayload.value.toString()) : 0n;
-
-  const plan = buildRelayAdaptMayanExitCalldata({
-    chain: route.chain,
-    ppoiStatus: route.ppoiStatus,
-    entryEoaAddress: route.entryEoaAddress,
-    exitRecoveryEoaAddress: route.exitRecoveryEoaAddress,
-    unshieldTokenAddress: cfg.wethAddress,
-    unshieldAmountWei: exitAmountWei,
-    mayanForwarderAddress: forwarderTo,
-    mayanSwapCalldata: swapData,
-    mayanValueWei: swapValue,
-  });
-
-  return {
-    routeId: route.id,
-    status: "ready_for_broadcaster_exit",
-    plan,
-    mayanQuote,
-    note: `RelayAdapt calldata built (${plan.crossContractCalls.length} calls, refundAddress=${route.exitRecoveryEoaAddress}). Ready for Railgun Waku Broadcaster submission.`,
-  };
 }

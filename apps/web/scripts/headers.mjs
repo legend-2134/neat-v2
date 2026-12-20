@@ -35,6 +35,9 @@ const defaultZkRail = [
   "https://ppoi.fdi.network",
   "https://rail-squid.squids.live",
   "https://ipfs-lb.com",
+  // Waku DNS-over-HTTPS peer discovery (ENR tree resolution)
+  "https://cloudflare-dns.com",
+  "https://dns.google",
   // Verified Arbitrum & Ethereum public failover RPCs
   "https://arb1.arbitrum.io",
   "https://arbitrum-one-rpc.publicnode.com",
@@ -63,7 +66,7 @@ export const csp = [
   "style-src 'self'",
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self' ${connectOrigins.join(" ")}`.trim(),
+  `connect-src 'self' wss: ${connectOrigins.join(" ")}`.trim(),
   "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'none'",

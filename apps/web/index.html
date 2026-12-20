@@ -85,15 +85,28 @@
             </div>
             <div class="asset">
               <div class="row">
-                <label for="zk-dest">Destination Solana address</label
-                ><span class="meta">Fresh wallet recommended</span>
+                <label for="zk-dest">Destination Solana wallet(s) · 1–3 chunks</label
+                ><span class="meta" id="zk-split-summary">100% · 1 wallet</span>
               </div>
-              <input
-                id="zk-dest"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="Paste destination SOL address (defaults to connected wallet)"
-              />
+              <div id="zk-dest-list" class="zk-dest-list">
+                <div class="row zk-dest-row">
+                  <input
+                    id="zk-dest"
+                    data-zk-dest
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Paste destination SOL address (defaults to connected wallet)"
+                  />
+                  <span class="badge" data-zk-share>100%</span>
+                </div>
+              </div>
+              <div class="row">
+                <button id="zk-add-dest" class="link" type="button">+ Add staggered destination (max 3)</button>
+                <button id="zk-reroll-split" type="button" hidden>Re-roll uneven split</button>
+              </div>
+              <p class="small">
+                Disjoint bridges (deBridge SOL→ETH in · Railgun 0zk pool · Mayan SWIFT WETH→SOL out). Multi-wallet exits stagger post-PPOI chunks with CSPRNG jitter.
+              </p>
             </div>
             <div class="asset">
               <div class="row">
@@ -126,10 +139,22 @@
               </div>
               <div id="zk-quote-rows" class="zk-quote-rows"></div>
               <p id="zk-quote-warning" class="small bad" hidden></p>
+              <div class="row zk-waku-bar">
+                <span id="zk-waku-status" class="pill">Broadcasters Idle</span>
+                <button id="zk-waku-connect" type="button">Connect Waku Broadcasters</button>
+              </div>
               <div class="row">
                 <button id="zk-quote-btn" type="button">Refresh ZK quote</button>
-                <span class="badge">100% Client-Side · Zero Custody</span>
+                <span class="badge">100% Client-Side · Gasless Exit</span>
               </div>
+            </div>
+            <div id="zk-proof-box" class="preview" hidden>
+              <div class="row">
+                <strong>Groth16 Exit Prover</strong>
+                <span id="zk-proof-pct" class="meta">0%</span>
+              </div>
+              <progress id="zk-proof-bar" value="0" max="100"></progress>
+              <p id="zk-proof-status" class="small"></p>
             </div>
             <button id="zk-start-btn" class="primary" type="button">
               Execute Leg 1 (SOL → Railgun 0zk) <i data-icon="right"></i>

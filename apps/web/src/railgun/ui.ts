@@ -1,5 +1,6 @@
 // Pure DOM-node UI controller for Neat's Multi-Leg ZK Private Route
-// (deBridge DLN -> Railgun Arbitrum/Ethereum -> Mayan Swift) and unified ZK Vault + Recovery panel.
+// (deBridge DLN -> Railgun Arbitrum/Ethereum -> Mayan Swift via Waku Broadcaster)
+// and unified ZK Vault + 1-Click Recovery panel.
 
 import { formatEther, isAddress } from "ethers";
 import { parseUnits, SOL_DECIMALS } from "../amounts";
@@ -30,9 +31,16 @@ import {
   syncZkBalancesAndPpoi,
 } from "./engine";
 import {
+  initWakuBroadcaster,
+  onWakuStatusChange,
+  type WakuBroadcasterUiState,
+} from "./broadcaster";
+import {
+  computeZkQuoteClarity,
   estimateZkMultiLegQuote,
   executeRailgunToMayanExit,
   executeZkLeg1,
+  generateUnevenChunkSplitsBps,
   refreshZkRoutePpoi,
   sampleZkResidualPct,
   shieldAndTrackZkRoute,
@@ -69,6 +77,11 @@ function fmtSolNum(n: number): string {
   return n.toFixed(6).replace(/\.?0+$/, "");
 }
 
+function fmtUsd(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "$0.00";
+  return `$${n.toFixed(2)}`;
+}
+
 function fmtMinutes(secs: number): string {
   const m = Math.max(1, Math.round(secs / 60));
   if (m < 60) return `${m}m`;
@@ -97,6 +110,13 @@ function rowEl(label: string, value: string, emphasize = false): HTMLDivElement 
   return r;
 }
 
+function sectionHeadEl(text: string, vaultTone = false): HTMLDivElement {
+  const d = document.createElement("div");
+  d.className = vaultTone ? "zk-section-head zk-section-vault" : "zk-section-head";
+  d.textContent = text;
+  return d;
+}
+
 export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   registerZkVaultUnloadZeroize();
 
@@ -105,6 +125,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   let userPinnedChain = false;
   let residualMode: "fixed" | "random" = "random";
   let residualPct = sampleZkResidualPct();
+  let chunkSplitsBps: number[] = [10_000];
   let lastQuote: ZkMultiLegQuote | null = null;
   let quoteReqSeq = 0;
   let quoteDebounce: number | undefined;
@@ -130,6 +151,76 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     node.textContent = msg;
     node.classList.toggle("bad", bad);
   };
+
+  const setProofProgress = (visible: boolean, pct = 0, statusMsg = "") => {
+    const box = $("zk-proof-box");
+    box.hidden = !visible;
+    if (visible) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      $<HTMLProgressElement>("zk-proof-bar").value = clamped;
+      $("zk-proof-pct").textContent = `${clamped}%`;
+      $("zk-proof-status").textContent = statusMsg;
+    }
+  };
+
+  const applyWakuState = (st: WakuBroadcasterUiState) => {
+    const pill = $("zk-waku-status");
+    pill.textContent = st.label;
+    pill.classList.toggle("live", st.status === "connected");
+    pill.classList.toggle("bad", st.status === "error");
+  };
+  onWakuStatusChange(applyWakuState);
+
+  function getDestInputs(): HTMLInputElement[] {
+    return Array.from(document.querySelectorAll<HTMLInputElement>("#zk-dest-list input[data-zk-dest]"));
+  }
+
+  function syncSplitDisplay() {
+    const inputs = getDestInputs();
+    if (chunkSplitsBps.length !== inputs.length) {
+      chunkSplitsBps = generateUnevenChunkSplitsBps(inputs.length);
+    }
+    const badges = Array.from(document.querySelectorAll<HTMLElement>("#zk-dest-list [data-zk-share]"));
+    inputs.forEach((_inp, idx) => {
+      if (badges[idx]) badges[idx].textContent = `${(chunkSplitsBps[idx] / 100).toFixed(1).replace(/\.0$/, "")}%`;
+    });
+    const parts = chunkSplitsBps.map((b) => `${(b / 100).toFixed(1).replace(/\.0$/, "")}%`).join(" / ");
+    $("zk-split-summary").textContent =
+      inputs.length === 1 ? "100% · 1 wallet" : `${parts} · ${inputs.length} staggered chunks`;
+    $("zk-add-dest").hidden = inputs.length >= 3;
+    $("zk-reroll-split").hidden = inputs.length <= 1;
+  }
+
+  function addStaggeredDestination() {
+    const list = $("zk-dest-list");
+    const count = getDestInputs().length;
+    if (count >= 3) return;
+    const row = document.createElement("div");
+    row.className = "row zk-dest-row";
+    const inp = document.createElement("input");
+    inp.dataset.zkDest = "";
+    inp.autocomplete = "off";
+    inp.spellcheck = false;
+    inp.placeholder = `Destination SOL wallet #${count + 1}`;
+    inp.addEventListener("input", scheduleQuoteRefresh);
+    const share = document.createElement("span");
+    share.className = "badge";
+    share.dataset.zkShare = "";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.setAttribute("aria-label", `Remove destination ${count + 1}`);
+    rm.addEventListener("click", () => {
+      row.remove();
+      chunkSplitsBps = generateUnevenChunkSplitsBps(getDestInputs().length);
+      syncSplitDisplay();
+    });
+    row.append(inp, share, rm);
+    list.append(row);
+    chunkSplitsBps = generateUnevenChunkSplitsBps(getDestInputs().length);
+    syncSplitDisplay();
+    inp.focus();
+  }
 
   function setPrivateRail(rail: "zk" | "monero") {
     activeRail = rail;
@@ -210,29 +301,47 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
     card.hidden = false;
     const cfg = ZK_CHAINS[q.chain];
+    const clarity = computeZkQuoteClarity(q);
     const solInStr = (Number(q.solInputLamports) / 1e9).toFixed(4).replace(/\.?0+$/, "");
-    const opExpSol = (Number(q.leg1.srcOperatingExpenseLamports) / 1e9).toFixed(5).replace(/\.?0+$/, "");
+    const opExpSol = clarity.actualFees.debridgeOpFeeSol.toFixed(5).replace(/\.?0+$/, "");
+
+    // Section 1: Network & Protocol Fees (actual non-recoverable costs)
     rows.append(
+      sectionHeadEl("Network & Protocol Fees"),
       rowEl(
         `Leg 1 · deBridge DLN (${cfg.label})`,
-        `${solInStr} SOL → ${fmtEthShort(q.leg1.dstEthOutWei)} ETH (+${opExpSol} SOL op fee · ~${q.leg1.etaSeconds}s)`,
+        `${solInStr} SOL → ${fmtEthShort(q.leg1.dstEthOutWei)} ETH (+${opExpSol} SOL op · ~${q.leg1.etaSeconds}s)`,
+      ),
+      rowEl(
+        "Railgun Shield + Unshield (0.50%)",
+        `${fmtEthShort(q.railgun.totalProtocolFeeWei)} WETH + ~${fmtEthShort(q.railgun.broadcasterGasWei)} WETH gas`,
+      ),
+      rowEl(
+        `Leg 2 · Mayan ${q.leg2.quoteType} (Gasless Exit)`,
+        `${fmtEthShort(q.leg2.inputWethWei)} WETH → ~${fmtSolNum(q.leg2.expectedSolOut)} SOL (~${q.leg2.clientEta})`,
+      ),
+      rowEl(
+        "Total Actual Fees (Bridges + Railgun + Gas)",
+        `~${fmtSolNum(clarity.actualFees.totalFeesSol)} SOL (~${fmtUsd(clarity.actualFees.totalFeesUsd)} · ~${clarity.actualFees.effectiveFeePct.toFixed(2)}%)`,
+      ),
+    );
+
+    // Section 2: Kept in Your Vault (NOT a fee — still owned by the user)
+    rows.append(
+      sectionHeadEl("Kept in Your Vault — Still yours (spendable or sweepable anytime)", true),
+      rowEl(
+        `Residual kept in 0zk vault (${q.railgun.residualPct}%)`,
+        `${fmtEthShort(q.railgun.residualWethWei)} WETH (~${fmtSolNum(clarity.keptInVault.approxSolValue)} SOL · ${fmtUsd(clarity.keptInVault.approxUsdValue)})`,
       ),
       rowEl(
         "Entry EOA recovery gas reserve",
         `${fmtEthShort(q.railgun.gasReserveKeptWei)} ETH kept in entryEOA`,
       ),
-      rowEl(
-        "Railgun Shield + Unshield (0.50%)",
-        `${fmtEthShort(q.railgun.totalProtocolFeeWei)} WETH (0.25% + 0.25%) + ~${fmtEthShort(q.railgun.broadcasterGasWei)} WETH gas`,
-      ),
-      rowEl(
-        "Residual kept in 0zk vault",
-        `${fmtEthShort(q.railgun.residualWethWei)} WETH (${q.railgun.residualPct}%)`,
-      ),
-      rowEl(
-        `Leg 2 · Mayan ${q.leg2.quoteType}`,
-        `${fmtEthShort(q.leg2.inputWethWei)} WETH → ~${fmtSolNum(q.leg2.expectedSolOut)} SOL (~${q.leg2.clientEta})`,
-      ),
+    );
+
+    // Section 3: Final Output & Timing
+    rows.append(
+      sectionHeadEl("Net Exit & Privacy Standby"),
       rowEl(
         "Estimated net SOL out",
         `~${fmtSolNum(q.estimatedNetSolOut)} SOL (min ${fmtSolNum(q.minNetSolOut)} SOL)`,
@@ -243,6 +352,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         `Min 1h standby + ~${fmtMinutes(q.recommendedJitterSecs)} CSPRNG jitter`,
       ),
     );
+
     if (q.warning) {
       warn.textContent = q.warning;
       warn.hidden = false;
@@ -275,7 +385,6 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       });
       if (reqId !== quoteReqSeq) return;
 
-      // Auto-recommend Ethereum if USD >= $5,000 and user hasn't manually pinned Arbitrum.
       if (!userPinnedChain && recommendZkChain(q.usdEstimate) !== selectedChain) {
         selectedChain = q.recommendedChain;
         $("zk-chain-arb").setAttribute("aria-pressed", String(selectedChain === "arbitrum"));
@@ -310,6 +419,14 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     quoteDebounce = window.setTimeout(() => void refreshQuoteNow(), 350);
   }
 
+  function openRecoveryForRoute(r: ZkRouteRecord) {
+    $<HTMLSelectElement>("zk-rec-chain").value = r.chain;
+    $<HTMLInputElement>("zk-rec-index").value = String(r.routeIndex);
+    $<HTMLInputElement>("zk-rec-shield-tx").value = r.shieldTxHash ?? "";
+    deps.openVaultDrawer();
+    setVaultDrawerTab("zk");
+  }
+
   async function renderZkRoutes() {
     const listEl = $("zk-routes-list");
     const routes = await listZkRoutes().catch(() => [] as ZkRouteRecord[]);
@@ -323,6 +440,8 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     title.textContent = `Active ZK Routes (${routes.length})`;
     listEl.append(title);
 
+    const nowSec = Math.floor(Date.now() / 1000);
+
     for (const r of routes.slice(0, 6)) {
       const box = document.createElement("div");
       box.className = "zk-route-item";
@@ -333,21 +452,26 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       idEl.textContent = `${ZK_CHAINS[r.chain].label} #${r.routeIndex}`;
       const badge = document.createElement("span");
       badge.className = "badge";
-      badge.textContent = r.phase === "ready_for_exit" ? "Ready for Broadcaster Exit" : ppoiLabel(r.ppoiStatus);
+      badge.textContent =
+        r.phase === "completed"
+          ? "Completed"
+          : r.mayanRefunded
+            ? "Refunded → Sweep exitRecoveryEOA"
+            : r.phase === "ready_for_exit"
+              ? "Ready for Gasless Exit"
+              : ppoiLabel(r.ppoiStatus);
       head.append(idEl, badge);
 
       const meta = document.createElement("p");
       meta.className = "small";
-      const standbyLeft =
-        r.ppoiStandbyUntilUnix
-          ? Math.max(0, r.ppoiStandbyUntilUnix - Math.floor(Date.now() / 1000))
-          : 0;
+      const standbyLeft = r.ppoiStandbyUntilUnix ? Math.max(0, r.ppoiStandbyUntilUnix - nowSec) : 0;
       const parts = [
         `Phase: ${r.phase}`,
         `Entry EOA: ${r.entryEoaAddress.slice(0, 8)}…${r.entryEoaAddress.slice(-4)}`,
         `Exit Recovery: ${r.exitRecoveryEoaAddress.slice(0, 8)}…${r.exitRecoveryEoaAddress.slice(-4)}`,
       ];
       if (r.shieldedWei) parts.push(`Shielded: ${fmtEthShort(BigInt(r.shieldedWei))} WETH`);
+      if (r.mayanOrderStatus) parts.push(`Mayan: ${r.mayanOrderStatus}`);
       if (standbyLeft > 0 && r.ppoiStatus === "pending_standby") {
         parts.push(`Standby left: ~${fmtMinutes(standbyLeft)}`);
       }
@@ -359,6 +483,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
       if (r.phase === "eth_landed" || (r.phase === "failed" && !r.shieldTxHash && r.solanaTxSig)) {
         const shieldBtn = document.createElement("button");
+        shieldBtn.type = "button";
         shieldBtn.textContent = "Resume Shield";
         shieldBtn.addEventListener("click", async () => {
           try {
@@ -373,6 +498,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
       if (r.shieldTxHash) {
         const ppoiBtn = document.createElement("button");
+        ppoiBtn.type = "button";
         ppoiBtn.textContent = "Refresh PPOI";
         ppoiBtn.addEventListener("click", async () => {
           try {
@@ -386,33 +512,113 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         actions.append(ppoiBtn);
       }
 
-      if (r.ppoiStatus === "spendable") {
-        const exitBtn = document.createElement("button");
-        exitBtn.className = "primary";
-        exitBtn.textContent = "Prepare Broadcaster Exit";
-        exitBtn.addEventListener("click", async () => {
-          try {
-            const res = await executeRailgunToMayanExit(r.id);
-            setZkStatus(res.note);
-          } catch (e) {
-            setZkStatus(e instanceof Error ? e.message : String(e), true);
-          }
-        });
-        actions.append(exitBtn);
+      if (r.mayanRefunded || r.exitChunks?.some((c) => c.status === "refunded")) {
+        const sweepRefundBtn = document.createElement("button");
+        sweepRefundBtn.type = "button";
+        sweepRefundBtn.className = "primary";
+        sweepRefundBtn.textContent = "Sweep exitRecoveryEOA";
+        sweepRefundBtn.addEventListener("click", () => openRecoveryForRoute(r));
+        actions.append(sweepRefundBtn);
       }
 
       const recBtn = document.createElement("button");
+      recBtn.type = "button";
       recBtn.textContent = "Recovery";
-      recBtn.addEventListener("click", () => {
-        $<HTMLSelectElement>("zk-rec-chain").value = r.chain;
-        $<HTMLInputElement>("zk-rec-index").value = String(r.routeIndex);
-        $<HTMLInputElement>("zk-rec-shield-tx").value = r.shieldTxHash ?? "";
-        deps.openVaultDrawer();
-        setVaultDrawerTab("zk");
-      });
+      recBtn.addEventListener("click", () => openRecoveryForRoute(r));
       actions.append(recBtn);
 
       box.append(head, meta, actions);
+
+      // Render staggered multi-chunk exit controls when persisted
+      if (r.exitChunks && r.exitChunks.length > 0) {
+        const chunkList = document.createElement("div");
+        chunkList.className = "zk-chunk-list";
+        for (const c of r.exitChunks) {
+          const cRow = document.createElement("div");
+          cRow.className = "zk-chunk-row";
+          const cTop = document.createElement("div");
+          cTop.className = "row";
+          const cTitle = document.createElement("strong");
+          cTitle.textContent = `Chunk ${c.index + 1} (${(c.shareBps / 100).toFixed(1).replace(/\.0$/, "")}%) → ${c.destinationSol.slice(0, 6)}…${c.destinationSol.slice(-4)}`;
+          const cTimer = document.createElement("span");
+          cTimer.className = "meta";
+          const secsLeft = Math.max(0, c.releaseAfterUnix - nowSec);
+          cTimer.textContent =
+            c.status === "completed"
+              ? "Delivered"
+              : c.status === "refunded"
+                ? "Refunded"
+                : c.status === "broadcast"
+                  ? `Mayan: ${c.mayanStatus || "In flight"}`
+                  : r.ppoiStatus !== "spendable"
+                    ? `PPOI Standby (~${fmtMinutes(secsLeft)})`
+                    : secsLeft > 0
+                      ? `Jitter wait (~${fmtMinutes(secsLeft)})`
+                      : "Ready";
+          cTop.append(cTitle, cTimer);
+
+          const cMeta = document.createElement("span");
+          cMeta.className = "small";
+          cMeta.textContent = `${fmtEthShort(BigInt(c.grossUnshieldWethWei))} WETH gross${c.txHash ? ` · tx ${c.txHash.slice(0, 10)}…` : ""}`;
+
+          cRow.append(cTop, cMeta);
+
+          if (r.ppoiStatus === "spendable" && c.status !== "completed" && c.status !== "broadcast") {
+            const bcastBtn = document.createElement("button");
+            bcastBtn.type = "button";
+            bcastBtn.className = "primary";
+            bcastBtn.textContent = `Broadcast Chunk ${c.index + 1} (Gasless)`;
+            bcastBtn.addEventListener("click", async () => {
+              bcastBtn.disabled = true;
+              setProofProgress(true, 2, `Preparing gasless exit for Chunk ${c.index + 1}…`);
+              try {
+                const res = await executeRailgunToMayanExit(r.id, c.index, (pct, msg) => {
+                  setProofProgress(true, pct, msg);
+                  setZkStatus(msg);
+                });
+                setZkStatus(
+                  `Chunk ${c.index + 1} broadcasted (${res.txHash.slice(0, 12)}…) · Mayan: ${res.mayanStatus.rawStatus}`,
+                );
+              } catch (e) {
+                setZkStatus(e instanceof Error ? e.message : String(e), true);
+              } finally {
+                bcastBtn.disabled = false;
+                setProofProgress(false);
+                await renderZkRoutes();
+              }
+            });
+            cRow.append(bcastBtn);
+          }
+
+          chunkList.append(cRow);
+        }
+        box.append(chunkList);
+      } else if (r.ppoiStatus === "spendable" && r.phase !== "completed") {
+        // Legacy single-exit button for routes shielded before multi-chunk upgrade
+        const exitBtn = document.createElement("button");
+        exitBtn.type = "button";
+        exitBtn.className = "primary";
+        exitBtn.textContent = "Broadcast Gasless Exit (Waku → Mayan)";
+        exitBtn.addEventListener("click", async () => {
+          exitBtn.disabled = true;
+          setProofProgress(true, 2, "Preparing gasless Railgun exit…");
+          try {
+            const res = await executeRailgunToMayanExit(r.id, 0, (pct, msg) => {
+              setProofProgress(true, pct, msg);
+              setZkStatus(msg);
+            });
+            setZkStatus(`Exit broadcasted (${res.txHash.slice(0, 12)}…) · Mayan: ${res.mayanStatus.rawStatus}`);
+          } catch (e) {
+            setZkStatus(e instanceof Error ? e.message : String(e), true);
+          } finally {
+            exitBtn.disabled = false;
+            setProofProgress(false);
+            await renderZkRoutes();
+          }
+        });
+        box.append(exitBtn);
+      }
+
       listEl.append(box);
     }
   }
@@ -448,12 +654,22 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       deps.openSolConnect();
       return;
     }
-    const dest = $<HTMLInputElement>("zk-dest").value.trim() || account.address;
-    const destErr = validateAssetAddress("SOL", dest);
-    if (destErr) {
-      setZkStatus(`Destination SOL address invalid: ${destErr}`, true);
-      return;
+
+    const inputs = getDestInputs();
+    if (chunkSplitsBps.length !== inputs.length) {
+      chunkSplitsBps = generateUnevenChunkSplitsBps(inputs.length);
     }
+    const solDestinations: { address: string; shareBps: number }[] = [];
+    for (let i = 0; i < inputs.length; i++) {
+      const addr = inputs[i].value.trim() || (i === 0 ? account.address : "");
+      const err = validateAssetAddress("SOL", addr);
+      if (err) {
+        setZkStatus(`Destination #${i + 1} SOL address invalid: ${err}`, true);
+        return;
+      }
+      solDestinations.push({ address: addr, shareBps: chunkSplitsBps[i] });
+    }
+
     let lamports: bigint;
     try {
       lamports = parseUnits($<HTMLInputElement>("zk-amount").value.trim(), SOL_DECIMALS);
@@ -477,7 +693,8 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         chain: selectedChain,
         solLamports: lamports,
         residualPct,
-        solDestination: dest,
+        solDestination: solDestinations[0].address,
+        solDestinations,
         wallet,
         account,
         onStatus: (msg) => setZkStatus(msg),
@@ -506,6 +723,27 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   // Bind ZK Chain Selector
   $("zk-chain-arb").addEventListener("click", () => setSelectedChain("arbitrum", true));
   $("zk-chain-eth").addEventListener("click", () => setSelectedChain("ethereum", true));
+
+  // Bind Staggered Destination Split Controls
+  $("zk-add-dest").addEventListener("click", addStaggeredDestination);
+  $("zk-reroll-split").addEventListener("click", () => {
+    chunkSplitsBps = generateUnevenChunkSplitsBps(getDestInputs().length);
+    syncSplitDisplay();
+  });
+
+  // Bind Lazy Waku Broadcaster Connect
+  $("zk-waku-connect").addEventListener("click", async () => {
+    const btn = $<HTMLButtonElement>("zk-waku-connect");
+    btn.disabled = true;
+    try {
+      const st = await initWakuBroadcaster(selectedChain, applyWakuState);
+      applyWakuState(st);
+    } catch (e) {
+      setZkStatus(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   // Bind Residual Hold Chips
   for (const btn of document.querySelectorAll<HTMLButtonElement>("#zk-residual-chips button[data-zk-hold]")) {
@@ -686,6 +924,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
   // Initial state: ZK Rail LIVE NOW default while HALTXMRCHAIN=1, default amount 1.0 SOL preview.
   syncResidualButtons();
+  syncSplitDisplay();
   syncSolDisplay();
   setPrivateRail("zk");
   void renderZkRoutes();

@@ -21,10 +21,17 @@ export default defineConfig({
     target: "es2022",
     rollupOptions: {
       output: {
-        // Keep Railgun + Mayan SDKs in lazy chunks so initial load stays small and
-        // Groth16 .zkey/.wasm artifacts are never bundled into JS.
+        // Keep Railgun + Waku Broadcaster + Mayan SDKs in lazy chunks so initial load stays small
+        // and Groth16 .zkey/.wasm artifacts are never bundled into JS.
         manualChunks(id) {
-          if (id.includes("@railgun-community/") || id.includes("snarkjs") || id.includes("level-js")) {
+          if (
+            id.includes("@railgun-community/") ||
+            id.includes("@waku/") ||
+            id.includes("@libp2p/") ||
+            id.includes("@chainsafe/") ||
+            id.includes("snarkjs") ||
+            id.includes("level-js")
+          ) {
             return "railgun-sdk";
           }
           if (id.includes("@mayanfinance/") || id.includes("@solana/web3.js")) {

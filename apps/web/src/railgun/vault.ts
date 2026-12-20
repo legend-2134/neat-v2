@@ -51,6 +51,30 @@ export type ZkRoutePhase =
   | "recovered"
   | "failed";
 
+export type ZkExitChunkStatus =
+  | "pending_ppoi"
+  | "waiting_timer"
+  | "ready"
+  | "proving"
+  | "broadcast"
+  | "completed"
+  | "refunded"
+  | "failed";
+
+export interface ZkExitChunk {
+  index: number;
+  destinationSol: string;
+  shareBps: number;
+  grossUnshieldWethWei: string;
+  releaseAfterUnix: number;
+  status: ZkExitChunkStatus;
+  txHash?: string;
+  nullifiers?: string[];
+  mayanStatus?: string;
+  mayanDestTxHash?: string;
+  lastError?: string;
+}
+
 export interface ZkRouteRecord {
   id: string;
   chain: ZkChainKey;
@@ -63,6 +87,8 @@ export interface ZkRouteRecord {
   recommendedExitAfterUnix?: number;
   solSender: string;
   solDestination: string;
+  /** Optional 1-3 destination wallets with uneven CSPRNG split weights (summing to 10,000 bps). */
+  solDestinations?: { address: string; shareBps: number }[];
   solAmountLamports: string;
   entryEoaAddress: string;
   exitRecoveryEoaAddress: string;
@@ -76,6 +102,11 @@ export interface ZkRouteRecord {
   solanaTxSig?: string;
   shieldTxHash?: string;
   exitTxHash?: string;
+  exitNullifiers?: string[];
+  mayanOrderStatus?: string;
+  mayanDestTxHash?: string;
+  mayanRefunded?: boolean;
+  exitChunks?: ZkExitChunk[];
   recoveryTxHash?: string;
   lastError?: string;
 }
