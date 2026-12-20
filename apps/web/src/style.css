@@ -1385,3 +1385,125 @@ dialog details {
     grid-template-columns: 1fr;
   }
 }
+
+/* Private vault */
+#wallet-card {
+  --edge:rgba(255,255,255,.08);
+  --panel:#191d25;
+  padding:0 18px 24px;
+  border-color:var(--edge);
+  width:min(448px,100%);
+  background:#101319;
+  grid-template-columns:minmax(0,1fr);
+  scroll-padding-top:132px;
+  overflow:auto;
+  gap:14px;
+}
+#wallet-card[open]{animation:vault-in .2s ease-out}
+@keyframes vault-in{from{opacity:.4;transform:translateX(24px)}to{opacity:1;transform:translateX(0)}}
+#vault-bar{
+  position:sticky;top:0;z-index:3;
+  background:rgba(16,19,25,.92);
+  backdrop-filter:blur(12px);
+  margin:0 -18px;padding:16px 18px 12px;
+  border-bottom:1px solid var(--edge);
+  display:grid;gap:14px;
+}
+#vault-bar h2{font-size:20px;letter-spacing:-.65px;white-space:nowrap}
+#vault-bar .row{justify-content:flex-start;gap:8px}
+#vault-bar .row button{min-height:34px;padding:7px 9px;background:transparent}
+#zk-vault-lock,#zk-vault-lock[hidden]+[data-close]{margin-left:auto}
+#vault-bar [data-close]{border:none}
+#vault-bar .choices{background:#090c11;padding:4px;border:1px solid var(--edge);border-radius:13px;gap:3px}
+#vault-bar .choices button{border-color:transparent;background:none;color:var(--muted);min-height:36px}
+#vault-bar .choices [aria-pressed=true]{background:#252a34;color:var(--ink);border-color:var(--edge)}
+.vault-indicator{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:11px;border-radius:24px;white-space:nowrap}
+.vault-indicator:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+#zk-vault-state{padding:4px 8px;background:#262b34}
+#zk-vault-state.synced{background:#11312b}
+.vault-indicator.synced{color:var(--green)}
+#zk-vault-tools{gap:14px}
+#wallet-card .vault-surface{
+  display:grid;gap:12px;padding:16px;
+  border:1px solid var(--edge);border-radius:16px;background:var(--panel);
+  box-shadow:0 3px 10px #0002,inset 0 1px #ffffff04;
+}
+#wallet-card #zk-advanced{display:block;margin:0;background:#14181f;padding:10px 14px}
+#zk-advanced>summary{font-size:14px}
+#zk-advanced[open]>h3,#zk-recovery-panel>h3{padding-top:14px;border-top:1px solid var(--edge)}
+#zk-advanced .key-row,#zk-phrase,#zk-onboarding .row{display:grid;gap:8px}
+#zk-onboarding .row{grid-template-columns:1fr}
+#zk-onboarding>i,#zk-transfers i{color:var(--amber)}
+#zk-onboarding>i svg{width:28px;height:28px}
+#wallet-card h3{font-size:15px;letter-spacing:-.3px}
+#wallet-card p,#wallet-card .small{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+#zk-vault-status:empty,#zk-transfer-note:empty,#zk-available:empty,#zk-sync-detail:empty{display:none}
+#wallet-card #zk-hero{padding:20px;gap:8px;background:radial-gradient(ellipse at 100% 0%,#f2682214,transparent 70%),linear-gradient(130deg,#20242e,#181c24)}
+#zk-hero .row{color:#bbc2cf;font-size:13px}
+#zk-sol-value{font-size:clamp(27px,8vw,36px);font-variant-numeric:tabular-nums;letter-spacing:-1.3px;line-height:1.2;overflow-wrap:anywhere}
+#zk-weth-value,#zk-usd-value,#zk-available{font-variant-numeric:tabular-nums;color:var(--muted)}
+#zk-hero #zk-available{font-size:11px}
+#zk-withdraw{margin-top:8px}
+#zk-transfer-cards{display:grid;gap:12px;color:var(--muted);font-size:13px}
+.transfer-card{display:grid;gap:10px;padding-top:12px;border-top:1px solid var(--edge)}
+.transfer-card [data-standby]{color:var(--amber);font:12px var(--mono)}
+.vault-progress{display:grid;grid-template-columns:repeat(4,1fr);list-style:none;gap:4px;padding:0}
+.vault-progress li{border-top:3px solid #353b46;padding-top:6px;color:var(--muted);font-size:11px;line-height:1.3}
+.vault-progress [data-progress=done]{border-color:var(--green)}
+.vault-progress [data-progress=current]{border-color:var(--orange);color:var(--ink)}
+#zk-seed-reveal,#zk-sync-ppoi,#zk-copy-phrase,.transfer-card button{background:#242934;border:1px solid #ffffff14;border-radius:12px;width:100%}
+#zk-backup .badge{flex:none}
+#zk-phrase pre{line-height:1.8;user-select:all}
+#zk-advanced small{background:none;color:var(--muted);font:11px var(--mono);padding:0}
+.key-row strong{font-size:13px}
+.address-pill{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 4px 4px 12px;border-radius:12px;background:#0e1117;border:1px solid var(--edge)}
+.address-pill code{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.address-pill button{min-height:32px;padding:5px 10px;font-size:12px;flex:none}
+#zk-recovery-panel>.row,#zk-recovery-panel .choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
+#zk-recovery-panel select,#zk-rec-index{height:44px}
+#zk-recovery-panel .choices button{padding:8px 5px;font-size:12px;min-height:48px}
+#zk-rec-unshield-origin{grid-column:1/-1;grid-row:2}
+#zk-advanced .row,.zk-route-item,.zk-chunk-row{overflow-wrap:anywhere}
+#zk-routes-list .row{flex-wrap:wrap}
+#zk-route-panel{gap:12px}
+#zk-route-panel .asset,#zk-quote-card{border-radius:16px;border-color:rgba(255,255,255,.08)}
+#zk-route-panel .asset:not(:first-child){display:grid;gap:11px}
+#zk-route-panel .row{flex-wrap:wrap}
+#zk-route-panel .zk-dest-row{flex-wrap:nowrap}
+#zk-route-panel .small{font-size:12px}
+#zk-quote-card{padding:15px;gap:13px}
+#zk-quote-meta{max-width:100%;overflow-wrap:anywhere}
+#zk-estimate{display:grid;gap:4px}
+#zk-net{font-size:23px;letter-spacing:-.7px;font-variant-numeric:tabular-nums}
+#zk-cost{color:var(--green);font-size:12px}
+#zk-breakdown{border-block:1px solid var(--line);padding-block:4px}
+#zk-quote-rows .row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr)}
+#zk-quote-rows .mono{overflow-wrap:anywhere}
+#zk-route-panel button:focus-visible,#wallet-card :focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+@media(max-width:520px){
+ #wallet-card{border-radius:0;border:0}
+ #vault-bar h2{font-size:18px}
+ #vault-bar .row{gap:6px}
+ #wallet-card .vault-surface{padding:14px}
+ .rail-switch{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .rail-switch button{padding:10px}
+}
+@media(max-width:360px){
+ #zk-vault-lock svg{display:none}
+ #vault-bar h2{font-size:16px}
+ #vault-bar .row button{padding:6px}
+ #zk-vault-state{font-size:10px;padding:4px 5px}
+}
+@media(prefers-reduced-motion:reduce){#wallet-card[open]{animation:none}}
+
+.rail-switch button small{background:transparent;border-radius:0}
+#zk-route-panel .row.amount{flex-wrap:nowrap}
+#zk-route-panel .amount .badge{flex:none;font-size:14px;padding:7px 14px}
+#zk-route-panel .amount input{flex:1}
+#zk-dest-list input{font-size:14px}
+#zk-route-panel .zk-waku-bar .pill{white-space:normal;overflow-wrap:anywhere}
+#zk-route-panel .meta{text-align:left}
+#zk-hero .vault-indicator:not(.synced){color:var(--amber)}
+#zk-hero .vault-indicator:before{flex:none}
+#zk-advanced .key-row strong{font-weight:500}
+#zk-vault-panel .bad{overflow-wrap:anywhere}

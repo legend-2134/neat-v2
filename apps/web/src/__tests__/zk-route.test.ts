@@ -762,6 +762,23 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
     ).toThrow(/SECURITY ABORT: entryEOA/);
   });
 
+  it("keeps vault navigation pinned outside technical controls and all recovery controls inside the disclosure", () => {
+    const html = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
+    const drawer = html.slice(html.indexOf('<dialog id="wallet-card"'), html.indexOf('<dialog id="zk-delivery"'));
+    const start = drawer.indexOf('id="zk-advanced"');
+    expect(start).toBeGreaterThan(0);
+    const disclosure = drawer.slice(start, drawer.indexOf("</details>", start));
+    expect(disclosure.split(">")[0]).not.toMatch(/\bopen\b/);
+    for (const id of ["zk-vault-lock", "vault-tab-zk", "vault-tab-xmr", "zk-hero", "zk-transfer-cards", "zk-seed-reveal"]) {
+      expect(drawer.slice(0, start)).toContain(`id="${id}"`);
+    }
+    for (const id of ["zk-entry-eoa", "zk-exit-eoa", "zk-address", "zk-sync-ppoi", "zk-rec-chain", "zk-rec-index",
+      "zk-rec-dest", "zk-rec-shield-tx", "zk-rec-sweep-entry", "zk-rec-unshield-origin", "zk-rec-sweep-exit"]) {
+      expect(disclosure).toContain(`id="${id}"`);
+      expect(html.split(`id="${id}"`)).toHaveLength(2);
+    }
+  });
+
   it("contains zero innerHTML/outerHTML/insertAdjacentHTML/eval/Math.random sinks in all new ZK files", () => {
     const files = [
       "../railgun/constants.ts",

@@ -156,6 +156,7 @@ export function setAccount(pubkey: string, balance?: string) {
       : balanceErrors.SOL
         ? "RPC err"
         : "— SOL";
+  el("sol-label").title = balance === undefined ? pubkey : pubkey + " · " + balance + " SOL";
   el("sol-label").textContent = pubkey.slice(0, 4) + "…" + pubkey.slice(-4) + " · " + tag;
   if (pair.receive === "SOL" && !field("dest").value) {
     field("dest").value = sol;

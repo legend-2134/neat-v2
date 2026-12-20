@@ -3,7 +3,7 @@
 // and unified ZK Vault + 1-Click Recovery panel.
 
 import { formatEther, isAddress } from "ethers";
-import { parseUnits, SOL_DECIMALS } from "../amounts";
+import { formatUnits, parseUnits, SOL_DECIMALS } from "../amounts";
 import { validateAssetAddress } from "../thor-assets";
 import type { StdAccount, StdWallet } from "../wallet";
 import {
@@ -77,7 +77,7 @@ function fmtEthShort(wei: bigint, maxFrac = 6): string {
 
 function fmtSolNum(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
-  return n.toFixed(6).replace(/\.?0+$/, "");
+  return n < 0.0001 ? "<0.0001" : n.toFixed(4).replace(/\.?0+$/, "");
 }
 
 function fmtUsd(n: number): string {
@@ -144,6 +144,10 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     const node = $("zk-status");
     node.textContent = msg;
     node.classList.toggle("bad", bad);
+    if (drawer.open && !$("zk-vault-panel").hidden) {
+      $("zk-transfer-note").textContent = bad ? "Transfer needs attention. See advanced details." : "Transfer updated.";
+      if (bad) void renderZkRoutes();
+    }
   };
 
   const setZkVaultStatus = (msg: string, bad = false) => {
@@ -252,6 +256,8 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
   function setPrivateRail(rail: "zk" | "monero") {
     activeRail = rail;
+    $("private-label").hidden = rail !== "zk";
+    $("vault-label").hidden = rail === "zk";
     $("rail-opt-zk").setAttribute("aria-pressed", String(rail === "zk"));
     $("rail-opt-monero").setAttribute("aria-pressed", String(rail === "monero"));
     $("zk-route-panel").hidden = rail !== "zk";
@@ -263,11 +269,22 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   }
 
   function setVaultDrawerTab(tab: "xmr" | "zk") {
+    $("wallet-card-title").textContent = tab === "zk" ? "Private Vault" : "XMR Vault";
     $("vault-tab-xmr").setAttribute("aria-pressed", String(tab === "xmr"));
     $("vault-tab-zk").setAttribute("aria-pressed", String(tab === "zk"));
     $("xmr-vault-panel").hidden = tab !== "xmr";
     $("zk-vault-panel").hidden = tab !== "zk";
-    if (tab === "zk") void renderZkVaultState();
+    $("zk-vault-state").hidden = tab !== "zk";
+    $("zk-vault-lock").hidden = tab !== "zk" || !getUnlockedZkVault();
+    drawer.scrollTop = 0;
+    if (tab === "zk") {
+      void renderZkVaultState();
+      void renderZkRoutes();
+      if (getUnlockedZkVault() && !syncButton.disabled && balance?.chain !== selectedChain) void syncVault();
+    } else {
+      hidePhrase();
+      advanced.open = false;
+    }
   }
 
   function setSelectedChain(chain: ZkChainKey, manual: boolean) {
@@ -318,6 +335,10 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     const rows = $("zk-quote-rows");
     const warn = $("zk-quote-warning");
     rows.replaceChildren();
+    $("zk-estimate").hidden = !q;
+    $("zk-breakdown").hidden = !q && !errMsg;
+    if (errMsg) $<HTMLDetailsElement>("zk-breakdown").open = true;
+    paintBalance();
     warn.textContent = "";
     warn.hidden = true;
 
@@ -333,6 +354,10 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     card.hidden = false;
     const cfg = ZK_CHAINS[q.chain];
     const clarity = computeZkQuoteClarity(q);
+    $("zk-net").textContent = "≈ " + fmtSolNum(q.estimatedNetSolOut) + " SOL";
+    $("zk-net").title = q.estimatedNetSolOut + " SOL";
+    $("zk-cost").textContent = clarity.actualFees.effectiveFeePct.toFixed(2) + "% fees";
+    $("zk-cost").title = clarity.actualFees.totalFeesSol + " SOL";
     const solInStr = (Number(q.solInputLamports) / 1e9).toFixed(4).replace(/\.?0+$/, "");
     const opExpSol = clarity.actualFees.debridgeOpFeeSol.toFixed(5).replace(/\.?0+$/, "");
 
@@ -485,14 +510,24 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     $<HTMLSelectElement>("zk-rec-chain").value = r.chain;
     $<HTMLInputElement>("zk-rec-index").value = String(r.routeIndex);
     $<HTMLInputElement>("zk-rec-shield-tx").value = r.shieldTxHash ?? "";
-    deps.openVaultDrawer();
+    if (!drawer.open) deps.openVaultDrawer();
     setVaultDrawerTab("zk");
+    advanced.open = true;
+    requestAnimationFrame(() => $("zk-recovery-panel").scrollIntoView({ block: "center" }));
   }
 
   async function renderZkRoutes() {
     const listEl = $("zk-routes-list");
-    const routes = await listZkRoutes().catch(() => [] as ZkRouteRecord[]);
+    const routes = await listZkRoutes().catch(() => null);
+    if (!routes) {
+      $("zk-transfer-cards").textContent = "Could not load local transfers.";
+      return;
+    }
     listEl.replaceChildren();
+    const cards = $("zk-transfer-cards");
+    cards.replaceChildren();
+    $("zk-view-transfers").hidden = !routes.length;
+    if (!routes.length) cards.textContent = "No active private transfers";
     if (routes.length === 0) {
       listEl.hidden = true;
       return;
@@ -504,7 +539,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
     const nowSec = Math.floor(Date.now() / 1000);
 
-    for (const r of routes.slice(0, 6)) {
+    for (const r of routes) {
       const box = document.createElement("div");
       box.className = "zk-route-item";
 
@@ -546,6 +581,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       if (r.phase === "eth_landed" || (r.phase === "failed" && !r.shieldTxHash && r.solanaTxSig)) {
         const shieldBtn = document.createElement("button");
         shieldBtn.type = "button";
+        shieldBtn.dataset.resume = "";
         shieldBtn.textContent = "Resume Shield";
         shieldBtn.addEventListener("click", async () => {
           try {
@@ -561,6 +597,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       if (r.shieldTxHash) {
         const ppoiBtn = document.createElement("button");
         ppoiBtn.type = "button";
+        ppoiBtn.dataset.refresh = "";
         ppoiBtn.textContent = "Refresh PPOI";
         ppoiBtn.addEventListener("click", async () => {
           try {
@@ -628,6 +665,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
           if (r.ppoiStatus === "spendable" && c.status !== "completed" && c.status !== "broadcast") {
             const bcastBtn = document.createElement("button");
             bcastBtn.type = "button";
+            bcastBtn.dataset.deliver = String(c.index);
             bcastBtn.className = "primary";
             bcastBtn.textContent = `Broadcast Chunk ${c.index + 1} (Gasless)`;
             bcastBtn.addEventListener("click", async () => {
@@ -659,6 +697,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         // Legacy single-exit button for routes shielded before multi-chunk upgrade
         const exitBtn = document.createElement("button");
         exitBtn.type = "button";
+        exitBtn.dataset.deliver = "0";
         exitBtn.className = "primary";
         exitBtn.textContent = "Broadcast Gasless Exit (Waku → Mayan)";
         exitBtn.addEventListener("click", async () => {
@@ -682,30 +721,231 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       }
 
       listEl.append(box);
+      if (r.phase !== "recovered" && (r.phase !== "completed" || Date.now()/1000 - r.updatedAtUnix < 86400)) {
+        cards.append(transferCard(r, box));
+      }
+    }
+    if (!cards.childElementCount) cards.textContent = "No active private transfers";
+    updateTimers();
+  }
+
+  const drawer = $<HTMLDialogElement>("wallet-card");
+  const advanced = $<HTMLDetailsElement>("zk-advanced");
+  const delivery = $<HTMLDialogElement>("zk-delivery");
+  const syncButton = $<HTMLButtonElement>("zk-sync-ppoi");
+  let balance: Awaited<ReturnType<typeof syncZkBalancesAndPpoi>> | undefined;
+  let refreshId = 0;
+  let countdown: number | undefined;
+  let confirmDelivery: (() => void) | undefined;
+  const addresses = new Map<string, string>();
+
+  function hidePhrase() {
+    $("zk-seed-pre").textContent = "";
+    $("zk-phrase").hidden = true;
+    $("zk-seed-reveal").textContent = "Reveal Backup Phrase";
+    $("zk-seed-reveal").setAttribute("aria-expanded", "false");
+  }
+
+  function displayAddress(id: string, value?: string) {
+    const copy = document.querySelector<HTMLButtonElement>(`[data-copy="${id}"]`)!;
+    copy.disabled = !value;
+    addresses.set(id, value ?? "");
+    $(id).textContent = value ? value.slice(0, 7) + "…" + value.slice(-5) : "Waiting for sync";
+  }
+
+  async function copyValue(button: HTMLButtonElement, value: string) {
+    if (!value || !getUnlockedZkVault()) return;
+    const label = button.textContent;
+    button.disabled = true;
+    try {
+      await navigator.clipboard.writeText(value);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Copy failed";
+    } finally {
+      window.setTimeout(() => {
+        button.textContent = label;
+        button.disabled = !!button.dataset.copy && !addresses.get(button.dataset.copy);
+      }, 1600);
+    }
+  }
+
+  function paintBalance() {
+    const sum = balance?.chain === selectedChain ? balance : undefined;
+    const total = sum && sum.spendableWethWei + sum.pendingWethWei + sum.blockedWethWei;
+    const q = lastQuote?.chain === selectedChain ? lastQuote : undefined;
+    const weth = total === undefined ? undefined : Number(formatEther(total));
+    const rate = q && q.leg2.inputWethWei > 0n ? q.leg2.expectedSolOut / Number(formatEther(q.leg2.inputWethWei)) : 0;
+    const usdRate = q && q.solInputLamports > 0n ? q.usdEstimate / (Number(q.solInputLamports) / 1e9) : 0;
+    const sol = weth === 0 ? 0 : weth && rate > 0 ? weth * rate : undefined;
+    $("zk-sol-value").textContent = sol === undefined ? "— SOL" : sol > 0 && sol < 0.0001 ? "<0.0001 SOL" : sol.toFixed(4) + " SOL";
+    $("zk-sol-value").title = sol === undefined ? "Waiting for a quote" : sol + " SOL · estimated";
+    $("zk-usd-value").textContent = sol === 0 ? "$0.00" : sol && usdRate > 0 ? "≈ " + fmtUsd(sol * usdRate) : "— USD";
+    $("zk-weth-value").hidden = !total;
+    $("zk-weth-value").textContent = total ? fmtEthShort(total, 8) + " WETH" : "";
+    $("zk-weth-value").title = total ? formatEther(total) + " WETH" : "";
+    $("zk-withdraw").hidden = !sum || sum.spendableWethWei <= 0n;
+    $("zk-available").textContent = [ZK_CHAINS[selectedChain].label,
+      sum?.blockedWethWei ? "Some funds need review" : sum?.pendingWethWei ? "Some funds are in standby" : total ? "Estimated value" : ""
+    ].filter(Boolean).join(" · ");
+  }
+
+  async function syncVault(retry = true) {
+    const session = getUnlockedZkVault();
+    if (!session) return;
+    const id = ++refreshId;
+    const chain = selectedChain;
+    const current = () => getUnlockedZkVault() === session && id === refreshId;
+    syncButton.disabled = true;
+    $("zk-sync-state").textContent = "Syncing…";
+    $("zk-sync-state").classList.remove("synced");
+    $("zk-sync-detail").textContent = "";
+    paintBalance();
+    try {
+      const info = await ensureRailgunWallet(session.railgunEncryptionKey, session.mnemonic, session.railgunWalletId);
+      if (!current()) return;
+      displayAddress("zk-address", info.railgunAddress);
+      const sum = await syncZkBalancesAndPpoi(chain, info.railgunWalletId);
+      if (!current()) return;
+      balance = sum;
+      $("zk-ppoi-balance").textContent =
+        `Spendable: ${formatEther(sum.spendableWethWei)} WETH · Pending: ${formatEther(sum.pendingWethWei)} WETH · Blocked: ${formatEther(sum.blockedWethWei)} WETH (${ppoiLabel(sum.ppoiStatus)})`;
+      $("zk-sync-state").textContent = sum.ppoiStatus === "restricted" ? "Review needed" : sum.pendingWethWei ? "Standby active" : "Synced";
+      $("zk-sync-state").classList.toggle("synced", sum.ppoiStatus === "spendable" || sum.ppoiStatus === "none");
+      await renderZkRoutes();
+    } catch (e) {
+      if (!current()) return;
+      if (retry && selectedChain === chain) {
+        window.setTimeout(() => {
+          if (current() && !syncButton.disabled) void syncVault(false);
+        }, 3500);
+      }
+      $("zk-sync-state").textContent = "Sync unavailable";
+      $("zk-ppoi-balance").textContent = "Balance refresh failed. Try manual sync.";
+      $("zk-sync-detail").textContent = e instanceof Error ? e.message : "Unable to sync this network.";
+    } finally {
+      if (current()) {
+        syncButton.disabled = false;
+        paintBalance();
+        if (chain !== selectedChain) void syncVault();
+      }
     }
   }
 
   async function renderZkVaultState() {
     const exists = await hasZkVault();
     const session = getUnlockedZkVault();
-    $("zk-vault-state").textContent = session ? "Unlocked" : exists ? "Locked" : "New";
+    $("zk-vault-state").textContent = session ? "Unlocked" : "Locked";
+    $("zk-vault-state").classList.toggle("synced", !!session);
+    $("zk-welcome").textContent = exists ? "Welcome back" : "Your private balance";
+    $("zk-intro").textContent = exists ? "Enter your PIN to access this vault." : "Protect your vault with a PIN and save your backup phrase offline.";
+    $("zk-onboarding").hidden = !!session;
     $("zk-vault-create").hidden = exists;
     $("zk-vault-import-toggle").hidden = exists;
     $("zk-vault-unlock").hidden = !exists || !!session;
-    $("zk-vault-lock").hidden = !session;
+    $("zk-vault-lock").hidden = !session || $("zk-vault-panel").hidden;
     $("zk-vault-tools").hidden = !session;
 
     if (session) {
-      $("zk-address").textContent = session.railgunAddress || "Initializing 0zk wallet on first sync…";
+      displayAddress("zk-address", session.railgunAddress);
       const previewIdx = session.nextRouteIndex;
       const ks = deriveRouteKeyset(session.mnemonic, previewIdx);
-      $("zk-entry-eoa").textContent = `${ks.entryWallet.address} (${ks.entryPath})`;
-      $("zk-exit-eoa").textContent = `${ks.exitRecoveryWallet.address} (${ks.exitRecoveryPath})`;
+      displayAddress("zk-entry-eoa", ks.entryWallet.address);
+      displayAddress("zk-exit-eoa", ks.exitRecoveryWallet.address);
+      $("zk-entry-eoa-path").textContent = ks.entryPath;
+      $("zk-exit-eoa-path").textContent = ks.exitRecoveryPath;
       $("zk-rec-index").setAttribute("value", String(Math.max(0, previewIdx - 1)));
+      $("zk-backup-description").textContent = session.mnemonic.split(" ").length + "-word local key — encrypted in your browser, never leaves this device.";
+      paintBalance();
     } else {
-      $("zk-seed-pre").textContent = "";
-      $("zk-seed-pre").classList.add("hidden");
+      hidePhrase();
+      addresses.clear();
+      $("zk-transfer-cards").replaceChildren();
     }
+  }
+
+  function updateTimers() {
+    const now = Math.floor(Date.now() / 1000);
+    for (const timer of document.querySelectorAll<HTMLElement>("[data-standby]")) {
+      const left = Math.max(0, Number(timer.dataset.standby) - now);
+      const action = timer.parentElement?.querySelector<HTMLButtonElement>("[data-ready]");
+      if (action && !left && action.dataset.waiting) {
+        action.disabled = false;
+        delete action.dataset.waiting;
+      }
+      timer.textContent = left ? [Math.floor(left / 3600), Math.floor(left / 60) % 60, left % 60]
+        .map(n => String(n).padStart(2, "0")).join(":") + " remaining" : "Check availability";
+    }
+  }
+
+  function transferCard(r: ZkRouteRecord, controls: HTMLElement) {
+    const card = document.createElement("div");
+    card.className = "transfer-card";
+    const done = r.phase === "completed";
+    const stalled = !done && r.phase !== "ppoi_standby" && r.phase !== "ready_for_exit" && Date.now()/1000 - r.updatedAtUnix > 7200;
+    const restricted = r.ppoiStatus === "restricted" || r.phase === "failed" || r.mayanRefunded || r.exitChunks?.some(c => c.status === "refunded" || c.status === "failed");
+    const pending = r.exitChunks?.find(c => c.status !== "completed" && c.status !== "broadcast" && c.status !== "proving");
+    const sent = r.exitChunks?.length ? !pending : r.phase === "exiting";
+    const ready = r.ppoiStatus === "spendable" && !sent && !restricted;
+    const waiting = r.phase === "ppoi_standby" || r.ppoiStatus === "pending_standby";
+    const stage = done ? 4 : ready || sent ? 3 : waiting || r.shieldTxHash ? 2 : 1;
+    const amount = Number(r.solAmountLamports) / 1e9;
+    const heading = rowEl(ZK_CHAINS[r.chain].label + " · " + (done ? "Delivered" : restricted ? "Needs attention" : sent ? "Delivering" : ready ? "Ready" : waiting ? "Standby" : "In progress"), fmtSolNum(amount) + " SOL", true);
+    heading.title = formatUnits(BigInt(r.solAmountLamports), SOL_DECIMALS) + " SOL sent";
+    const steps = document.createElement("ol");
+    steps.className = "vault-progress";
+    ["Bridging", "1h Privacy Standby", "Ready", "Delivered"].forEach((text, i) => {
+      const step = document.createElement("li");
+      step.textContent = text;
+      if (i < stage) step.dataset.progress = i + 1 === stage && !done ? "current" : "done";
+      steps.append(step);
+    });
+    card.append(heading, steps);
+    const deadline = ready ? pending?.releaseAfterUnix : r.ppoiStandbyUntilUnix;
+    const locked = !!deadline && deadline > Date.now()/1000;
+    if (done || r.phase === "recovered") return card;
+    if (!restricted && !sent && deadline && (locked || waiting)) {
+      const timer = document.createElement("span");
+      timer.dataset.standby = String(deadline);
+      card.append(timer);
+    }
+    const action = document.createElement("button");
+    const exit = controls.querySelector<HTMLButtonElement>(`[data-deliver="${pending?.index ?? 0}"]`);
+    const refresh = controls.querySelector<HTMLButtonElement>("[data-refresh]");
+    const resume = controls.querySelector<HTMLButtonElement>("[data-resume]");
+    if (restricted || (stalled && !resume && !ready)) {
+      action.textContent = "Cancel & Refund";
+      action.addEventListener("click", () => openRecoveryForRoute(r));
+    } else if (ready && exit) {
+      action.textContent = "Deliver to Wallet B";
+      action.dataset.ready = r.chain;
+      action.disabled = locked || exit.disabled;
+      if (locked) action.dataset.waiting = "true";
+      action.addEventListener("click", () => {
+        const session = getUnlockedZkVault();
+        if (!session || !exit.isConnected || exit.disabled) return;
+        $("zk-delivery-address").textContent = pending?.destinationSol ?? r.solDestination;
+        $("zk-delivery-amount").textContent = pending ? formatEther(BigInt(pending.grossUnshieldWethWei)) + " WETH" : "Transfer #" + r.routeIndex;
+        confirmDelivery = () => {
+          if (session !== getUnlockedZkVault() || !exit.isConnected || exit.disabled) {
+            $("zk-transfer-note").textContent = "Transfer updated. Review it again.";
+            return;
+          }
+          action.disabled = true;
+          $("zk-transfer-note").textContent = "Preparing delivery…";
+          exit.click();
+        };
+        delivery.showModal();
+      });
+    } else if (!sent && (refresh || resume)) {
+      action.textContent = refresh ? "Check status" : "Resume transfer";
+      action.addEventListener("click", () => {
+        action.disabled = true;
+        (refresh ?? resume)!.click();
+      });
+    } else return card;
+    card.append(action);
+    return card;
   }
 
   async function handleStartZkLeg1() {
@@ -835,83 +1075,103 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     box.hidden = !box.hidden;
   });
 
-  $("zk-vault-create").addEventListener("click", async () => {
-    const pin = $<HTMLInputElement>("zk-pin").value;
-    const imported = $<HTMLInputElement>("zk-import-mnemonic").value.trim() || undefined;
+  const enterVault = async (create: boolean) => {
+    const pin = $<HTMLInputElement>("zk-pin");
+    const imported = $<HTMLInputElement>("zk-import-mnemonic");
+    const submit = $<HTMLButtonElement>(create ? "zk-vault-create" : "zk-vault-unlock");
+    submit.disabled = true;
+    setZkVaultStatus(create ? "Creating your private vault…" : "Unlocking…");
     try {
-      setZkVaultStatus("Encrypting BIP-39 ZK Vault locally…");
-      const session = await createOrImportZkVault(pin, imported);
-      $<HTMLInputElement>("zk-import-mnemonic").value = "";
+      if (create) await createOrImportZkVault(pin.value, imported.value.trim() || undefined);
+      else await unlockZkVault(pin.value);
+      imported.value = "";
       $("zk-import-box").hidden = true;
+      setZkVaultStatus("");
       await renderZkVaultState();
-      setZkVaultStatus("ZK Vault created. Initializing Railgun 0zk wallet…");
-      const info = await ensureRailgunWallet(session.railgunEncryptionKey, session.mnemonic);
-      await renderZkVaultState();
-      setZkVaultStatus(`ZK Vault ready (${info.railgunAddress.slice(0, 14)}…). Back up your BIP-39 phrase offline.`);
+      void renderZkRoutes();
+      void syncVault();
     } catch (e) {
-      setZkVaultStatus(e instanceof Error ? e.message : String(e), true);
+      setZkVaultStatus(e instanceof Error ? e.message : "Unable to open the vault.", true);
+    } finally {
+      pin.value = "";
+      submit.disabled = false;
     }
-  });
-
-  $("zk-vault-unlock").addEventListener("click", async () => {
-    const pin = $<HTMLInputElement>("zk-pin").value;
-    try {
-      setZkVaultStatus("Decrypting local ZK Vault…");
-      const session = await unlockZkVault(pin);
-      await renderZkVaultState();
-      if (!session.railgunAddress) {
-        setZkVaultStatus("Loading Railgun 0zk wallet…");
-        await ensureRailgunWallet(session.railgunEncryptionKey, session.mnemonic, session.railgunWalletId);
-        await renderZkVaultState();
-      }
-      setZkVaultStatus("ZK Vault unlocked.");
-    } catch (e) {
-      setZkVaultStatus(e instanceof Error ? e.message : String(e), true);
-    }
+  };
+  $("zk-vault-create").addEventListener("click", () => void enterVault(true));
+  $("zk-vault-unlock").addEventListener("click", () => void enterVault(false));
+  $("zk-pin").addEventListener("keydown", e => {
+    if (e.key === "Enter") ($("zk-vault-unlock").hidden ? $("zk-vault-create") : $("zk-vault-unlock")).click();
   });
 
   $("zk-vault-lock").addEventListener("click", () => {
     lockZkVault();
+    refreshId++;
+    balance = undefined;
+    hidePhrase();
+    $("zk-vault-tools").hidden = true;
+    $("zk-vault-lock").hidden = true;
+    $("zk-vault-state").textContent = "Locked";
+    $("zk-vault-state").classList.remove("synced");
+    advanced.open = false;
+    $<HTMLInputElement>("zk-saved").checked = false;
+    $("zk-backed").hidden = true;
     $<HTMLInputElement>("zk-pin").value = "";
+    $("zk-sync-state").textContent = "Syncing…";
+    $("zk-sync-state").classList.remove("synced");
+    $("zk-ppoi-balance").textContent = "";
+    $("zk-sync-detail").textContent = "";
+    $("zk-transfer-note").textContent = "";
+    $("zk-rec-status").textContent = "";
     void renderZkVaultState();
-    setZkVaultStatus("ZK Vault locked and zeroized from memory.");
+    setZkVaultStatus("");
+    drawer.scrollTop = 0;
   });
 
   $("zk-seed-reveal").addEventListener("click", () => {
     const session = getUnlockedZkVault();
     if (!session) return;
-    const pre = $("zk-seed-pre");
-    if (!pre.classList.contains("hidden")) {
-      pre.textContent = "";
-      pre.classList.add("hidden");
-      $("zk-seed-reveal").textContent = "Reveal 12-word BIP-39 seed";
-      return;
-    }
-    pre.textContent = [
-      "12-WORD BIP-39 ZK VAULT SEED (controls 0zk + entryEOA + exitRecoveryEOA — store offline):",
-      session.mnemonic,
-    ].join("\n");
-    pre.classList.remove("hidden");
-    $("zk-seed-reveal").textContent = "Hide seed";
+    if (!$("zk-phrase").hidden) return hidePhrase();
+    $("zk-seed-pre").textContent = session.mnemonic;
+    $("zk-phrase").hidden = false;
+    $("zk-seed-reveal").textContent = "Hide Backup Phrase";
+    $("zk-seed-reveal").setAttribute("aria-expanded", "true");
   });
-
-  $("zk-sync-ppoi").addEventListener("click", async () => {
-    const session = getUnlockedZkVault();
-    if (!session) return setZkVaultStatus("Unlock ZK Vault first.", true);
-    try {
-      setZkVaultStatus(`Syncing Railgun ${ZK_CHAINS[selectedChain].label} balances & PPOI…`);
-      const info = await ensureRailgunWallet(
-        session.railgunEncryptionKey,
-        session.mnemonic,
-        session.railgunWalletId,
-      );
-      const sum = await syncZkBalancesAndPpoi(selectedChain, info.railgunWalletId);
-      $("zk-ppoi-balance").textContent =
-        `Spendable: ${fmtEthShort(sum.spendableWethWei)} WETH · Pending: ${fmtEthShort(sum.pendingWethWei)} WETH · Blocked: ${fmtEthShort(sum.blockedWethWei)} WETH (${ppoiLabel(sum.ppoiStatus)})`;
-      await renderZkVaultState();
-      setZkVaultStatus("PPOI sync complete.");
-    } catch (e) {
-      setZkVaultStatus(e instanceof Error ? e.message : String(e), true);
+  $("zk-copy-phrase").addEventListener("click", () => {
+    if (!$("zk-phrase").hidden) void copyValue($("zk-copy-phrase"), getUnlockedZkVault()?.mnemonic ?? "");
+  });
+  $("zk-saved").addEventListener("change", () => {
+    $("zk-backed").hidden = !$<HTMLInputElement>("zk-saved").checked;
+    if (!$("zk-backed").hidden) hidePhrase();
+  });
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
+    btn.addEventListener("click", () => void copyValue(btn, addresses.get(btn.dataset.copy!) ?? ""));
+  }
+  syncButton.addEventListener("click", () => void syncVault());
+  $("zk-deliver-confirm").addEventListener("click", () => {
+    const proceed = confirmDelivery;
+    confirmDelivery = undefined;
+    delivery.close();
+    proceed?.();
+  });
+  delivery.addEventListener("close", () => { if (!delivery.open) confirmDelivery = undefined; });
+  $("zk-withdraw").addEventListener("click", () => {
+    const ready = $("zk-transfer-cards").querySelectorAll<HTMLButtonElement>(`[data-ready="${selectedChain}"]:enabled`);
+    if (ready.length === 1) return ready[0].click();
+    $("zk-transfer-note").textContent = ready.length ? "Choose a transfer to review its destination." : "No delivery is ready on this network. Check your transfer status or open manual recovery.";
+    $("zk-transfers").scrollIntoView({block:"center"});
+  });
+  $("zk-view-transfers").addEventListener("click", () => {
+    deps.openVaultDrawer();
+    setVaultDrawerTab("zk");
+  });
+  $("wallet-open").addEventListener("click", () => {
+    setVaultDrawerTab(activeRail === "zk" && !$("route-card").hidden ? "zk" : "xmr");
+  });
+  drawer.addEventListener("toggle", () => {
+    window.clearInterval(countdown);
+    if (drawer.open) {
+      updateTimers();
+      countdown = window.setInterval(updateTimers, 1000);
     }
   });
 
@@ -979,10 +1239,11 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
   });
 
-  $("wallet-card").addEventListener("close", () => {
-    $("zk-seed-pre").textContent = "";
-    $("zk-seed-pre").classList.add("hidden");
-    $("zk-seed-reveal").textContent = "Reveal 12-word BIP-39 seed";
+  drawer.addEventListener("close", () => {
+    hidePhrase();
+    advanced.open = false;
+    window.clearInterval(countdown);
+    setVaultDrawerTab("xmr");
   });
 
   // Initial state: ZK Rail LIVE NOW default while HALTXMRCHAIN=1, default amount 1.0 SOL preview.
@@ -990,6 +1251,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   syncSplitDisplay();
   syncSolDisplay();
   setPrivateRail("zk");
+  setVaultDrawerTab("xmr");
   void renderZkRoutes();
   void renderZkVaultState();
 
