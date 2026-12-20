@@ -131,6 +131,8 @@ export async function ensureRailgunEngineStarted(): Promise<void> {
     }
 
     wallet.setOnBalanceUpdateCallback((event: RailgunBalancesEvent) => {
+      // Strictly track V2_PoseidonMerkle so empty V3_PoseidonMerkle balance events never overwrite V2 balances!
+      if (event.txidVersion !== models.TXIDVersion.V2_PoseidonMerkle) return;
       const key = `${event.chain.id}:${event.railgunWalletID}:${event.balanceBucket}`;
       latestBalances.set(key, event);
     });
@@ -227,20 +229,48 @@ export async function syncZkBalancesAndPpoi(
   );
 
   const wethLower = cfg.wethAddress.toLowerCase();
-  const readBucket = (bucket: string): bigint => {
+  const readBucketFromCache = (bucket: string): bigint => {
     const ev = latestBalances.get(`${cfg.chainId}:${railgunWalletId}:${bucket}`);
     if (!ev) return 0n;
     const hit = ev.erc20Amounts.find((a) => a.tokenAddress.toLowerCase() === wethLower);
     return hit?.amount ?? 0n;
   };
 
-  const spendableWethWei = readBucket(models.RailgunWalletBalanceBucket.Spendable);
-  const pendingWethWei =
-    readBucket(models.RailgunWalletBalanceBucket.ShieldPending) +
-    readBucket(models.RailgunWalletBalanceBucket.ProofSubmitted) +
-    readBucket(models.RailgunWalletBalanceBucket.MissingInternalPOI) +
-    readBucket(models.RailgunWalletBalanceBucket.MissingExternalPOI);
-  const blockedWethWei = readBucket(models.RailgunWalletBalanceBucket.ShieldBlocked);
+  let spendableWethWei = 0n;
+  let pendingWethWei = 0n;
+  let blockedWethWei = 0n;
+
+  // Query TXIDVersion.V2_PoseidonMerkle buckets directly from the loaded wallet to avoid
+  // any async callback race or V3_PoseidonMerkle overwrite.
+  try {
+    const abstractWallet = wallet.walletForID(railgunWalletId);
+    const byBucket = await abstractWallet.getTokenBalancesByBucket(
+      models.TXIDVersion.V2_PoseidonMerkle,
+      rgChain,
+    );
+    const readDirect = (bucket: (typeof models.RailgunWalletBalanceBucket)[keyof typeof models.RailgunWalletBalanceBucket]): bigint => {
+      const raw = byBucket?.[bucket];
+      if (!raw) return 0n;
+      const erc20s = wallet.getSerializedERC20Balances(raw);
+      const hit = erc20s.find((a) => a.tokenAddress.toLowerCase() === wethLower);
+      return hit?.amount ?? 0n;
+    };
+    spendableWethWei = readDirect(models.RailgunWalletBalanceBucket.Spendable);
+    pendingWethWei =
+      readDirect(models.RailgunWalletBalanceBucket.ShieldPending) +
+      readDirect(models.RailgunWalletBalanceBucket.ProofSubmitted) +
+      readDirect(models.RailgunWalletBalanceBucket.MissingInternalPOI) +
+      readDirect(models.RailgunWalletBalanceBucket.MissingExternalPOI);
+    blockedWethWei = readDirect(models.RailgunWalletBalanceBucket.ShieldBlocked);
+  } catch {
+    spendableWethWei = readBucketFromCache(models.RailgunWalletBalanceBucket.Spendable);
+    pendingWethWei =
+      readBucketFromCache(models.RailgunWalletBalanceBucket.ShieldPending) +
+      readBucketFromCache(models.RailgunWalletBalanceBucket.ProofSubmitted) +
+      readBucketFromCache(models.RailgunWalletBalanceBucket.MissingInternalPOI) +
+      readBucketFromCache(models.RailgunWalletBalanceBucket.MissingExternalPOI);
+    blockedWethWei = readBucketFromCache(models.RailgunWalletBalanceBucket.ShieldBlocked);
+  }
 
   let ppoiStatus: ZkPpoiStatus = "none";
   if (blockedWethWei > 0n) ppoiStatus = "restricted";

@@ -26,6 +26,7 @@ import {
   listZkRoutes,
   lockZkVault,
   registerZkVaultUnloadZeroize,
+  saveZkRoute,
   unlockZkVault,
   type ZkPpoiStatus,
   type ZkRouteRecord,
@@ -843,6 +844,32 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       const sum = await syncZkBalancesAndPpoi(chain, info.railgunWalletId);
       if (!current()) return;
       balance = sum;
+      // Keep persisted routes on this chain synchronized with live V2 spendable/PPOI state
+      if (sum.ppoiStatus === "spendable" && sum.spendableWethWei > 0n) {
+        const routes = await listZkRoutes();
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const r of routes) {
+          if (r.chain !== chain || !r.shieldTxHash || r.phase === "completed" || r.phase === "recovered") continue;
+          let changed = false;
+          if (r.ppoiStatus !== "spendable") {
+            r.ppoiStatus = "spendable";
+            changed = true;
+          }
+          if (r.phase === "ppoi_standby" || r.phase === "shielding") {
+            r.phase = "ready_for_exit";
+            changed = true;
+          }
+          if (r.exitChunks) {
+            for (const c of r.exitChunks) {
+              if (c.status === "pending_ppoi" || c.status === "waiting_timer") {
+                c.status = nowSec >= c.releaseAfterUnix ? "ready" : "waiting_timer";
+                changed = true;
+              }
+            }
+          }
+          if (changed) await saveZkRoute(r);
+        }
+      }
       $("zk-ppoi-balance").textContent =
         `Spendable: ${formatEther(sum.spendableWethWei)} WETH · Pending: ${formatEther(sum.pendingWethWei)} WETH · Blocked: ${formatEther(sum.blockedWethWei)} WETH (${ppoiLabel(sum.ppoiStatus)})`;
       $("zk-sync-state").textContent = sum.ppoiStatus === "restricted" ? "Review needed" : sum.pendingWethWei ? "Standby active" : "Synced";
