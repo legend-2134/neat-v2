@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod logging;
 pub mod policy;
 pub mod queue;
+pub mod router;
 pub mod witness;
 pub mod worker;
 pub mod zkey;
@@ -14,21 +15,31 @@ mod tests {
     use crate::appd::RoflAppdClient;
     use crate::crypto::{open_job_payload, seal_job_payload, RoflJobPayload};
     use crate::logging::AuditLogger;
-    use crate::policy::{validate_enclave_job_policy, EnclavePolicy, MAX_BETA_TRANCHE_USDC};
+    use crate::policy::{
+        validate_enclave_job_policy, validate_track_b_exit_params, EnclavePolicy,
+        MAX_BETA_TRANCHE_USDC,
+    };
     use crate::queue::{
         build_relay_router, decode_pending_jobs_return, encode_claim_and_complete_calldata,
-        encode_submit_job_calldata, RelayApiState, RelaySealedJobRequest,
+        encode_submit_job_calldata, solve_hashcash_pow, verify_hashcash_pow, IpRateLimiter,
+        RelayApiState, RelaySealedJobRequest, DEFAULT_POW_DIFFICULTY_BITS, POW_HEADER_NAME,
         QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED,
+    };
+    use crate::router::{
+        compute_domain_separator, encode_execute_with_auth_calldata, hash_exit_intent,
+        hash_exit_params, TrackBEip3009Auth, TrackBExitParams,
     };
     use crate::worker::{replica_stagger_secs, run_rofl_dry_run_fork, RoflDryRunForkOpts};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use neat_coprover::config::{
-        ARBITRUM_NATIVE_USDC_HEX, CHAIN_ID_ARBITRUM, ETHEREUM_NATIVE_USDC_HEX,
-        NEAT_V2_MAYAN_REFERRER_HEX, RAILGUN_01X02_VKEY_IPFS,
+        parse_bytes32, parse_evm_address, ARBITRUM_NATIVE_USDC_HEX, CHAIN_ID_ARBITRUM,
+        ETHEREUM_NATIVE_USDC_HEX, NEAT_V2_MAYAN_REFERRER_HEX, RAILGUN_01X02_VKEY_IPFS,
     };
     use neat_coprover::merkle::push_u256_u64;
+    use neat_coprover::mpc::ExitMode;
     use neat_coprover::types::{Eip3009Authorization, ExitParams};
+    use serde::Deserialize;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
@@ -199,20 +210,68 @@ mod tests {
         assert_eq!(decoded[0].not_before, 1_800_003_600);
         assert_eq!(decoded[0].encrypted_payload, vec![0xDE, 0xAD, 0x01]);
 
-        // Test HTTPS POST /v1/jobs relay endpoint + duplicate rejection + zero-PII log capture
+        // Test HTTPS POST /v1/jobs relay endpoint + Hashcash PoW + per-IP rate limit + duplicate rejection + zero-PII log capture
+        assert_eq!(DEFAULT_POW_DIFFICULTY_BITS, 20);
         let logger = AuditLogger::capturing();
+        let test_difficulty = 10;
         let app = build_relay_router(RelayApiState {
             replica_index: 0,
             x25519_pubkey_hex: format!("0x{}", "11".repeat(32)),
             submitter_addr_hex: format!("0x{}", "22".repeat(20)),
+            pow_difficulty_bits: test_difficulty,
+            rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(4, 60))),
             logger: logger.clone(),
             relayed_jobs: Arc::new(Mutex::new(Vec::new())),
         });
+        let ct_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
         let req = RelaySealedJobRequest {
             job_id: payload.job_id.clone(),
             not_before: payload.target_dwell_unix,
-            encrypted_payload_hex: "0xdeadbeef01020304".to_string(),
+            encrypted_payload_hex: format!("0x{}", hex::encode(&ct_bytes)),
         };
+
+        // 1. Missing X-Neat-Pow -> 403 FORBIDDEN
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::FORBIDDEN);
+
+        // 2. Invalid X-Neat-Pow -> 403 FORBIDDEN
+        let r_bad_pow = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .header(POW_HEADER_NAME, "definitely-invalid-pow-nonce")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_pow.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid Hashcash PoW -> 201 CREATED
+        let pow_nonce = solve_hashcash_pow(&job_id, req.not_before, &ct_bytes, test_difficulty);
+        assert!(verify_hashcash_pow(
+            &job_id,
+            req.not_before,
+            &ct_bytes,
+            &pow_nonce,
+            test_difficulty
+        ));
         let r1 = app
             .clone()
             .oneshot(
@@ -220,6 +279,8 @@ mod tests {
                     .method("POST")
                     .uri("/v1/jobs")
                     .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .header(POW_HEADER_NAME, &pow_nonce)
                     .body(Body::from(serde_json::to_vec(&req).unwrap()))
                     .unwrap(),
             )
@@ -227,12 +288,16 @@ mod tests {
             .unwrap();
         assert_eq!(r1.status(), StatusCode::CREATED);
 
+        // 4. Duplicate job_id with valid PoW -> 409 CONFLICT
         let r2 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/v1/jobs")
                     .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .header(POW_HEADER_NAME, &pow_nonce)
                     .body(Body::from(serde_json::to_vec(&req).unwrap()))
                     .unwrap(),
             )
@@ -240,10 +305,160 @@ mod tests {
             .unwrap();
         assert_eq!(r2.status(), StatusCode::CONFLICT);
 
+        // 5. 5th request from same IP exceeds burst=4 -> 429 TOO_MANY_REQUESTS
+        let r_rl = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/jobs")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .header(POW_HEADER_NAME, &pow_nonce)
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rl.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Zero-PII log audit: job_id prefix present, ZERO raw IPs, ZERO exit_eoa, ZERO spending keys
         let log_out = logger.captured_output();
         assert!(log_out.contains("0xdeadbeef"));
+        assert!(!log_out.contains("203.0.113.42"));
         assert!(!log_out.contains(&payload.exit_eoa));
         assert!(!log_out.contains(&payload.spending_key_scalar_dec));
+    }
+
+    #[derive(Deserialize)]
+    struct ExitIntentVectorJson {
+        chain_id: u64,
+        verifying_contract: String,
+        exit_eoa: String,
+        usdc_amount: u128,
+        exit_params: ExitParamsVectorJson,
+        eip3009_auth: Eip3009VectorJson,
+        domain_separator: String,
+        exit_params_hash: String,
+        exit_intent_digest: String,
+        intent_sig: String,
+        execute_with_auth_calldata: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ExitParamsVectorJson {
+        dest_solana_wallet: String,
+        exit_recovery_eoa: String,
+        max_slippage_bps: u16,
+        not_before: u64,
+        auction_duration: u64,
+        max_keeper_tip_usdc: u128,
+        gas_drop_sol: u64,
+        salt: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Eip3009VectorJson {
+        valid_after: u64,
+        valid_before: u64,
+        nonce: String,
+        v: u8,
+        r: String,
+        s: String,
+    }
+
+    #[test]
+    fn test_track_b_eip712_and_calldata_matches_solidity_vector() {
+        let vec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/evm/test/vectors/exit_intent_v2.json");
+        let raw = std::fs::read_to_string(&vec_path)
+            .expect("contracts/evm/test/vectors/exit_intent_v2.json must exist");
+        let v: ExitIntentVectorJson =
+            serde_json::from_str(&raw).expect("valid exit_intent_v2.json");
+
+        let verifying_contract = parse_evm_address(&v.verifying_contract).unwrap();
+        let exit_eoa = parse_evm_address(&v.exit_eoa).unwrap();
+        let exit_params = TrackBExitParams {
+            dest_solana_wallet: parse_bytes32(&v.exit_params.dest_solana_wallet).unwrap(),
+            exit_recovery_eoa: parse_evm_address(&v.exit_params.exit_recovery_eoa).unwrap(),
+            max_slippage_bps: v.exit_params.max_slippage_bps,
+            not_before: v.exit_params.not_before,
+            auction_duration: v.exit_params.auction_duration,
+            max_keeper_tip_usdc: v.exit_params.max_keeper_tip_usdc,
+            gas_drop_sol: v.exit_params.gas_drop_sol,
+            salt: parse_bytes32(&v.exit_params.salt).unwrap(),
+        };
+        let auth = TrackBEip3009Auth {
+            valid_after: v.eip3009_auth.valid_after,
+            valid_before: v.eip3009_auth.valid_before,
+            nonce: parse_bytes32(&v.eip3009_auth.nonce).unwrap(),
+            v: v.eip3009_auth.v,
+            r: parse_bytes32(&v.eip3009_auth.r).unwrap(),
+            s: parse_bytes32(&v.eip3009_auth.s).unwrap(),
+        };
+        let intent_sig = hex::decode(v.intent_sig.strip_prefix("0x").unwrap()).unwrap();
+
+        // 1. Validate Track B enclave policy bounds
+        validate_track_b_exit_params(&exit_params, verifying_contract, [0x99u8; 20], v.usdc_amount)
+            .expect("canonical Track B params must pass enclave policy");
+
+        // 2. Bit-for-bit EIP-712 DOMAIN_SEPARATOR match
+        let rust_domain_sep = compute_domain_separator(v.chain_id, verifying_contract);
+        assert_eq!(
+            format!("0x{}", hex::encode(rust_domain_sep)),
+            v.domain_separator.to_lowercase(),
+            "DOMAIN_SEPARATOR mismatch vs Solidity"
+        );
+
+        // 3. Bit-for-bit hashExitParams match
+        let rust_params_hash = hash_exit_params(&exit_params);
+        assert_eq!(
+            format!("0x{}", hex::encode(rust_params_hash)),
+            v.exit_params_hash.to_lowercase(),
+            "exit_params_hash mismatch vs Solidity"
+        );
+
+        // 4. Bit-for-bit EIP-712 ExitIntent digest match
+        let rust_digest = hash_exit_intent(
+            v.chain_id,
+            verifying_contract,
+            exit_eoa,
+            v.usdc_amount,
+            rust_params_hash,
+        );
+        assert_eq!(
+            format!("0x{}", hex::encode(rust_digest)),
+            v.exit_intent_digest.to_lowercase(),
+            "exit_intent_digest mismatch vs Solidity"
+        );
+
+        // 5. Bit-for-bit NeatExitRouter.executeWithAuth(...) calldata match
+        let rust_calldata = encode_execute_with_auth_calldata(
+            ExitMode::CleanModeB,
+            exit_eoa,
+            v.usdc_amount,
+            &exit_params,
+            &auth,
+            &intent_sig,
+        )
+        .expect("CleanModeB calldata encoding must succeed");
+        assert_eq!(
+            format!("0x{}", hex::encode(&rust_calldata)),
+            v.execute_with_auth_calldata.to_lowercase(),
+            "executeWithAuth calldata mismatch vs Solidity"
+        );
+
+        // 6. Hard compliance invariant: AbortedUnshieldToOrigin MUST be forbidden
+        assert_eq!(
+            encode_execute_with_auth_calldata(
+                ExitMode::AbortedUnshieldToOrigin,
+                exit_eoa,
+                v.usdc_amount,
+                &exit_params,
+                &auth,
+                &intent_sig,
+            ),
+            Err("router_forbidden_on_flagged_abort")
+        );
     }
 
     #[tokio::test]

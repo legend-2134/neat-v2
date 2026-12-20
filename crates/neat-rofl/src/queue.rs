@@ -1,4 +1,5 @@
-//! Oasis Sapphire `NeatJobQueue.sol` ABI bindings, optional HTTPS `POST /v1/jobs` relay,
+//! Oasis Sapphire `NeatJobQueue.sol` ABI bindings, anti-spam guarded HTTPS `POST /v1/jobs` relay
+//! (stateless SHA-256 Hashcash PoW + per-IP token-bucket rate limiter, zero-PII logging),
 //! and live `RailgunSmartWallet.nullifiers(treeNumber, nullifier)` multi-replica deduplication check.
 
 use crate::crypto::MAX_SEALED_PAYLOAD_BYTES;
@@ -6,7 +7,7 @@ use crate::logging::AuditLogger;
 use ark_bn254::Fr as Bn254Fr;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -14,10 +15,27 @@ use axum::{
 use neat_coprover::config::{parse_bytes32, RAILGUN_SMART_WALLET_HEX};
 use neat_coprover::merkle::{eth_call_raw, fr_to_be_bytes, keccak256, push_u256_u64};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const QUEUE_STATUS_COMPLETED: u8 = 2;
 pub const QUEUE_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
+
+/// Default stateless Hashcash PoW difficulty (`20` leading zero bits ≈ 50–150 ms in browser WebCrypto/WASM).
+pub const DEFAULT_POW_DIFFICULTY_BITS: u32 = 20;
+/// HTTP header carrying the Hashcash PoW nonce (`X-Neat-Pow`).
+pub const POW_HEADER_NAME: &str = "x-neat-pow";
+/// Domain tag separating `POST /v1/jobs` Hashcash PoW hashes from all other protocol hashes.
+pub const POW_DOMAIN_PREFIX: &[u8] = b"neat-rofl-pow-v2:";
+/// Maximum accepted length of the `X-Neat-Pow` header value.
+pub const MAX_POW_NONCE_LEN: usize = 64;
+
+/// Default per-IP token bucket burst capacity & refill interval (1 job/min, burst 5).
+pub const DEFAULT_RATE_LIMIT_BURST: u32 = 5;
+pub const DEFAULT_RATE_LIMIT_REFILL_SECS: u64 = 60;
+const MAX_TRACKED_IP_BUCKETS: usize = 10_000;
 
 /// Decoded pending job returned by `NeatJobQueue.getPendingJobs(offset, limit)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +48,136 @@ pub struct PendingQueueJob {
 impl PendingQueueJob {
     pub fn job_id_hex(&self) -> String {
         format!("0x{}", hex::encode(self.job_id))
+    }
+}
+
+/// Count leading zero bits in a 32-byte SHA-256 digest.
+pub fn leading_zero_bits(digest: &[u8; 32]) -> u32 {
+    let mut bits = 0u32;
+    for &byte in digest {
+        if byte == 0 {
+            bits += 8;
+        } else {
+            bits += byte.leading_zeros();
+            break;
+        }
+    }
+    bits
+}
+
+/// Compute the deterministic Hashcash PoW digest:
+/// `SHA256("neat-rofl-pow-v2:" || job_id[32] || not_before_be[8] || SHA256(encrypted_payload)[32] || nonce_bytes)`.
+pub fn compute_hashcash_pow_digest(
+    job_id: &[u8; 32],
+    not_before: u64,
+    encrypted_payload: &[u8],
+    nonce: &str,
+) -> [u8; 32] {
+    let payload_hash = Sha256::digest(encrypted_payload);
+    let mut h = Sha256::new();
+    h.update(POW_DOMAIN_PREFIX);
+    h.update(job_id);
+    h.update(not_before.to_be_bytes());
+    h.update(payload_hash);
+    h.update(nonce.as_bytes());
+    let out = h.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+/// Stateless verification of `X-Neat-Pow` header against `difficulty_bits` leading zero bits.
+pub fn verify_hashcash_pow(
+    job_id: &[u8; 32],
+    not_before: u64,
+    encrypted_payload: &[u8],
+    nonce: &str,
+    difficulty_bits: u32,
+) -> bool {
+    if nonce.is_empty() || nonce.len() > MAX_POW_NONCE_LEN {
+        return false;
+    }
+    if difficulty_bits == 0 {
+        return true;
+    }
+    let digest = compute_hashcash_pow_digest(job_id, not_before, encrypted_payload, nonce);
+    leading_zero_bits(&digest) >= difficulty_bits
+}
+
+/// Reference solver for tests and client SDK verification.
+pub fn solve_hashcash_pow(
+    job_id: &[u8; 32],
+    not_before: u64,
+    encrypted_payload: &[u8],
+    difficulty_bits: u32,
+) -> String {
+    let payload_hash = Sha256::digest(encrypted_payload);
+    let mut base = Sha256::new();
+    base.update(POW_DOMAIN_PREFIX);
+    base.update(job_id);
+    base.update(not_before.to_be_bytes());
+    base.update(payload_hash);
+
+    for counter in 0u64.. {
+        let nonce = format!("{counter:x}");
+        let mut h = base.clone();
+        h.update(nonce.as_bytes());
+        let out = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        if leading_zero_bits(&arr) >= difficulty_bits {
+            return nonce;
+        }
+    }
+    unreachable!("u64 counter exhausted")
+}
+
+/// Bounded in-memory per-IP token bucket rate limiter (stores ONLY hashed client keys — zero raw IP PII).
+#[derive(Debug)]
+pub struct IpRateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    buckets: HashMap<[u8; 16], (f64, Instant)>,
+}
+
+impl IpRateLimiter {
+    pub fn new(burst: u32, refill_interval_secs: u64) -> Self {
+        let b = burst.max(1) as f64;
+        let interval = refill_interval_secs.max(1) as f64;
+        Self {
+            burst: b,
+            refill_per_sec: 1.0 / interval,
+            buckets: HashMap::new(),
+        }
+    }
+
+    pub fn allow(&mut self, raw_client_key: &str) -> bool {
+        let now = Instant::now();
+        // Hash client IP so raw IPs never even sit in heap memory long-term
+        let digest = Sha256::digest(raw_client_key.as_bytes());
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&digest[..16]);
+
+        if self.buckets.len() >= MAX_TRACKED_IP_BUCKETS && !self.buckets.contains_key(&key) {
+            let cutoff = Duration::from_secs(3600);
+            self.buckets
+                .retain(|_, (_, last)| now.duration_since(*last) < cutoff);
+            if self.buckets.len() >= MAX_TRACKED_IP_BUCKETS {
+                self.buckets.clear();
+            }
+        }
+
+        let entry = self.buckets.entry(key).or_insert((self.burst, now));
+        let elapsed = now.duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * self.refill_per_sec).min(self.burst);
+        entry.1 = now;
+
+        if entry.0 >= 1.0 {
+            entry.0 -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -141,7 +289,6 @@ pub fn is_nullifier_spent_on_chain(
     tree_number: u16,
     nullifier: Bn254Fr,
 ) -> Result<bool, String> {
-    // Public mapping getter: `nullifiers(uint256,bytes32)` -> returns `bool`
     let sel = &keccak256(b"nullifiers(uint256,bytes32)")[..4];
     let mut cd = Vec::with_capacity(4 + 64);
     cd.extend_from_slice(sel);
@@ -160,8 +307,8 @@ pub fn is_nullifier_spent_on_chain(
     Ok(raw[31] == 1)
 }
 
-/// Optional HTTPS `POST /v1/jobs` relay request (validates ciphertext and relays into `NeatJobQueue.sol`
-/// so browser users never need `ROSE` gas!).
+/// Optional HTTPS `POST /v1/jobs` relay request (validates Hashcash PoW + rate limit + ciphertext,
+/// then relays into `NeatJobQueue.sol` so browser users never need `ROSE` gas!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySealedJobRequest {
     pub job_id: String,
@@ -174,6 +321,8 @@ pub struct RelayApiState {
     pub replica_index: u32,
     pub x25519_pubkey_hex: String,
     pub submitter_addr_hex: String,
+    pub pow_difficulty_bits: u32,
+    pub rate_limiter: Arc<Mutex<IpRateLimiter>>,
     pub logger: AuditLogger,
     /// In-memory relay queue (used in tests/dev; production forwards `encode_submit_job_calldata` to Sapphire).
     pub relayed_jobs: Arc<Mutex<Vec<PendingQueueJob>>>,
@@ -183,6 +332,7 @@ pub struct RelayApiState {
 struct RelayHealthResp {
     status: &'static str,
     replica_index: u32,
+    pow_difficulty_bits: u32,
     neat_x25519_pubkey: String,
     neat_submitter_addr: String,
 }
@@ -209,15 +359,53 @@ async fn relay_health(State(st): State<RelayApiState>) -> Json<RelayHealthResp> 
     Json(RelayHealthResp {
         status: "ok",
         replica_index: st.replica_index,
+        pow_difficulty_bits: st.pow_difficulty_bits,
         neat_x25519_pubkey: st.x25519_pubkey_hex.clone(),
         neat_submitter_addr: st.submitter_addr_hex.clone(),
     })
 }
 
+fn extract_client_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    "direct".to_string()
+}
+
 async fn relay_submit_job(
     State(st): State<RelayApiState>,
+    headers: HeaderMap,
     Json(req): Json<RelaySealedJobRequest>,
 ) -> Response {
+    // 1. Per-IP token-bucket rate limit (runs before Sapphire ROSE spend; never logs raw IP!)
+    let client_key = extract_client_key(&headers);
+    let allowed = st
+        .rate_limiter
+        .lock()
+        .expect("rate limiter lock")
+        .allow(&client_key);
+    if !allowed {
+        st.logger.log(&req.job_id, 0, "relay_rate_limit", "rejected");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(RelayErrResp {
+                error: "rate_limited",
+            }),
+        )
+            .into_response();
+    }
+
+    // 2. Validate structural job_id and ciphertext bounds
     let job_id = match parse_bytes32(&req.job_id) {
         Ok(id) if id != [0u8; 32] => id,
         _ => {
@@ -247,6 +435,32 @@ async fn relay_submit_job(
         }
     };
 
+    // 3. Stateless SHA-256 Hashcash PoW verification (`X-Neat-Pow` header)
+    let pow_nonce = match headers.get(POW_HEADER_NAME).and_then(|v| v.to_str().ok()) {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => {
+            st.logger.log(&req.job_id, 0, "relay_pow", "missing");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(RelayErrResp {
+                    error: "missing_pow",
+                }),
+            )
+                .into_response();
+        }
+    };
+    if !verify_hashcash_pow(&job_id, req.not_before, &ct, pow_nonce, st.pow_difficulty_bits) {
+        st.logger.log(&req.job_id, 0, "relay_pow", "invalid");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(RelayErrResp {
+                error: "invalid_pow",
+            }),
+        )
+            .into_response();
+    }
+
+    // 4. Deduplicate and enqueue for Sapphire `NeatJobQueue.submitJob`
     let mut q = st.relayed_jobs.lock().expect("relay queue lock");
     if q.iter().any(|j| j.job_id == job_id) {
         return (

@@ -98,3 +98,33 @@ pub fn validate_enclave_job_policy(
 
     Ok(chain)
 }
+
+/// Validate Track B `NeatExitRouter.ExitParams` bounds inside the enclave before constructing calldata.
+pub fn validate_track_b_exit_params(
+    p: &crate::router::TrackBExitParams,
+    router_addr: [u8; 20],
+    origin_addr: [u8; 20],
+    usdc_amount: u128,
+) -> Result<(), &'static str> {
+    if p.dest_solana_wallet == [0u8; 32] {
+        return Err("zero_dest_solana_wallet");
+    }
+    if p.exit_recovery_eoa == [0u8; 20]
+        || p.exit_recovery_eoa == router_addr
+        || p.exit_recovery_eoa == origin_addr
+    {
+        return Err("invalid_exit_recovery_eoa");
+    }
+    if p.max_slippage_bps > crate::router::MAX_ALLOWED_SLIPPAGE_BPS {
+        return Err("slippage_exceeds_1000_bps");
+    }
+    if !(crate::router::MIN_AUCTION_DURATION_SECS..=crate::router::MAX_AUCTION_DURATION_SECS)
+        .contains(&p.auction_duration)
+    {
+        return Err("auction_duration_out_of_bounds");
+    }
+    if usdc_amount == 0 || usdc_amount <= p.max_keeper_tip_usdc {
+        return Err("insufficient_usdc_after_tip");
+    }
+    Ok(())
+}

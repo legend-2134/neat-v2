@@ -5,7 +5,10 @@ use clap::Parser;
 use neat_coprover::config::RAILGUN_01X02_VKEY_IPFS;
 use neat_rofl::appd::{RoflAppdClient, DEFAULT_APPD_SOCKET};
 use neat_rofl::logging::AuditLogger;
-use neat_rofl::queue::{build_relay_router, RelayApiState};
+use neat_rofl::queue::{
+    build_relay_router, IpRateLimiter, RelayApiState, DEFAULT_POW_DIFFICULTY_BITS,
+    DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_REFILL_SECS,
+};
 use neat_rofl::worker::{run_rofl_dry_run_fork, RoflDryRunForkOpts};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,6 +40,10 @@ struct Cli {
     /// Optional HTTPS/HTTP relay bind address for `POST /v1/jobs`.
     #[arg(long, default_value = "0.0.0.0:8080")]
     http_bind: String,
+
+    /// Stateless SHA-256 Hashcash PoW difficulty (`X-Neat-Pow` leading zero bits) for `POST /v1/jobs`.
+    #[arg(long, default_value_t = DEFAULT_POW_DIFFICULTY_BITS)]
+    pow_difficulty_bits: u32,
 
     /// Arbitrum Anvil fork RPC URL for `--dry-run-fork` (e.g. `http://127.0.0.1:18545`).
     #[arg(long)]
@@ -135,6 +142,11 @@ async fn main() -> ExitCode {
         replica_index: cli.replica_index,
         x25519_pubkey_hex: keys.x25519_pubkey_hex(),
         submitter_addr_hex: keys.submitter_address_hex(),
+        pow_difficulty_bits: cli.pow_difficulty_bits,
+        rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(
+            DEFAULT_RATE_LIMIT_BURST,
+            DEFAULT_RATE_LIMIT_REFILL_SECS,
+        ))),
         logger: logger.clone(),
         relayed_jobs: Arc::new(Mutex::new(Vec::new())),
     });
