@@ -69,24 +69,21 @@ To avoid the linkable `RelayAdapt` + immediate-swap pattern, Neat v2 defaults to
 
 ---
 
-## 5. Verified Co-Proving Cryptography & Roadmap (`spikes/co-railgun`)
+## 5. Prover Architecture: Immutable Multi-Replica Oasis ROFL (v2.0) & 3-Party Rep3 MPC Upgrade (v2.1)
 
+Neat v2 decouples the **execution contracts** (`NeatExitRouter`, vanilla `RailgunSmartWallet` Mode B unshield) from the **prover backend**, allowing an instant sub-second v2.0 launch on immutable Oasis ROFL enclaves while preserving the verified 3-party Rep3 MPC co-prover (`crates/neat-coprover`) as a drop-in v2.1 trust-minimization upgrade sharing the exact same contracts and wire invariants.
+
+### v2.0 Launch Prover — Immutable Multi-Replica Oasis ROFL (`crates/neat-rofl` + `contracts/sapphire/NeatJobQueue.sol`)
+- **Hardware-Attested Execution & Zero Admin Key:** Runs inside Intel TDX enclaves on Oasis ROFL with reproducible `linux/amd64` container digests (`oasis rofl build --verify`) and irreversible post-verification admin burn (`oasis rofl set-admin`), preventing any operator (including Neat) from altering enclave code, exfiltrating RAM, or bypassing compliance gates.
+- **On-Chain Key Discovery & Encrypted Shared Queue:** Each replica derives deterministic `("neat-x25519-v2", "raw-256")` and `("neat-submitter-evm-v2", "secp256k1")` keys from `/run/rofl-appd.sock` (`rofl-appd`) and publishes public keys into Oasis Sapphire app metadata on boot. Browsers encrypt job payloads with X25519 + HKDF-SHA256 + AES-256-GCM and enqueue opaque ciphertexts into ownerless **`NeatJobQueue.sol`** on Sapphire (emitting only `JobSubmitted(jobId, notBefore)` — zero addresses or amounts).
+- **Multi-Replica Deduplication & Zero-PII Audit:** Replicas poll `NeatJobQueue.getPendingJobs()`, decrypt strictly in TDX RAM (`ZeroizeOnDrop`), verify live `V2_PoseidonMerkle` `nullifiers[treeNumber][nullifier] == false` before broadcast, stagger submission by `replica_index * 15s`, enforce a beta cap (`MAX_BETA_TRANCHE_USDC = $5,000`), and emit zero-PII structured logs (`job_id` prefix, `chain_id`, `stage`, `code` only).
+- **Sub-Second Native Rust Proving:** Runs Railgun's unmodified `01x02.wasm` witness generator + pure-Rust `ark-bn254` Groth16 prover directly against unmodified production **`01x02.zkey`** inside TDX RAM (`< 1.5s` target, zero Node/snarkjs runtime required), followed by `NeatJobQueue.claimAndComplete(...)` authenticated via `Subcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID)`.
+
+### v2.1 Plug-In Upgrade — 3-Party Rep3 Co-Prover (`crates/neat-coprover`, Verified in `spikes/co-railgun`)
 All benchmarks were verified end-to-end across 3 separate mTLS OS processes (`REP3`, `BN254`) against Railgun's live Arbitrum `RailgunSmartWallet.verify(Transaction)` on a Foundry fork (`Block 535,169,917`, `341,685` gas, `true`; negative controls `false`). See `spikes/co-railgun/BENCHMARK_REPORT.md` for full data.
 
-### Track A (v2.0 Production — Verified & Shipped in `crates/neat-coprover`)
-- **Engine:** `TaceoLabs/co-snarks` (`co-circom v0.10.0`, commit `f761f0d8`) + native Rust `Rep3` MPC (`crates/neat-coprover`) for Stage 2A/2B.
-- **Circuit Compatibility:** `co-circom generate-witness -O0` → **static 10,184-wire signal-name projection** (`-O0` → Railgun `circom 2.0.6 -O2` layout, `0` bytes network, `< 1 ms`, `10,190 / 10,190` exact wire match) → `co-circom generate-proof groth16` against **unmodified production `01x02.zkey`**.
-- **Measured Performance:**
-  - Stage 2A-1 (Oblivious Scan, `256` real Arbitrum `Shield` events): **`2.3 – 2.7 ms`**, `361 KB`/party, `~20` rounds
-  - Stage 2A-2 (Oblivious 16-Level Merkle Witness, `65,536`-leaf tree, 2D `256×256` tensor): **`5.9 – 9.1 ms`**, `18.4 KB`/party, `~26` rounds
-  - Stage 2B (In-MPC BabyJubJub EdDSA `sighash`, `F_p ↔ F_l` over `BabyJubFr`): **`10.0 – 11.3 ms`**, `30.9 KB`/party, `~276` rounds
-  - Stage 1A (`co-circom -O0` witness): **`642 – 671 ms`** LAN (`1.50 s` CLI wall), `138.7 MB` peak RAM, `28.56 MB` total traffic, **`17,111` rounds**
-  - Stage 1C (`co-groth16` prove on `01x02.zkey`): **`174 – 191 ms`**, `42.4 MB` peak RAM, **`752–784 B`/party**, **`4` rounds**
-  - **Total End-to-End:** **`~1.95 s` LAN** / **`~27 s` on 3 independent same-metro operators (`1.5 ms` RTT)** — negligible inside the 1-hour PPOI dwell window.
-
-### Track B (v2.1 Roadmap — Global WAN Proving)
-- Replace `circom-mpc-vm` (`17,111` sequential scalar rounds) with a **~600-line vectorized Rust Rep3 witness generator for `01x02`** (batching the 16 Merkle Poseidons, `Num2Bits`, `EscalarMulAny`, and `EscalarMulFix` via `mul_vec` / `a2b_many` / `bit_inject_many`) targeting Railgun's exact `circom 2.0.6 -O2` 10,190-wire layout, feeding straight into `co-groth16` (`4` rounds, `784 B`).
-- **Projected impact:** Cuts witness rounds **`~35×` (`17,111 → ~450` rounds)** and bandwidth **`~10×` (`28.6 MB → ~2.5 MB`)**, enabling **3 geographically distributed global operators at `25–30 ms` RTT** to prove end-to-end in **`~15–20 s`**.
+- **Track A (`crates/neat-coprover`, ready today for 3 same-metro operators):** `TaceoLabs/co-snarks` (`co-circom v0.10.0`, `f761f0d8`) `-O0` → static 10,184-wire projection (`-O0` → `circom 2.0.6 -O2`, `0 B`, `< 1 ms`) → `co-groth16` on unmodified `01x02.zkey` (`~1.95 s` LAN / `~27 s` metro at `1.5 ms` RTT; Stage 2A oblivious scan `2.3–2.7 ms`, 2D tensor 16-level Merkle `5.9–9.1 ms`, Stage 2B BabyJubJub EdDSA `10.0–11.3 ms`, `co-groth16` `174–191 ms` / `4` rounds / `784 B`).
+- **Track B (Global WAN Vectorized Witness):** Replace `circom-mpc-vm` (`17,111` sequential scalar rounds) with a ~600-line vectorized Rust Rep3 `01x02` witness generator feeding `co-groth16`, cutting witness rounds `~35×` (`17,111 → ~450`) for `~15–20 s` global WAN proving across 3 geographically distributed operators.
 
 ---
 

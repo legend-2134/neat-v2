@@ -1,0 +1,154 @@
+//! `neat-rofl` CLI: Oasis ROFL enclave daemon (`--local-dev-mock` or `/run/rofl-appd.sock`)
+//! and `--dry-run-fork` Arbitrum E2E verification harness.
+
+use clap::Parser;
+use neat_coprover::config::RAILGUN_01X02_VKEY_IPFS;
+use neat_rofl::appd::{RoflAppdClient, DEFAULT_APPD_SOCKET};
+use neat_rofl::logging::AuditLogger;
+use neat_rofl::queue::{build_relay_router, RelayApiState};
+use neat_rofl::worker::{run_rofl_dry_run_fork, RoflDryRunForkOpts};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "neat-rofl",
+    version,
+    about = "Neat v2 hardened multi-replica Oasis ROFL TDX prover daemon"
+)]
+struct Cli {
+    /// Run full `--dry-run-fork` E2E verification (X25519 + PPOI gate + 01x02.zkey prove + Arbitrum fork verify + Zero-PII audit).
+    #[arg(long)]
+    dry_run_fork: bool,
+
+    /// Use deterministic in-memory mock instead of `/run/rofl-appd.sock` (dev/test ONLY).
+    #[arg(long)]
+    local_dev_mock: bool,
+
+    /// Path to Oasis ROFL `appd` Unix Domain Socket.
+    #[arg(long, default_value = DEFAULT_APPD_SOCKET)]
+    appd_socket: PathBuf,
+
+    /// Replica index for deterministic submission staggering (`replica_index * 15s`).
+    #[arg(long, default_value_t = 0)]
+    replica_index: u32,
+
+    /// Optional HTTPS/HTTP relay bind address for `POST /v1/jobs`.
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    http_bind: String,
+
+    /// Arbitrum Anvil fork RPC URL for `--dry-run-fork` (e.g. `http://127.0.0.1:18545`).
+    #[arg(long)]
+    fork_rpc_url: Option<String>,
+
+    /// Path to unmodified Railgun `01x02.wasm`.
+    #[arg(long, default_value = "/app/artifacts/01x02.wasm")]
+    wasm_01x02: PathBuf,
+
+    /// Path to unmodified Railgun `01x02.zkey`.
+    #[arg(long, default_value = "/app/artifacts/01x02.zkey")]
+    zkey_01x02: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if cli.dry_run_fork {
+        let opts = RoflDryRunForkOpts {
+            fork_rpc_url: cli.fork_rpc_url,
+            wasm_01x02: cli.wasm_01x02,
+            zkey_01x02: cli.zkey_01x02,
+        };
+        match run_rofl_dry_run_fork(&opts).await {
+            Ok(rep) => {
+                println!("NEAT-ROFL --dry-run-fork PASSED");
+                println!("  live_unshield_fee_bps      : {}", rep.live_unshield_fee_bps);
+                println!("  x25519_pubkey              : {}", rep.x25519_pubkey_hex);
+                println!("  submitter_evm_addr         : {}", rep.submitter_addr_hex);
+                println!("  clean_witness_ms           : {:.2} ms", rep.clean_witness_ms);
+                println!("  clean_groth16_prove_ms     : {:.2} ms", rep.clean_prove_ms);
+                println!(
+                    "  clean_total_prove_ms       : {:.2} ms",
+                    rep.clean_witness_ms + rep.clean_prove_ms
+                );
+                println!(
+                    "  clean_local_verify_ms      : {:.2} ms",
+                    rep.clean_local_verify_ms
+                );
+                println!("  clean_fork_verify          : {:?}", rep.clean_fork_verify);
+                println!(
+                    "  clean_fork_tamper_rejected : {:?}",
+                    rep.clean_fork_tamper_rejected
+                );
+                println!(
+                    "  flagged_aborted_to_origin  : {}",
+                    rep.flagged_aborted_to_origin
+                );
+                println!(
+                    "  flagged_sapphire_status    : {}",
+                    rep.flagged_sapphire_status
+                );
+                println!(
+                    "  flagged_router_forbidden   : {}",
+                    rep.flagged_router_forbidden
+                );
+                println!("  flagged_fork_verify        : {:?}", rep.flagged_fork_verify);
+                println!(
+                    "  zero_pii_log_audit_passed  : {}",
+                    rep.zero_pii_log_audit_passed
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("NEAT-ROFL --dry-run-fork FAILED: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let logger = AuditLogger::stdout();
+    let appd = if cli.local_dev_mock {
+        RoflAppdClient::local_dev_mock("local-daemon")
+    } else {
+        RoflAppdClient::unix(&cli.appd_socket)
+    };
+
+    let keys = match appd.derive_enclave_keys().await {
+        Ok(k) => k,
+        Err(e) => {
+            logger.log("0x00000000", 0, "boot_keys", &e);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = appd
+        .publish_boot_metadata(&keys, RAILGUN_01X02_VKEY_IPFS)
+        .await
+    {
+        logger.log("0x00000000", 0, "boot_metadata", &e);
+        return ExitCode::FAILURE;
+    }
+    logger.log("0x00000000", 0, "boot", "ready");
+
+    let app = build_relay_router(RelayApiState {
+        replica_index: cli.replica_index,
+        x25519_pubkey_hex: keys.x25519_pubkey_hex(),
+        submitter_addr_hex: keys.submitter_address_hex(),
+        logger: logger.clone(),
+        relayed_jobs: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let listener = match tokio::net::TcpListener::bind(&cli.http_bind).await {
+        Ok(l) => l,
+        Err(_) => {
+            logger.log("0x00000000", 0, "boot_bind", "bind_failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    if axum::serve(listener, app).await.is_err() {
+        logger.log("0x00000000", 0, "serve", "terminated");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
