@@ -128,7 +128,8 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   let userPinnedChain = false;
   let residualMode: "fixed" | "random" = "fixed";
   let residualPct = DEFAULT_ZK_RESIDUAL_PCT;
-  let lastWakuBroadcasterCount = 0;
+  let wakuConnectedQuoteRefreshedForChain: ZkChainKey | null = null;
+  let wakuLiveFeeQuoteRefreshedForChain: ZkChainKey | null = null;
   let wakuAutoInitScheduled = false;
   let chunkSplitsBps: number[] = [10_000];
   let lastQuote: ZkMultiLegQuote | null = null;
@@ -173,10 +174,18 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     pill.textContent = st.label;
     pill.classList.toggle("live", st.status === "connected");
     pill.classList.toggle("bad", st.status === "error");
-    if (st.wethBroadcasterCount > 0 && lastWakuBroadcasterCount === 0 && activeRail === "zk") {
-      scheduleQuoteRefresh();
+    if (activeRail === "zk" && st.chain === selectedChain && st.status === "connected") {
+      // Trigger a single debounced refresh when Waku first reaches Broadcasters Ready,
+      // and once more as soon as a live WETH feePerUnitGas broadcast lands.
+      if (st.wethBroadcasterCount > 0 && wakuLiveFeeQuoteRefreshedForChain !== selectedChain) {
+        wakuLiveFeeQuoteRefreshedForChain = selectedChain;
+        wakuConnectedQuoteRefreshedForChain = selectedChain;
+        scheduleQuoteRefresh();
+      } else if (wakuConnectedQuoteRefreshedForChain !== selectedChain) {
+        wakuConnectedQuoteRefreshedForChain = selectedChain;
+        scheduleQuoteRefresh();
+      }
     }
-    lastWakuBroadcasterCount = st.wethBroadcasterCount;
   };
   onWakuStatusChange(applyWakuState);
 
@@ -330,13 +339,23 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     // Section 1: Network & Protocol Fees (actual non-recoverable costs)
     const gasTag = q.railgun.broadcasterGasSource === "live_waku" ? "live Waku gas" : "est. gas";
     const leg1Label =
-      q.leg1.bridge === "lifi"
-        ? `Leg 1 · LI.FI (${q.leg1.bridgeToolName || "Disjoint"} · Disjoint)`
-        : `Leg 1 · deBridge DLN (${cfg.label})`;
+      q.leg1.bridge === "oneclick"
+        ? "Leg 1 · NEAR 1Click (Direct)"
+        : q.leg1.bridge === "lifi"
+          ? `Leg 1 · LI.FI (${q.leg1.bridgeToolName || "Disjoint"} · Disjoint)`
+          : `Leg 1 · deBridge DLN (${cfg.label})`;
     const leg1FeeDetail =
       q.leg1.srcOperatingExpenseLamports > 0n
         ? ` (+${opExpSol} SOL op · ~${q.leg1.etaSeconds}s)`
         : ` (~${q.leg1.etaSeconds}s)`;
+    const neatFeeLabel =
+      q.neatFee.effectiveBps > 0
+        ? `Neat interface fee (${(q.neatFee.effectiveBps / 100).toFixed(2)}%)`
+        : "Neat interface fee";
+    const neatFeeVal =
+      q.neatFee.effectiveBps > 0
+        ? `~${fmtSolNum(clarity.actualFees.neatFeeSol)} SOL (${fmtUsd(clarity.actualFees.neatFeeUsd)})`
+        : "0% (fee wallet unset)";
     rows.append(
       sectionHeadEl("Network & Protocol Fees"),
       rowEl(
@@ -351,6 +370,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         `Leg 2 · Mayan ${q.leg2.quoteType} (Gasless Exit)`,
         `${fmtEthShort(q.leg2.inputWethWei)} WETH → ~${fmtSolNum(q.leg2.expectedSolOut)} SOL (~${q.leg2.clientEta})`,
       ),
+      rowEl(neatFeeLabel, neatFeeVal),
       rowEl(
         "Total Actual Fees (Bridges + Railgun + Gas)",
         `~${fmtSolNum(clarity.actualFees.totalFeesSol)} SOL (~${fmtUsd(clarity.actualFees.totalFeesUsd)} · ~${clarity.actualFees.effectiveFeePct.toFixed(2)}%)`,
@@ -409,7 +429,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
 
     const reqId = ++quoteReqSeq;
-    $("zk-quote-meta").textContent = `Quoting LI.FI / deBridge + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
+    $("zk-quote-meta").textContent = `Quoting 1Click / LI.FI / deBridge + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
 
     try {
       const destVal = $<HTMLInputElement>("zk-dest").value.trim();

@@ -8,6 +8,7 @@
 import { formatEther } from "ethers";
 import type { Quote as MayanQuote } from "@mayanfinance/swap-sdk";
 import { base58Encode, base64ToBytes } from "../base58";
+import { validateAssetAddress } from "../thor-assets";
 import { signAndSend, type StdAccount, type StdWallet } from "../wallet";
 import {
   BPS_DENOM,
@@ -20,6 +21,7 @@ import {
   LIFI_SOLANA_CHAIN,
   LIFI_SOLANA_NATIVE,
   MAYAN_SOLANA_NATIVE,
+  NEAR_1CLICK_API_BASE,
   PPOI_MIN_STANDBY_SECS,
   RAILGUN_SHIELD_FEE_BPS,
   RAILGUN_TOTAL_FEE_BPS,
@@ -28,6 +30,9 @@ import {
   RESIDUAL_MIN_PCT,
   ZK_CHAINS,
   recommendZkChain,
+  resolveNeatMayanFeeConfig,
+  type NeatFeeConfig,
+  type NeatMayanChainReferrers,
   type ZkChainKey,
 } from "../railgun/constants";
 import {
@@ -121,7 +126,7 @@ export function hexToUint8Array(hex: string): Uint8Array {
   return out;
 }
 
-export type Leg1BridgeProvider = "lifi" | "debridge";
+export type Leg1BridgeProvider = "oneclick" | "lifi" | "debridge";
 
 export interface DebridgeQuoteResult {
   bridge?: Leg1BridgeProvider;
@@ -139,6 +144,8 @@ export interface DebridgeQuoteResult {
   txDataHex?: string;
   /** Base64-encoded Solana transaction returned by LI.FI (`transactionRequest.data`). */
   lifiTxBase64?: string;
+  /** Solana deposit address returned by NEAR Intents 1Click when `dry: false`. */
+  oneClickDepositAddress?: string;
 }
 
 export type Leg1QuoteResult = DebridgeQuoteResult;
@@ -179,6 +186,7 @@ export interface ZkMultiLegQuote {
   leg1: DebridgeQuoteResult;
   railgun: RailgunMiddleBreakdown;
   leg2: MayanExitQuoteSummary;
+  neatFee: NeatFeeConfig;
   estimatedNetSolOut: number;
   minNetSolOut: number;
   minPpoiStandbySecs: number;
@@ -297,9 +305,208 @@ interface RawDebridgeResponse {
   errorId?: string;
 }
 
-/** Default non-sensitive preview addresses used strictly for read-only LI.FI quote estimation before wallet connect. */
+/** Default non-sensitive preview addresses used strictly for read-only quote estimation before wallet connect. */
 const LIFI_PREVIEW_SOL_ADDRESS = "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j";
 const LIFI_PREVIEW_EVM_ADDRESS = "0x1111111111111111111111111111111111111111";
+
+// ---------------------------------------------------------------------------
+// Direct Keyless NEAR Intents 1Click (https://1click.chaindefuser.com)
+// ---------------------------------------------------------------------------
+
+interface OneClickTokenEntry {
+  assetId: string;
+  blockchain: string;
+  symbol: string;
+  decimals: number;
+  contractAddress?: string;
+}
+
+export interface OneClickAssetIds {
+  sol: string;
+  arbitrum: string;
+  ethereum: string;
+}
+
+let cachedOneClickAssets: OneClickAssetIds | null = null;
+let oneClickAssetsPromise: Promise<OneClickAssetIds> | null = null;
+
+/** Resets cached 1Click token map (used in tests). */
+export function resetOneClickTokenCache(): void {
+  cachedOneClickAssets = null;
+  oneClickAssetsPromise = null;
+}
+
+/** Resolves and caches exact native SOL / Arbitrum ETH / Ethereum ETH assetIds from GET /v0/tokens. */
+export async function resolveOneClickAssetIds(
+  fetchImpl: typeof fetch = fetch,
+): Promise<OneClickAssetIds> {
+  if (cachedOneClickAssets) return cachedOneClickAssets;
+  if (oneClickAssetsPromise && fetchImpl === fetch) return oneClickAssetsPromise;
+
+  const task = (async () => {
+    const resp = await fetchImpl(`${NEAR_1CLICK_API_BASE}/tokens`, { method: "GET" });
+    if (!resp.ok) throw new Error(`NEAR 1Click /v0/tokens HTTP ${resp.status}`);
+    const tokens = (await resp.json()) as OneClickTokenEntry[];
+    const sol = tokens.find(
+      (t) => t.blockchain === "sol" && t.symbol === "SOL" && !t.contractAddress,
+    );
+    const arb = tokens.find(
+      (t) => t.blockchain === "arb" && t.symbol === "ETH" && !t.contractAddress,
+    );
+    const eth = tokens.find(
+      (t) => t.blockchain === "eth" && t.symbol === "ETH" && !t.contractAddress,
+    );
+    if (!sol?.assetId || !arb?.assetId || !eth?.assetId) {
+      throw new Error("NEAR 1Click /v0/tokens missing native SOL/Arbitrum/Ethereum assetIds.");
+    }
+    const resolved: OneClickAssetIds = {
+      sol: sol.assetId,
+      arbitrum: arb.assetId,
+      ethereum: eth.assetId,
+    };
+    if (fetchImpl === fetch) cachedOneClickAssets = resolved;
+    return resolved;
+  })();
+
+  if (fetchImpl === fetch) {
+    oneClickAssetsPromise = task.catch((err) => {
+      oneClickAssetsPromise = null;
+      throw err;
+    });
+    return oneClickAssetsPromise;
+  }
+  return task;
+}
+
+export interface FetchOneClickLeg1Params {
+  chain: ZkChainKey;
+  srcLamports: bigint;
+  dry: boolean;
+  recipientEvmAddress?: string;
+  refundSolAddress?: string;
+}
+
+interface RawOneClickQuoteResponse {
+  quote?: {
+    amountIn?: string;
+    amountInUsd?: string;
+    amountOut?: string;
+    amountOutUsd?: string;
+    timeEstimate?: number;
+    depositAddress?: string;
+  };
+  message?: string;
+}
+
+/** Builds the exact keyless POST https://1click.chaindefuser.com/v0/quote request body. */
+export function buildOneClickQuoteBody(
+  params: FetchOneClickLeg1Params,
+  assets: OneClickAssetIds,
+  nowMs = Date.now(),
+) {
+  return {
+    dry: params.dry,
+    swapType: "EXACT_INPUT" as const,
+    slippageTolerance: 100,
+    originAsset: assets.sol,
+    destinationAsset: assets[params.chain],
+    amount: params.srcLamports.toString(),
+    depositType: "ORIGIN_CHAIN" as const,
+    recipient: params.recipientEvmAddress || LIFI_PREVIEW_EVM_ADDRESS,
+    recipientType: "DESTINATION_CHAIN" as const,
+    refundTo: params.refundSolAddress || LIFI_PREVIEW_SOL_ADDRESS,
+    refundType: "ORIGIN_CHAIN" as const,
+    deadline: new Date(nowMs + 15 * 60_000).toISOString(),
+  };
+}
+
+/**
+ * Direct keyless NEAR Intents 1Click Leg 1 quote (`POST https://1click.chaindefuser.com/v0/quote`,
+ * zero API key, zero aggregator surcharge). Validates Solana `depositAddress` when `dry === false`.
+ */
+export async function fetchOneClickLeg1(
+  params: FetchOneClickLeg1Params,
+  fetchImpl: typeof fetch = fetch,
+  assetsOverride?: OneClickAssetIds,
+): Promise<Leg1QuoteResult> {
+  const assets = assetsOverride ?? (await resolveOneClickAssetIds(fetchImpl));
+  const body = buildOneClickQuoteBody(params, assets);
+  const resp = await fetchImpl(`${NEAR_1CLICK_API_BASE}/quote`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await resp.json().catch(() => ({}))) as RawOneClickQuoteResponse;
+  const q = data.quote;
+  if (!resp.ok || !q?.amountOut) {
+    throw new Error(data.message || `NEAR 1Click HTTP ${resp.status}`);
+  }
+  const depositAddress = q.depositAddress?.trim();
+  if (!params.dry) {
+    if (!depositAddress || validateAssetAddress("SOL", depositAddress) !== null) {
+      throw new Error(`NEAR 1Click returned invalid Solana depositAddress: "${depositAddress ?? ""}"`);
+    }
+  }
+  return {
+    bridge: "oneclick",
+    bridgeToolName: "Direct",
+    chain: params.chain,
+    srcLamportsIn: BigInt(q.amountIn ?? params.srcLamports.toString()),
+    srcOperatingExpenseLamports: 0n,
+    srcUsdValue: Number(q.amountInUsd ?? 0),
+    dstEthOutWei: BigInt(q.amountOut),
+    dstUsdValue: Number(q.amountOutUsd ?? 0),
+    recommendedSlippageBps: 100,
+    etaSeconds: Math.max(1, Math.round(Number(q.timeEstimate ?? 20))),
+    oneClickDepositAddress: depositAddress,
+  };
+}
+
+/** Polls NEAR Intents 1Click deposit execution status (`GET https://1click.chaindefuser.com/v0/status?depositAddress=...`). */
+export async function fetchOneClickStatus(
+  depositAddress: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ status: string; fulfilled: boolean }> {
+  const qs = new URLSearchParams({ depositAddress });
+  const resp = await fetchImpl(`${NEAR_1CLICK_API_BASE}/status?${qs.toString()}`, { method: "GET" });
+  if (!resp.ok) throw new Error(`NEAR 1Click status HTTP ${resp.status}`);
+  const data = (await resp.json()) as { status?: string };
+  const status = String(data.status ?? "PENDING_DEPOSIT").toUpperCase();
+  const fulfilled = status === "SUCCESS";
+  return { status, fulfilled };
+}
+
+/** Builds a standard native SOL SystemProgram.transfer wire transaction for NEAR 1Click depositAddress. */
+export async function buildNativeSolTransferTx(
+  fromSolAddress: string,
+  toSolAddress: string,
+  lamports: bigint,
+  solanaRpcUrl: string,
+): Promise<Uint8Array> {
+  if (validateAssetAddress("SOL", fromSolAddress) !== null) {
+    throw new Error("Invalid source Solana wallet address.");
+  }
+  if (validateAssetAddress("SOL", toSolAddress) !== null) {
+    throw new Error("Invalid destination Solana depositAddress.");
+  }
+  if (lamports <= 0n || lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Invalid SOL transfer lamports amount.");
+  }
+  const web3 = await import("@solana/web3.js");
+  const connection = new web3.Connection(solanaRpcUrl, "confirmed");
+  const { blockhash } = await connection.getLatestBlockhash("confirmed");
+  const tx = new web3.Transaction({
+    feePayer: new web3.PublicKey(fromSolAddress),
+    recentBlockhash: blockhash,
+  }).add(
+    web3.SystemProgram.transfer({
+      fromPubkey: new web3.PublicKey(fromSolAddress),
+      toPubkey: new web3.PublicKey(toSolAddress),
+      lamports: Number(lamports),
+    }),
+  );
+  return tx.serialize({ requireAllSignatures: false, verifySignatures: false });
+}
 
 interface RawLifiQuoteResponse {
   tool?: string;
@@ -405,10 +612,10 @@ export async function fetchLifiStatus(
 }
 
 /**
- * Parallel keyless Leg 1 auto-router:
- * Queries LI.FI (`denyBridges=mayan,...`) and deBridge DLN concurrently via `Promise.allSettled`
- * and automatically picks whichever returns the higher net ETH output per SOL spent
- * (accounting for deBridge's prepended Solana operating expense).
+ * 3-Way Parallel Keyless Leg 1 Auto-Router:
+ * Queries NEAR Intents 1Click (direct), LI.FI (`denyBridges=mayan,...`), and deBridge DLN
+ * concurrently via `Promise.allSettled` and automatically picks whichever returns the highest
+ * net Arbitrum/Ethereum ETH output per total SOL spent.
  */
 export async function selectBestLeg1Quote(params: {
   mode: "quote" | "create-tx";
@@ -416,11 +623,24 @@ export async function selectBestLeg1Quote(params: {
   srcLamports: bigint;
   userSolAddress?: string;
   recipientEvmAddress?: string;
+  fetchOneClickImpl?: (p: FetchOneClickLeg1Params) => Promise<Leg1QuoteResult>;
   fetchLifiImpl?: (p: FetchLifiLeg1Params) => Promise<Leg1QuoteResult>;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<Leg1QuoteResult>;
 }): Promise<Leg1QuoteResult> {
+  const oneClickFn = params.fetchOneClickImpl ?? ((p) => fetchOneClickLeg1(p));
   const lifiFn = params.fetchLifiImpl ?? ((p) => fetchLifiLeg1(p));
   const debridgeFn = params.fetchDebridgeImpl ?? ((p) => fetchDebridgeLeg1(p));
+
+  // Always dry-quote 1Click during the parallel race so we never allocate an unused depositAddress;
+  // executeZkLeg1 re-calls 1Click with dry: false ONLY if 1Click wins the race.
+  const callOneClick = () =>
+    oneClickFn({
+      chain: params.chain,
+      srcLamports: params.srcLamports,
+      dry: true,
+      recipientEvmAddress: params.recipientEvmAddress,
+      refundSolAddress: params.userSolAddress,
+    }).then((q) => ({ ...q, bridge: "oneclick" as const }));
 
   const callLifi = () =>
     lifiFn({
@@ -444,18 +664,23 @@ export async function selectBestLeg1Quote(params: {
         : {}),
     }).then((q) => ({ ...q, bridge: "debridge" as const }));
 
-  const [lifiRes, debridgeRes] = await Promise.allSettled([callLifi(), callDebridge()]);
-  if (lifiRes.status === "fulfilled" && debridgeRes.status === "fulfilled") {
-    const l = lifiRes.value;
-    const d = debridgeRes.value;
-    // Compare exact net ETH per lamport spent (accounts for deBridge's prepended operating expense)
-    const lScore = l.dstEthOutWei * d.srcLamportsIn;
-    const dScore = d.dstEthOutWei * l.srcLamportsIn;
-    return dScore > lScore ? d : l;
+  const results = await Promise.allSettled([callOneClick(), callLifi(), callDebridge()]);
+  const fulfilled: Leg1QuoteResult[] = [];
+  let firstError: unknown;
+  for (const r of results) {
+    if (r.status === "fulfilled" && r.value.dstEthOutWei > 0n && r.value.srcLamportsIn > 0n) {
+      fulfilled.push(r.value);
+    } else if (r.status === "rejected" && firstError === undefined) {
+      firstError = r.reason;
+    }
   }
-  if (lifiRes.status === "fulfilled") return lifiRes.value;
-  if (debridgeRes.status === "fulfilled") return debridgeRes.value;
-  throw lifiRes.reason instanceof Error ? lifiRes.reason : new Error(String(lifiRes.reason));
+  if (fulfilled.length === 0) {
+    throw firstError instanceof Error ? firstError : new Error(String(firstError ?? "All Leg 1 bridges unavailable."));
+  }
+  // Pick highest exact net ETH output per total lamport spent (cross-multiplied to avoid float precision loss).
+  return fulfilled.reduce((best, cur) =>
+    cur.dstEthOutWei * best.srcLamportsIn > best.dstEthOutWei * cur.srcLamportsIn ? cur : best,
+  );
 }
 
 export async function fetchDebridgeLeg1(
@@ -500,13 +725,14 @@ export async function fetchDebridgeOrderStatus(
   return { status, fulfilled };
 }
 
-/** Fetches Leg 2 Mayan Swift quote (Arbitrum/Ethereum WETH or USDC -> Solana SOL). */
+/** Fetches Leg 2 Mayan Swift quote (Arbitrum/Ethereum WETH or USDC -> Solana SOL) with optional tiered Neat referrers. */
 export async function fetchMayanLeg2Quote(params: {
   chain: ZkChainKey;
   amountInWei: bigint;
   fromTokenAddress?: string;
   destinationAddress?: string;
   refundAddress?: string;
+  referrers?: NeatMayanChainReferrers;
 }): Promise<MayanExitQuoteSummary> {
   const cfg = ZK_CHAINS[params.chain];
   const { fetchQuote } = await import("@mayanfinance/swap-sdk");
@@ -528,6 +754,7 @@ export async function fetchMayanLeg2Quote(params: {
       gasless: false,
       onlyDirect: false,
       blink: false,
+      ...(params.referrers ? { referrers: params.referrers } : {}),
     },
   );
   if (!quotes || quotes.length === 0) {
@@ -553,6 +780,8 @@ export interface EstimateZkQuoteInput {
   userSolAddress?: string;
   destinationAddress?: string;
   refundAddress?: string;
+  neatFeeEnvOverride?: { evm?: string; sol?: string };
+  fetchOneClickImpl?: (p: FetchOneClickLeg1Params) => Promise<Leg1QuoteResult>;
   fetchLifiImpl?: (p: FetchLifiLeg1Params) => Promise<Leg1QuoteResult>;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<DebridgeQuoteResult>;
   fetchMayanImpl?: (p: Parameters<typeof fetchMayanLeg2Quote>[0]) => Promise<MayanExitQuoteSummary>;
@@ -560,15 +789,15 @@ export interface EstimateZkQuoteInput {
 
 /**
  * Pure client-side multi-leg quote aggregator:
- *   Parallel keyless LI.FI (denyBridges=mayan) vs deBridge DLN -> Railgun -> Mayan Swift
+ *   3-Way Keyless Leg 1 (NEAR 1Click vs LI.FI vs deBridge DLN) -> Railgun -> Mayan Swift (with tiered Neat referrers)
  */
 export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Promise<ZkMultiLegQuote> {
   if (input.solLamports <= 0n) throw new Error("Enter a positive SOL amount.");
   const mayanFn = input.fetchMayanImpl ?? fetchMayanLeg2Quote;
 
-  // Back-compat: if a test only injects fetchDebridgeImpl without fetchLifiImpl, call deBridge directly.
+  // Back-compat: if a test only injects fetchDebridgeImpl without other Leg 1 mocks, call deBridge directly.
   const leg1 =
-    input.fetchDebridgeImpl && !input.fetchLifiImpl
+    input.fetchDebridgeImpl && !input.fetchLifiImpl && !input.fetchOneClickImpl
       ? await input.fetchDebridgeImpl({
           mode: "quote",
           chain: input.chain,
@@ -579,12 +808,14 @@ export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Prom
           chain: input.chain,
           srcLamports: input.solLamports,
           userSolAddress: input.userSolAddress,
+          fetchOneClickImpl: input.fetchOneClickImpl,
           fetchLifiImpl: input.fetchLifiImpl,
           fetchDebridgeImpl: input.fetchDebridgeImpl,
         });
 
   const usdEstimate = leg1.srcUsdValue || leg1.dstUsdValue || 0;
   const recommendedChain = recommendZkChain(usdEstimate);
+  const neatFee = resolveNeatMayanFeeConfig(usdEstimate, input.neatFeeEnvOverride);
   const railgun = computeRailgunMiddle(
     input.chain,
     leg1.dstEthOutWei,
@@ -596,6 +827,7 @@ export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Prom
     amountInWei: railgun.netExitWethWei,
     destinationAddress: input.destinationAddress,
     refundAddress: input.refundAddress,
+    referrers: neatFee.mayanReferrers,
   });
 
   const recommendedJitterSecs = sampleRecommendedJitterSecs();
@@ -612,6 +844,7 @@ export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Prom
     leg1,
     railgun,
     leg2,
+    neatFee,
     estimatedNetSolOut: leg2.expectedSolOut,
     minNetSolOut: leg2.minSolOut,
     minPpoiStandbySecs: PPOI_MIN_STANDBY_SECS,
@@ -685,33 +918,66 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
   // Crash-safety: persist route BEFORE requesting signature or broadcasting anything.
   await saveZkRoute(route);
-  params.onStatus?.("Racing keyless LI.FI & deBridge DLN for best Leg 1 Solana transaction…", route);
+  params.onStatus?.("Racing keyless NEAR 1Click, LI.FI & deBridge DLN for best Leg 1 rate…", route);
 
   try {
-    const leg1Tx = await selectBestLeg1Quote({
+    let leg1Tx = await selectBestLeg1Quote({
       mode: "create-tx",
       chain: params.chain,
       srcLamports: params.solLamports,
       userSolAddress: params.account.address,
       recipientEvmAddress: keyset.entryWallet.address,
     });
-    const bridgeName =
-      leg1Tx.bridge === "lifi"
-        ? `LI.FI (${leg1Tx.bridgeToolName || "Disjoint"})`
-        : "deBridge DLN";
-    route.leg1Bridge = leg1Tx.bridge ?? "lifi";
-    route.lifiToolName = leg1Tx.bridgeToolName;
-    route.debridgeOrderId = leg1Tx.orderId;
-    route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
-    await saveZkRoute(route);
+    const bridge = leg1Tx.bridge ?? "oneclick";
+    route.leg1Bridge = bridge;
+    route.usdEstimate = leg1Tx.srcUsdValue || leg1Tx.dstUsdValue || 0;
 
     let txBytes: Uint8Array;
-    if (route.leg1Bridge === "lifi") {
+    let bridgeName: string;
+    if (bridge === "oneclick") {
+      bridgeName = "NEAR 1Click (Direct)";
+      params.onStatus?.("Allocating fresh NEAR 1Click Solana deposit address…", route);
+      leg1Tx = await fetchOneClickLeg1({
+        chain: params.chain,
+        srcLamports: params.solLamports,
+        dry: false,
+        recipientEvmAddress: keyset.entryWallet.address,
+        refundSolAddress: params.account.address,
+      });
+      const depositAddress = leg1Tx.oneClickDepositAddress;
+      if (!depositAddress || validateAssetAddress("SOL", depositAddress) !== null) {
+        throw new Error("NEAR 1Click returned an invalid Solana depositAddress.");
+      }
+      route.oneClickDepositAddress = depositAddress;
+      route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
+      await saveZkRoute(route);
+
+      const rpcUrl =
+        params.solanaRpcUrl ||
+        (typeof location !== "undefined" && location.protocol === "https:"
+          ? `${location.origin}/api/rpc`
+          : "https://api.mainnet-beta.solana.com");
+      params.onStatus?.("Building native SOL deposit transfer…", route);
+      txBytes = await buildNativeSolTransferTx(
+        params.account.address,
+        depositAddress,
+        leg1Tx.srcLamportsIn,
+        rpcUrl,
+      );
+    } else if (bridge === "lifi") {
+      bridgeName = `LI.FI (${leg1Tx.bridgeToolName || "Disjoint"})`;
+      route.lifiToolName = leg1Tx.bridgeToolName;
+      route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
+      await saveZkRoute(route);
       if (!leg1Tx.lifiTxBase64) {
         throw new Error("LI.FI returned no Solana transaction payload.");
       }
       txBytes = base64ToBytes(leg1Tx.lifiTxBase64);
     } else {
+      bridgeName = "deBridge DLN";
+      route.debridgeOrderId = leg1Tx.orderId;
+      route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
+      await saveZkRoute(route);
       if (!leg1Tx.txDataHex) {
         throw new Error("deBridge create-tx returned no Solana transaction payload.");
       }
@@ -726,7 +992,7 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
     params.onStatus?.(`Leg 1 sent via ${bridgeName} (${route.solanaTxSig.slice(0, 8)}…). Waiting for ETH on ${cfg.label}…`, route);
 
-    // Poll LI.FI / deBridge status + entryEOA balance until ETH clears gas reserve.
+    // Poll 1Click / LI.FI / deBridge status + entryEOA balance until ETH clears gas reserve.
     const pollMs = params.pollIntervalMs ?? 5_000;
     const maxAttempts = params.maxPollAttempts ?? 120; // up to 10 minutes
     let landed = false;
@@ -736,7 +1002,16 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
         landed = true;
         break;
       }
-      if (route.leg1Bridge === "lifi" && route.solanaTxSig) {
+      if (route.leg1Bridge === "oneclick" && route.oneClickDepositAddress) {
+        const st = await fetchOneClickStatus(route.oneClickDepositAddress).catch(() => null);
+        if (st?.fulfilled) {
+          const recheck = await getEvmNativeBalance(params.chain, route.entryEoaAddress).catch(() => 0n);
+          if (recheck > cfg.gasReserveWei) {
+            landed = true;
+            break;
+          }
+        }
+      } else if (route.leg1Bridge === "lifi" && route.solanaTxSig) {
         const st = await fetchLifiStatus(route.solanaTxSig, params.chain).catch(() => null);
         if (st?.fulfilled) {
           const recheck = await getEvmNativeBalance(params.chain, route.entryEoaAddress).catch(() => 0n);

@@ -10,6 +10,13 @@ interface ImportMetaEnv {
   readonly VITE_OTC_XMR_NETWORK?: string;
   /** Wallet Standard chain for OTC transactions: "solana:mainnet" (default) | "solana:devnet". */
   readonly VITE_SOLANA_CHAIN?: string;
+  /** Optional Solana RPC URL override (defaults to same-origin /api/rpc in production). */
+  readonly VITE_SOLANA_RPC_URL?: string;
+  /** Optional Monero node URL override. */
+  readonly VITE_MONERO_NODE?: string;
+  /** Optional Neat on-chain Mayan SWIFT referrer fee payout addresses (EVM 0x... and Solana base58). */
+  readonly VITE_NEAT_FEE_EVM_ADDRESS?: string;
+  readonly VITE_NEAT_FEE_SOL_ADDRESS?: string;
 }
 interface ImportMeta {
   readonly env: ImportMetaEnv;

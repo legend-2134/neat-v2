@@ -15,7 +15,9 @@ import {
   RESIDUAL_MAX_PCT,
   RESIDUAL_MIN_PCT,
   ZK_CHAINS,
+  getNeatFeeTierBps,
   recommendZkChain,
+  resolveNeatMayanFeeConfig,
 } from "../railgun/constants";
 import {
   createOrImportZkVault,
@@ -35,6 +37,7 @@ import {
   assertNoEntryEoaInLeg2,
   assertNonGaslessSwiftQuote,
   buildAtomicRelayAdaptMayanCalls,
+  buildMayanExitCallParams,
   computeExactPostUnshieldWeth,
   computeZkQuoteClarity,
   generateUnevenChunkSplitsBps,
@@ -43,10 +46,12 @@ import {
 import {
   buildDebridgeUrl,
   buildLifiQuoteUrl,
+  buildOneClickQuoteBody,
   buildRelayAdaptMayanExitCalldata,
   computeRailgunMiddle,
   estimateZkMultiLegQuote,
   fetchLifiLeg1,
+  fetchOneClickLeg1,
   sampleZkResidualPct,
   selectBestLeg1Quote,
 } from "../lib/zkRoute";
@@ -173,11 +178,88 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
       ),
     ).rejects.toThrow(/Disjointness guard rejected/);
 
-    // 1. 1 SOL (< $450): LI.FI avoids deBridge's flat Solana operating expense -> LI.FI wins!
+    // 1. 3-way parallel race on 1 SOL: NEAR 1Click beats both LI.FI and deBridge -> 1Click wins!
+    const oneClickBody = buildOneClickQuoteBody(
+      {
+        chain: "arbitrum",
+        srcLamports: 1_000_000_000n,
+        dry: true,
+        recipientEvmAddress: ks.entryWallet.address,
+        refundSolAddress: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j",
+      },
+      { sol: "nep141:sol.omft.near", arbitrum: "nep141:arb.omft.near", ethereum: "nep141:eth.omft.near" },
+      1_700_000_000_000,
+    );
+    expect(oneClickBody.dry).toBe(true);
+    expect(oneClickBody.swapType).toBe("EXACT_INPUT");
+    expect(oneClickBody.originAsset).toBe("nep141:sol.omft.near");
+    expect(oneClickBody.destinationAsset).toBe("nep141:arb.omft.near");
+    expect(oneClickBody.recipient).toBe(ks.entryWallet.address);
+    expect(oneClickBody.refundTo).toBe("GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j");
+
+    // 1Click dry:false rejects invalid depositAddress cleanly
+    await expect(
+      fetchOneClickLeg1(
+        { chain: "arbitrum", srcLamports: 1_000_000_000n, dry: false },
+        (async () =>
+          new Response(
+            JSON.stringify({ quote: { amountIn: "1000000000", amountOut: "38270000000000000", depositAddress: "not-base58!!!" } }),
+            { status: 201 },
+          )) as unknown as typeof fetch,
+        { sol: "nep141:sol.omft.near", arbitrum: "nep141:arb.omft.near", ethereum: "nep141:eth.omft.near" },
+      ),
+    ).rejects.toThrow(/invalid Solana depositAddress/);
+
+    const oneClickWinner = await selectBestLeg1Quote({
+      mode: "quote",
+      chain: "arbitrum",
+      srcLamports: 1_000_000_000n,
+      fetchOneClickImpl: async () => ({
+        bridge: "oneclick",
+        bridgeToolName: "Direct",
+        chain: "arbitrum",
+        srcLamportsIn: 1_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 59.36,
+        dstEthOutWei: 38_270_000_000_000_000n,
+        dstUsdValue: 59.13,
+        recommendedSlippageBps: 100,
+        etaSeconds: 21,
+      }),
+      fetchLifiImpl: async () => ({
+        bridge: "lifi",
+        bridgeToolName: "NearIntents",
+        chain: "arbitrum",
+        srcLamportsIn: 1_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 59.36,
+        dstEthOutWei: 38_210_000_000_000_000n,
+        dstUsdValue: 59.04,
+        recommendedSlippageBps: 50,
+        etaSeconds: 19,
+      }),
+      fetchDebridgeImpl: async () => ({
+        bridge: "debridge",
+        chain: "arbitrum",
+        srcLamportsIn: 1_015_000_000n,
+        srcOperatingExpenseLamports: 15_000_000n,
+        srcUsdValue: 60.25,
+        dstEthOutWei: 38_100_000_000_000_000n,
+        dstUsdValue: 58.9,
+        recommendedSlippageBps: 50,
+        etaSeconds: 9,
+      }),
+    });
+    expect(oneClickWinner.bridge).toBe("oneclick");
+
+    // 2. 1 SOL where LI.FI wins (1Click fails or quotes lower) -> LI.FI wins!
     const smallPick = await selectBestLeg1Quote({
       mode: "quote",
       chain: "arbitrum",
       srcLamports: 1_000_000_000n,
+      fetchOneClickImpl: async () => {
+        throw new Error("1Click 503");
+      },
       fetchLifiImpl: async () => ({
         bridge: "lifi",
         bridgeToolName: "Relay",
@@ -205,11 +287,23 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     expect(smallPick.bridge).toBe("lifi");
     expect(smallPick.bridgeToolName).toBe("Relay");
 
-    // 2. 10+ SOL ($600+): deBridge's 0.04% beats LI.FI's 0.25% fixed fee -> deBridge wins!
+    // 3. 10+ SOL ($600+): deBridge's 0.04% beats 1Click & LI.FI -> deBridge wins!
     const largePick = await selectBestLeg1Quote({
       mode: "quote",
       chain: "arbitrum",
       srcLamports: 10_000_000_000n,
+      fetchOneClickImpl: async () => ({
+        bridge: "oneclick",
+        bridgeToolName: "Direct",
+        chain: "arbitrum",
+        srcLamportsIn: 10_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 601,
+        dstEthOutWei: 381_800_000_000_000_000n,
+        dstUsdValue: 598,
+        recommendedSlippageBps: 100,
+        etaSeconds: 21,
+      }),
       fetchLifiImpl: async () => ({
         bridge: "lifi",
         bridgeToolName: "Relay",
@@ -236,11 +330,14 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     });
     expect(largePick.bridge).toBe("debridge");
 
-    // 3. Automatic resilience: if LI.FI errors, deBridge wins cleanly
+    // 4. Automatic resilience: if both 1Click and LI.FI error, deBridge wins cleanly
     const fallbackPick = await selectBestLeg1Quote({
       mode: "quote",
       chain: "arbitrum",
       srcLamports: 1_000_000_000n,
+      fetchOneClickImpl: async () => {
+        throw new Error("1Click 503");
+      },
       fetchLifiImpl: async () => {
         throw new Error("LI.FI 503");
       },
@@ -257,6 +354,90 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
       }),
     });
     expect(fallbackPick.bridge).toBe("debridge");
+  });
+
+  it("enforces tiered Neat fees ($60 -> 10 bps, $250 -> 20 bps, $1000 -> 25 bps), 0 bps when payout unset/invalid, and identical Mayan v16.2 referrers propagation", async () => {
+    expect(getNeatFeeTierBps(60)).toBe(10);
+    expect(getNeatFeeTierBps(249.99)).toBe(10);
+    expect(getNeatFeeTierBps(250)).toBe(20);
+    expect(getNeatFeeTierBps(999.99)).toBe(20);
+    expect(getNeatFeeTierBps(1000)).toBe(25);
+    expect(getNeatFeeTierBps(25_000)).toBe(25);
+
+    // Graceful 0 bps when env vars are unset or invalid (never fails a quote or uses placeholders)
+    const unsetCfg = resolveNeatMayanFeeConfig(1500, { evm: "", sol: "" });
+    expect(unsetCfg.tierBps).toBe(25);
+    expect(unsetCfg.effectiveBps).toBe(0);
+    expect(unsetCfg.mayanReferrers).toBeUndefined();
+
+    const invalidCfg = resolveNeatMayanFeeConfig(500, { evm: "0xNOT_VALID", sol: "bad-sol-addr!!!" });
+    expect(invalidCfg.tierBps).toBe(20);
+    expect(invalidCfg.effectiveBps).toBe(0);
+    expect(invalidCfg.mayanReferrers).toBeUndefined();
+
+    // Valid EVM + SOL payout addresses produce exact v16.2 ChainReferrers
+    const ks = deriveRouteKeyset(TEST_MNEMONIC, 4);
+    const feeEvm = ks.exitRecoveryWallet.address;
+    const feeSol = "F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G";
+    const callParams = buildMayanExitCallParams({
+      chain: "arbitrum",
+      exactNetWethWei: 500_000_000_000_000_000n,
+      destinationSol: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+      exitRecoveryEoaAddress: ks.exitRecoveryWallet.address,
+      usdEstimate: 1200,
+      neatFeeEnvOverride: { evm: feeEvm, sol: feeSol },
+    });
+    expect(callParams.neatFee.effectiveBps).toBe(25);
+    expect(callParams.fetchQuoteOptions.referrers).toEqual({
+      evm: [{ address: feeEvm, bps: 25 }],
+      solana: [{ address: feeSol, bps: 25 }],
+    });
+    // Exact same referrers object passed to both fetchQuote and getSwapFromEvmTxPayload
+    expect(callParams.txPayloadReferrers).toEqual(callParams.fetchQuoteOptions.referrers);
+
+    // Quote aggregator propagates identical referrers to fetchMayanImpl
+    let capturedReferrers: unknown;
+    const quoted = await estimateZkMultiLegQuote({
+      chain: "arbitrum",
+      solLamports: 5_000_000_000n,
+      residualPct: 0,
+      neatFeeEnvOverride: { evm: feeEvm, sol: feeSol },
+      fetchOneClickImpl: async () => ({
+        bridge: "oneclick",
+        bridgeToolName: "Direct",
+        chain: "arbitrum",
+        srcLamportsIn: 5_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 300,
+        dstEthOutWei: 190_000_000_000_000_000n,
+        dstUsdValue: 299,
+        recommendedSlippageBps: 100,
+        etaSeconds: 20,
+      }),
+      fetchLifiImpl: async () => {
+        throw new Error("skip");
+      },
+      fetchDebridgeImpl: async () => {
+        throw new Error("skip");
+      },
+      fetchMayanImpl: async (p) => {
+        capturedReferrers = p.referrers;
+        return {
+          quoteType: "SWIFT",
+          inputWethWei: p.amountInWei,
+          expectedSolOut: 4.94,
+          minSolOut: 4.9,
+          etaSeconds: 6,
+          clientEta: "6s",
+          rawQuote: {} as never,
+        };
+      },
+    });
+    expect(quoted.neatFee.effectiveBps).toBe(20);
+    expect(capturedReferrers).toEqual({
+      evm: [{ address: feeEvm, bps: 20 }],
+      solana: [{ address: feeSol, bps: 20 }],
+    });
   });
 
   it("samples CSPRNG residual holds strictly within [3%, 12%] and recommends Ethereum at >= $5,000", () => {

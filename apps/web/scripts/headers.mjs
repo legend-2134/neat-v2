@@ -23,7 +23,8 @@ const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map
 const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
 const monero = list("CSP_MONERO", "https://node.sethforprivacy.com,https://mainnet.xmr.kernal.eu:18089,https://stagenet.xmr.kernal.eu:38089").map(origin);
 const defaultZkRail = [
-  // Keyless Leg 1 parallel bridges: LI.FI & deBridge DLN
+  // Keyless Leg 1 parallel bridges: NEAR Intents 1Click, LI.FI & deBridge DLN
+  "https://1click.chaindefuser.com",
   "https://li.quest",
   "https://dln.debridge.finance",
   // Mayan Swift quote, explorer, gas, and relayer APIs

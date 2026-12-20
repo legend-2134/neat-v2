@@ -26,6 +26,9 @@ import {
   MAYAN_SOLANA_NATIVE,
   RAILGUN_UNSHIELD_FEE_BPS,
   ZK_CHAINS,
+  resolveNeatMayanFeeConfig,
+  type NeatFeeConfig,
+  type NeatMayanChainReferrers,
   type ZkChainKey,
 } from "./constants";
 import {
@@ -335,6 +338,9 @@ export interface ZkQuoteClarityBreakdown {
     debridgeOpFeeSol: number;
     railgunProtocolFeeWethWei: bigint;
     broadcasterGasWethWei: bigint;
+    neatFeeBps: number;
+    neatFeeSol: number;
+    neatFeeUsd: number;
     totalFeesSol: number;
     totalFeesUsd: number;
     effectiveFeePct: number;
@@ -363,11 +369,14 @@ export function computeZkQuoteClarity(quote: ZkMultiLegQuote): ZkQuoteClarityBre
 
   const totalValuePreservedSol = quote.estimatedNetSolOut + keptSol;
   const debridgeOpFeeSol = Number(quote.leg1.srcOperatingExpenseLamports) / 1e9;
-  // Total true fee = (SOL paid including deBridge op expense) - (SOL received + value kept in user vaults)
+  // Total true fee = (SOL paid including any prepended op expense) - (SOL received + value kept in user vaults)
   const totalSolSpent = Number(quote.leg1.srcLamportsIn) / 1e9;
   const rawFeesSol = Math.max(0, totalSolSpent - totalValuePreservedSol);
   const totalFeesUsd = rawFeesSol * solUsdPrice;
   const effectiveFeePct = totalSolSpent > 0 ? (rawFeesSol / totalSolSpent) * 100 : 0;
+  const neatFeeBps = quote.neatFee?.effectiveBps ?? 0;
+  const neatFeeSol = neatFeeBps > 0 ? (quote.estimatedNetSolOut * neatFeeBps) / 10_000 : 0;
+  const neatFeeUsd = neatFeeSol * solUsdPrice;
 
   return {
     inputSol,
@@ -390,11 +399,76 @@ export function computeZkQuoteClarity(quote: ZkMultiLegQuote): ZkQuoteClarityBre
       debridgeOpFeeSol,
       railgunProtocolFeeWethWei: quote.railgun.totalProtocolFeeWei,
       broadcasterGasWethWei: quote.railgun.broadcasterGasWei,
+      neatFeeBps,
+      neatFeeSol,
+      neatFeeUsd,
       totalFeesSol: rawFeesSol,
       totalFeesUsd,
       effectiveFeePct,
     },
     totalValuePreservedSol,
+  };
+}
+
+/**
+ * Pure builder guaranteeing byte-for-byte identical Mayan v16.2 `referrers` propagation
+ * between `fetchQuote(..., options)` and `getSwapFromEvmTxPayload(..., referrerAddresses, ...)`.
+ */
+export function buildMayanExitCallParams(input: {
+  chain: ZkChainKey;
+  exactNetWethWei: bigint;
+  destinationSol: string;
+  exitRecoveryEoaAddress: string;
+  usdEstimate: number;
+  neatFeeEnvOverride?: { evm?: string; sol?: string };
+}): {
+  neatFee: NeatFeeConfig;
+  fetchQuoteParams: {
+    amountIn64: string;
+    fromToken: string;
+    fromChain: "arbitrum" | "ethereum";
+    toToken: string;
+    toChain: "solana";
+    slippageBps: "auto";
+    swapperAddress: string;
+    destinationAddress: string;
+    refundAddress: string;
+  };
+  fetchQuoteOptions: {
+    swift: true;
+    mctp: false;
+    gasless: false;
+    onlyDirect: false;
+    blink: false;
+    referrers?: NeatMayanChainReferrers;
+  };
+  txPayloadReferrers: NeatMayanChainReferrers | null;
+} {
+  const cfg = ZK_CHAINS[input.chain];
+  const neatFee = resolveNeatMayanFeeConfig(input.usdEstimate, input.neatFeeEnvOverride);
+  const referrers = neatFee.mayanReferrers;
+  return {
+    neatFee,
+    fetchQuoteParams: {
+      amountIn64: input.exactNetWethWei.toString(),
+      fromToken: cfg.wethAddress,
+      fromChain: cfg.mayanChainName,
+      toToken: MAYAN_SOLANA_NATIVE,
+      toChain: "solana",
+      slippageBps: "auto",
+      swapperAddress: cfg.relayAdapt,
+      destinationAddress: input.destinationSol,
+      refundAddress: input.exitRecoveryEoaAddress,
+    },
+    fetchQuoteOptions: {
+      swift: true,
+      mctp: false,
+      gasless: false,
+      onlyDirect: false,
+      blink: false,
+      ...(referrers ? { referrers } : {}),
+    },
+    txPayloadReferrers: referrers ?? null,
   };
 }
 
@@ -525,28 +599,17 @@ export async function executeGaslessRailgunMayanExit(params: {
   const { exactNetWethWei } = computeExactPostUnshieldWeth(grossUnshieldWei);
 
   // 3. Fetch fresh non-gasless Mayan SWIFT quote for EXACT post-0.25%-unshield net WETH
+  //    passing identical tiered Neat `referrers` to both fetchQuote and getSwapFromEvmTxPayload.
   params.onProgress?.(18, "Fetching fresh non-gasless Mayan SWIFT quote for exact net WETH…");
   const { fetchQuote, getSwapFromEvmTxPayload } = await import("@mayanfinance/swap-sdk");
-  const mayanQuotes = await fetchQuote(
-    {
-      amountIn64: exactNetWethWei.toString(),
-      fromToken: cfg.wethAddress,
-      fromChain: cfg.mayanChainName,
-      toToken: MAYAN_SOLANA_NATIVE,
-      toChain: "solana",
-      slippageBps: "auto",
-      swapperAddress: cfg.relayAdapt,
-      destinationAddress: destinationSol,
-      refundAddress: route.exitRecoveryEoaAddress,
-    },
-    {
-      swift: true,
-      mctp: false,
-      gasless: false,
-      onlyDirect: false,
-      blink: false,
-    },
-  );
+  const mayanCall = buildMayanExitCallParams({
+    chain: route.chain,
+    exactNetWethWei,
+    destinationSol,
+    exitRecoveryEoaAddress: route.exitRecoveryEoaAddress,
+    usdEstimate: route.usdEstimate ?? 0,
+  });
+  const mayanQuotes = await fetchQuote(mayanCall.fetchQuoteParams, mayanCall.fetchQuoteOptions);
   const swiftQuote = mayanQuotes.find((q) => q.type === "SWIFT") ?? mayanQuotes[0];
   if (!swiftQuote) throw new Error(`Mayan returned no SWIFT exit quote on ${cfg.label}.`);
   assertNonGaslessSwiftQuote(swiftQuote, cfg.relayAdapt, route.exitRecoveryEoaAddress);
@@ -557,7 +620,7 @@ export async function executeGaslessRailgunMayanExit(params: {
     swiftQuote,
     cfg.relayAdapt,
     destinationSol,
-    null,
+    mayanCall.txPayloadReferrers,
     cfg.relayAdapt,
     cfg.chainId,
     null,

@@ -2,6 +2,9 @@
 // Multi-Leg ZK Private Route (deBridge DLN -> Railgun Arbitrum/Ethereum -> Mayan Swift).
 // All addresses match @railgun-community/shared-models NETWORK_CONFIG (verified live).
 
+import { isAddress } from "ethers";
+import { validateAssetAddress } from "../thor-assets";
+
 export type ZkChainKey = "arbitrum" | "ethereum";
 
 export interface ZkChainConfig {
@@ -80,7 +83,10 @@ export const RAILGUN_PPOI_NODE_URLS: readonly string[] = [
   "https://ppoi.fdi.network",
 ];
 
-/** Keyless LI.FI aggregator API (parallel Leg 1 bridge raced against deBridge DLN). */
+/** Keyless NEAR Intents 1Click API (3rd parallel Leg 1 source raced against LI.FI and deBridge DLN). */
+export const NEAR_1CLICK_API_BASE = "https://1click.chaindefuser.com/v0";
+
+/** Keyless LI.FI aggregator API (parallel Leg 1 bridge raced against NEAR 1Click & deBridge DLN). */
 export const LIFI_API_BASE = "https://li.quest/v1";
 export const LIFI_SOLANA_CHAIN = "SOL";
 export const LIFI_SOLANA_NATIVE = "11111111111111111111111111111111";
@@ -126,4 +132,69 @@ export function recommendZkChain(usdEstimate: number): ZkChainKey {
   return Number.isFinite(usdEstimate) && usdEstimate >= ETHEREUM_RECOMMENDED_USD_THRESHOLD
     ? "ethereum"
     : "arbitrum";
+}
+
+/**
+ * Tiered Neat interface fee in integer basis points (collected on-chain via Mayan SWIFT referrers):
+ *   - < $250:           10 bps (0.10%)
+ *   - $250 – $999.99:   20 bps (0.20%)
+ *   - >= $1,000:        25 bps (0.25%)
+ */
+export function getNeatFeeTierBps(usdEstimate: number): number {
+  if (!Number.isFinite(usdEstimate) || usdEstimate < 250) return 10;
+  if (usdEstimate < 1_000) return 20;
+  return 25;
+}
+
+export interface NeatMayanReferrerEntry {
+  address: string;
+  bps: number;
+}
+
+export interface NeatMayanChainReferrers {
+  evm?: NeatMayanReferrerEntry[];
+  solana?: NeatMayanReferrerEntry[];
+}
+
+export interface NeatFeeConfig {
+  tierBps: number;
+  /** Effective bps applied on-chain (0 if neither valid EVM nor Solana payout address is configured). */
+  effectiveBps: number;
+  evmAddress?: string;
+  solAddress?: string;
+  /** Exact ChainReferrers object passed identically to Mayan v16.2 fetchQuote & getSwapFromEvmTxPayload. */
+  mayanReferrers?: NeatMayanChainReferrers;
+}
+
+/**
+ * Resolves Neat's tiered Mayan SWIFT referrer fee configuration from VITE_NEAT_FEE_EVM_ADDRESS
+ * and VITE_NEAT_FEE_SOL_ADDRESS. Gracefully forces effectiveBps = 0 when neither valid payout
+ * address is configured (never fails a quote or sends fees to a placeholder address).
+ */
+export function resolveNeatMayanFeeConfig(
+  usdEstimate: number,
+  envOverride?: { evm?: string; sol?: string },
+): NeatFeeConfig {
+  const tierBps = getNeatFeeTierBps(usdEstimate);
+  const rawEvm = (envOverride ? envOverride.evm : import.meta.env.VITE_NEAT_FEE_EVM_ADDRESS)?.trim() ?? "";
+  const rawSol = (envOverride ? envOverride.sol : import.meta.env.VITE_NEAT_FEE_SOL_ADDRESS)?.trim() ?? "";
+
+  const validEvm = rawEvm && isAddress(rawEvm) ? rawEvm : undefined;
+  const validSol = rawSol && validateAssetAddress("SOL", rawSol) === null ? rawSol : undefined;
+
+  if (!validEvm && !validSol) {
+    return { tierBps, effectiveBps: 0 };
+  }
+
+  const mayanReferrers: NeatMayanChainReferrers = {};
+  if (validEvm) mayanReferrers.evm = [{ address: validEvm, bps: tierBps }];
+  if (validSol) mayanReferrers.solana = [{ address: validSol, bps: tierBps }];
+
+  return {
+    tierBps,
+    effectiveBps: tierBps,
+    evmAddress: validEvm,
+    solAddress: validSol,
+    mayanReferrers,
+  };
 }

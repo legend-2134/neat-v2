@@ -98,7 +98,9 @@ export interface ZkRouteRecord {
   gasReserveWei: string;
   shieldedWei?: string;
   expectedNetSolOut?: string;
-  leg1Bridge?: "lifi" | "debridge";
+  usdEstimate?: number;
+  leg1Bridge?: "oneclick" | "lifi" | "debridge";
+  oneClickDepositAddress?: string;
   lifiToolName?: string;
   debridgeOrderId?: string;
   solanaTxSig?: string;

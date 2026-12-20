@@ -10,6 +10,7 @@ import type {
   TXIDVersion,
 } from "@railgun-community/shared-models";
 import { ZK_CHAINS, type ZkChainKey } from "./constants";
+import { createEvmFailoverProvider } from "./engine";
 
 export type WakuUiStatusKind =
   | "idle"
@@ -80,6 +81,22 @@ export function getWakuBroadcasterState(): WakuBroadcasterUiState {
   return currentState;
 }
 
+const cachedChainGasPrice = new Map<ZkChainKey, { gasPriceWei: bigint; fetchedAtMs: number }>();
+
+function refreshCachedGasPrice(chain: ZkChainKey): void {
+  const prev = cachedChainGasPrice.get(chain);
+  if (prev && Date.now() - prev.fetchedAtMs < 60_000) return;
+  void createEvmFailoverProvider(chain)
+    .getFeeData()
+    .then((fd) => {
+      const gp = fd.gasPrice ?? fd.maxFeePerGas;
+      if (gp && gp > 0n) {
+        cachedChainGasPrice.set(chain, { gasPriceWei: gp, fetchedAtMs: Date.now() });
+      }
+    })
+    .catch(() => {});
+}
+
 /**
  * Non-blocking read of the best connected Waku Broadcaster's live WETH fee estimate
  * for a RelayAdapt exit on `chain`, using Railgun's exact formula:
@@ -88,7 +105,7 @@ export function getWakuBroadcasterState(): WakuBroadcasterUiState {
  */
 export function tryGetLiveBroadcasterGasEstimateWei(
   chain: ZkChainKey,
-  gasPriceWei: bigint = chain === "arbitrum" ? 100_000_000n : 15_000_000_000n,
+  gasPriceWei?: bigint,
   estimatedGasUnits: bigint = chain === "arbitrum" ? 1_600_000n : 900_000n,
 ): bigint | undefined {
   if (!wakuSdkCache) return undefined;
@@ -100,7 +117,11 @@ export function tryGetLiveBroadcasterGasEstimateWei(
   if (!best?.tokenFee?.feePerUnitGas) return undefined;
   try {
     const feePerUnitGas = BigInt(best.tokenFee.feePerUnitGas);
-    const maxGasWei = estimatedGasUnits * gasPriceWei;
+    const effectiveGasPrice =
+      gasPriceWei ??
+      cachedChainGasPrice.get(chain)?.gasPriceWei ??
+      (chain === "arbitrum" ? 30_000_000n : 15_000_000_000n);
+    const maxGasWei = estimatedGasUnits * effectiveGasPrice;
     const feeWei = (feePerUnitGas * maxGasWei) / 1_000_000_000_000_000_000n;
     return feeWei > 0n ? feeWei : undefined;
   } catch {
@@ -176,6 +197,7 @@ export async function initWakuBroadcaster(
   });
 
   const { waku, models } = await loadWakuSdk();
+  refreshCachedGasPrice(chain);
   const rgChain = getRailgunChain(models, chain);
 
   if (waku.WakuBroadcasterClient.isStarted()) {
@@ -238,6 +260,7 @@ export async function findBestWethBroadcaster(
 ): Promise<SelectedBroadcaster> {
   await initWakuBroadcaster(chain);
   const { waku, models } = await loadWakuSdk();
+  refreshCachedGasPrice(chain);
   const rgChain = getRailgunChain(models, chain);
   const cfg = ZK_CHAINS[chain];
 
