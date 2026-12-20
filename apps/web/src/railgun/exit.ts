@@ -709,62 +709,98 @@ export async function executeGaslessRailgunMayanExit(params: {
 
   if (chunk) {
     chunk.status = "proving";
+    chunk.lastError = undefined;
     await saveZkRoute(route);
   }
-  params.onProgress?.(40, "Generating local Groth16 RelayAdapt proof (0%)…");
-  await walletSdk.generateCrossContractCallsProof(
-    models.TXIDVersion.V2_PoseidonMerkle,
-    networkName,
-    railgunWalletId,
-    vault.railgunEncryptionKey,
-    plan.unshieldERC20Amounts,
-    [],
-    [],
-    [],
-    plan.crossContractCalls,
-    broadcasterFeeRecipient,
-    false, // sendWithPublicWallet = false
-    gasPrice,
-    finalGasLimit,
-    (pct, status) => {
-      const scaled = Math.min(88, Math.round(40 + pct * 0.48));
-      params.onProgress?.(scaled, `Groth16 proof (${Math.round(pct)}%): ${status || "proving…"}`);
-    },
-  );
 
-  params.onProgress?.(90, "Populating proved RelayAdapt transaction…");
-  const populated = await walletSdk.populateProvedCrossContractCalls(
-    models.TXIDVersion.V2_PoseidonMerkle,
-    networkName,
-    railgunWalletId,
-    plan.unshieldERC20Amounts,
-    [],
-    [],
-    [],
-    plan.crossContractCalls,
-    broadcasterFeeRecipient,
-    false,
-    gasPrice,
-    finalGasDetails,
-  );
+  let txHash: string;
+  let nullifiers: string[];
+  try {
+    const runProof = async (attempt: number) => {
+      params.onProgress?.(
+        40,
+        attempt === 1
+          ? "Generating local Groth16 RelayAdapt proof (0%)…"
+          : "Retrying Railgun artifact download & Groth16 proof…",
+      );
+      await walletSdk.generateCrossContractCallsProof(
+        models.TXIDVersion.V2_PoseidonMerkle,
+        networkName,
+        railgunWalletId,
+        vault.railgunEncryptionKey,
+        plan.unshieldERC20Amounts,
+        [],
+        [],
+        [],
+        plan.crossContractCalls,
+        broadcasterFeeRecipient,
+        false, // sendWithPublicWallet = false
+        gasPrice,
+        finalGasLimit,
+        (pct, status) => {
+          const scaled = Math.min(88, Math.round(40 + pct * 0.48));
+          params.onProgress?.(scaled, `Groth16 proof (${Math.round(pct)}%): ${status || "proving…"}`);
+        },
+      );
+    };
 
-  const nullifiers = populated.nullifiers ?? [];
-  if (!populated.transaction.to || !populated.transaction.data) {
-    throw new Error("Railgun populateProvedCrossContractCalls returned empty transaction.");
+    try {
+      await runProof(1);
+    } catch (proofErr) {
+      const msg = proofErr instanceof Error ? proofErr.message : String(proofErr);
+      if (/network error|timed out|failed to fetch|could not download/i.test(msg)) {
+        await runProof(2);
+      } else {
+        throw proofErr;
+      }
+    }
+
+    params.onProgress?.(90, "Populating proved RelayAdapt transaction…");
+    const populated = await walletSdk.populateProvedCrossContractCalls(
+      models.TXIDVersion.V2_PoseidonMerkle,
+      networkName,
+      railgunWalletId,
+      plan.unshieldERC20Amounts,
+      [],
+      [],
+      [],
+      plan.crossContractCalls,
+      broadcasterFeeRecipient,
+      false,
+      gasPrice,
+      finalGasDetails,
+    );
+
+    nullifiers = populated.nullifiers ?? [];
+    if (!populated.transaction.to || !populated.transaction.data) {
+      throw new Error("Railgun populateProvedCrossContractCalls returned empty transaction.");
+    }
+
+    params.onProgress?.(94, "Broadcasting anonymously via Waku Broadcaster…");
+    txHash = await broadcastProvedRelayAdaptTx({
+      chain: route.chain,
+      txidVersion: models.TXIDVersion.V2_PoseidonMerkle,
+      to: String(populated.transaction.to),
+      data: String(populated.transaction.data),
+      broadcasterRailgunAddress: broadcaster.railgunAddress,
+      broadcasterFeesID: broadcaster.tokenFee.feesID,
+      nullifiers,
+      overallBatchMinGasPrice: gasPrice,
+      preTransactionPOIsPerTxidLeafPerList: populated.preTransactionPOIsPerTxidLeafPerList ?? {},
+    });
+  } catch (err) {
+    // CRITICAL: Never leave a chunk permanently stuck in "proving" if proving or broadcast failed!
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const friendly = /network error/i.test(rawMsg)
+      ? "Transient network error while downloading Railgun proving artifacts — funds are still safely in your 0zk vault. Click Deliver again to retry."
+      : rawMsg;
+    if (chunk) {
+      chunk.status = "ready";
+      chunk.lastError = friendly;
+      await saveZkRoute(route);
+    }
+    throw new Error(friendly);
   }
-
-  params.onProgress?.(94, "Broadcasting anonymously via Waku Broadcaster…");
-  const txHash = await broadcastProvedRelayAdaptTx({
-    chain: route.chain,
-    txidVersion: models.TXIDVersion.V2_PoseidonMerkle,
-    to: String(populated.transaction.to),
-    data: String(populated.transaction.data),
-    broadcasterRailgunAddress: broadcaster.railgunAddress,
-    broadcasterFeesID: broadcaster.tokenFee.feesID,
-    nullifiers,
-    overallBatchMinGasPrice: gasPrice,
-    preTransactionPOIsPerTxidLeafPerList: populated.preTransactionPOIsPerTxidLeafPerList ?? {},
-  });
 
   // 6. Persist broadcast state in IndexedDB immediately for crash recovery
   route.phase = "exiting";

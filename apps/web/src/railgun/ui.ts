@@ -43,6 +43,7 @@ import {
   tryGetLiveBroadcasterGasEstimateWei,
   type WakuBroadcasterUiState,
 } from "./broadcaster";
+import { pollZkExitMayanDelivery } from "./exit";
 import {
   computeZkQuoteClarity,
   estimateZkMultiLegQuote,
@@ -143,6 +144,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   let quoteReqSeq = 0;
   let quoteDebounce: number | undefined;
   let busy = false;
+  const activeProvingKeys = new Set<string>();
   let solPubkey = "";
   let solBalance: string | undefined;
   let solBalanceErr: string | undefined;
@@ -152,7 +154,8 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     node.textContent = msg;
     node.classList.toggle("bad", bad);
     if (drawer.open && !$("zk-vault-panel").hidden) {
-      $("zk-transfer-note").textContent = bad ? "Transfer needs attention. See advanced details." : "Transfer updated.";
+      $("zk-transfer-note").textContent = msg || "";
+      $("zk-transfer-note").classList.toggle("bad", bad);
       if (bad) void renderZkRoutes();
     }
   };
@@ -688,12 +691,18 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
           cRow.append(cTop, cMeta);
 
           if (r.ppoiStatus === "spendable" && c.status !== "completed" && c.status !== "broadcast") {
+            const proveKey = `${r.id}:${c.index}`;
             const bcastBtn = document.createElement("button");
             bcastBtn.type = "button";
             bcastBtn.dataset.deliver = String(c.index);
             bcastBtn.className = "primary";
-            bcastBtn.textContent = `Broadcast Chunk ${c.index + 1} (Gasless)`;
+            bcastBtn.disabled = activeProvingKeys.has(proveKey);
+            bcastBtn.textContent = c.lastError
+              ? `Retry Chunk ${c.index + 1} (Gasless)`
+              : `Broadcast Chunk ${c.index + 1} (Gasless)`;
             bcastBtn.addEventListener("click", async () => {
+              if (activeProvingKeys.has(proveKey)) return;
+              activeProvingKeys.add(proveKey);
               bcastBtn.disabled = true;
               setProofProgress(true, 2, `Preparing gasless exit for Chunk ${c.index + 1}…`);
               try {
@@ -707,6 +716,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
               } catch (e) {
                 setZkStatus(e instanceof Error ? e.message : String(e), true);
               } finally {
+                activeProvingKeys.delete(proveKey);
                 bcastBtn.disabled = false;
                 setProofProgress(false);
                 await renderZkRoutes();
@@ -909,13 +919,34 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     const done = r.phase === "completed";
     const stalled = !done && r.phase !== "ppoi_standby" && r.phase !== "ready_for_exit" && Date.now()/1000 - r.updatedAtUnix > 7200;
     const restricted = r.ppoiStatus === "restricted" || r.phase === "failed" || r.mayanRefunded || r.exitChunks?.some(c => c.status === "refunded" || c.status === "failed");
-    const pending = r.exitChunks?.find(c => c.status !== "completed" && c.status !== "broadcast" && c.status !== "proving");
+    const isActivelyProving = (idx: number, status: string) =>
+      status === "proving" && activeProvingKeys.has(`${r.id}:${idx}`);
+    // A persisted "proving" chunk with no active prover in this tab was interrupted (e.g. network error or reload)
+    // and MUST remain retryable rather than appearing stuck on "Delivering".
+    const pending = r.exitChunks?.find(
+      (c) => c.status !== "completed" && c.status !== "broadcast" && !isActivelyProving(c.index, c.status),
+    );
+    const broadcastChunk = r.exitChunks?.find((c) => c.status === "broadcast" && Boolean(c.txHash));
+    const provingNow = r.exitChunks?.some((c) => isActivelyProving(c.index, c.status)) ?? false;
     const sent = r.exitChunks?.length ? !pending : r.phase === "exiting";
     const ready = r.ppoiStatus === "spendable" && !sent && !restricted;
     const waiting = r.phase === "ppoi_standby" || r.ppoiStatus === "pending_standby";
     const stage = done ? 4 : ready || sent ? 3 : waiting || r.shieldTxHash ? 2 : 1;
     const amount = Number(r.solAmountLamports) / 1e9;
-    const heading = rowEl(ZK_CHAINS[r.chain].label + " · " + (done ? "Delivered" : restricted ? "Needs attention" : sent ? "Delivering" : ready ? "Ready" : waiting ? "Standby" : "In progress"), fmtSolNum(amount) + " SOL", true);
+    const headingLabel = done
+      ? "Delivered"
+      : restricted
+        ? "Needs attention"
+        : provingNow
+          ? "Proving…"
+          : sent
+            ? "Delivering"
+            : ready
+              ? "Ready"
+              : waiting
+                ? "Standby"
+                : "In progress";
+    const heading = rowEl(ZK_CHAINS[r.chain].label + " · " + headingLabel, fmtSolNum(amount) + " SOL", true);
     heading.title = formatUnits(BigInt(r.solAmountLamports), SOL_DECIMALS) + " SOL sent";
     const steps = document.createElement("ol");
     steps.className = "vault-progress";
@@ -926,6 +957,17 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       steps.append(step);
     });
     card.append(heading, steps);
+    if (pending?.lastError) {
+      const errNote = document.createElement("p");
+      errNote.className = "small bad";
+      errNote.textContent = pending.lastError;
+      card.append(errNote);
+    } else if (broadcastChunk?.txHash) {
+      const txNote = document.createElement("p");
+      txNote.className = "small";
+      txNote.textContent = `Tx ${broadcastChunk.txHash.slice(0, 12)}… · Mayan: ${broadcastChunk.mayanStatus || "In flight"}`;
+      card.append(txNote);
+    }
     const deadline = ready ? pending?.releaseAfterUnix : r.ppoiStandbyUntilUnix;
     const locked = !!deadline && deadline > Date.now()/1000;
     if (done || r.phase === "recovered") return card;
@@ -938,11 +980,11 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     const exit = controls.querySelector<HTMLButtonElement>(`[data-deliver="${pending?.index ?? 0}"]`);
     const refresh = controls.querySelector<HTMLButtonElement>("[data-refresh]");
     const resume = controls.querySelector<HTMLButtonElement>("[data-resume]");
-    if (restricted || (stalled && !resume && !ready)) {
+    if (restricted || (stalled && !resume && !ready && !broadcastChunk)) {
       action.textContent = "Cancel & Refund";
       action.addEventListener("click", () => openRecoveryForRoute(r));
     } else if (ready && exit) {
-      action.textContent = "Deliver to Wallet B";
+      action.textContent = pending?.lastError || pending?.status === "proving" ? "Retry delivery to Wallet B" : "Deliver to Wallet B";
       action.dataset.ready = r.chain;
       action.disabled = locked || exit.disabled;
       if (locked) action.dataset.waiting = "true";
@@ -961,6 +1003,27 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
           exit.click();
         };
         delivery.showModal();
+      });
+    } else if (broadcastChunk?.txHash) {
+      action.textContent = "Check delivery status";
+      action.addEventListener("click", async () => {
+        action.disabled = true;
+        setZkStatus(`Checking Mayan delivery for tx ${broadcastChunk.txHash!.slice(0, 12)}…`);
+        try {
+          const st = await pollZkExitMayanDelivery(r.id, broadcastChunk.index, broadcastChunk.txHash!, undefined, 1, 1000);
+          setZkStatus(
+            st.completed
+              ? `Delivered to Wallet B!${st.destTxHash ? ` (${st.destTxHash.slice(0, 10)}…)` : ""}`
+              : st.refunded
+                ? "Mayan order refunded to exitRecoveryEOA — open Advanced & Manual Recovery to sweep."
+                : `Mayan status: ${st.rawStatus} (tx ${broadcastChunk.txHash!.slice(0, 12)}…)`,
+          );
+        } catch (e) {
+          setZkStatus(e instanceof Error ? e.message : String(e), true);
+        } finally {
+          action.disabled = false;
+          await renderZkRoutes();
+        }
       });
     } else if (!sent && (refresh || resume)) {
       action.textContent = refresh ? "Check status" : "Resume transfer";
