@@ -662,11 +662,20 @@ export async function executeGaslessRailgunMayanExit(params: {
 
   const feeData = await createEvmFailoverProvider(route.chain).getFeeData();
   const gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? 1_000_000_000n;
-  const originalGasDetails: TransactionGasDetails = {
-    evmGasType: models.EVMGasType.Type0,
-    gasEstimate: minGasLimit,
-    gasPrice,
-  };
+  const evmGasType = models.getEVMGasTypeForTransaction(networkName, false);
+  const originalGasDetails: TransactionGasDetails =
+    evmGasType === models.EVMGasType.Type2
+      ? {
+          evmGasType: models.EVMGasType.Type2,
+          gasEstimate: minGasLimit,
+          maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
+          maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
+        }
+      : {
+          evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
+          gasEstimate: minGasLimit,
+          gasPrice,
+        };
   const feeTokenDetails: FeeTokenDetails = {
     tokenAddress: cfg.wethAddress,
     feePerUnitGas,
@@ -690,11 +699,19 @@ export async function executeGaslessRailgunMayanExit(params: {
   );
 
   const finalGasLimit = gasEst.gasEstimate > minGasLimit ? gasEst.gasEstimate : minGasLimit;
-  const finalGasDetails: TransactionGasDetails = {
-    evmGasType: models.EVMGasType.Type0,
-    gasEstimate: finalGasLimit,
-    gasPrice,
-  };
+  const finalGasDetails: TransactionGasDetails =
+    evmGasType === models.EVMGasType.Type2
+      ? {
+          evmGasType: models.EVMGasType.Type2,
+          gasEstimate: finalGasLimit,
+          maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
+          maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
+        }
+      : {
+          evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
+          gasEstimate: finalGasLimit,
+          gasPrice,
+        };
   const broadcasterFeeAmount = walletSdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails,
     finalGasDetails,
