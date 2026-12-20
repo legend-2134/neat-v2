@@ -250,13 +250,32 @@ export async function initWakuBroadcaster(
   return snap;
 }
 
+const failedBroadcasterCooldownUntil = new Map<string, number>();
+
+/** Temporarily deprioritizes a broadcaster address that just rejected or timed out a transaction. */
+export function markBroadcasterFailed(railgunAddress: string, cooldownMs = 10 * 60_000): void {
+  if (!railgunAddress) return;
+  failedBroadcasterCooldownUntil.set(railgunAddress.toLowerCase(), Date.now() + cooldownMs);
+}
+
+function isBroadcasterCoolingDown(railgunAddress: string): boolean {
+  const until = failedBroadcasterCooldownUntil.get(railgunAddress.toLowerCase());
+  if (!until) return false;
+  if (Date.now() >= until) {
+    failedBroadcasterCooldownUntil.delete(railgunAddress.toLowerCase());
+    return false;
+  }
+  return true;
+}
+
 /**
  * Finds the best live public Railgun Broadcaster on Arbitrum or Ethereum accepting WETH fees
- * with RelayAdapt enabled (`useRelayAdapt = true`).
+ * with RelayAdapt enabled (`useRelayAdapt = true`), skipping any excluded or recently-failed broadcasters.
  */
 export async function findBestWethBroadcaster(
   chain: ZkChainKey,
   waitMs = 12_000,
+  excludeAddresses?: ReadonlySet<string>,
 ): Promise<SelectedBroadcaster> {
   await initWakuBroadcaster(chain);
   const { waku, models } = await loadWakuSdk();
@@ -264,14 +283,36 @@ export async function findBestWethBroadcaster(
   const rgChain = getRailgunChain(models, chain);
   const cfg = ZK_CHAINS[chain];
 
+  const isExcluded = (addr: string) =>
+    Boolean(excludeAddresses?.has(addr.toLowerCase())) || isBroadcasterCoolingDown(addr);
+
   const deadline = Date.now() + Math.max(500, waitMs);
   while (true) {
+    const all: SelectedBroadcaster[] =
+      waku.WakuBroadcasterClient.findBroadcastersForToken(rgChain, cfg.wethAddress, true) ?? [];
+    const healthy = all.filter((b) => !isExcluded(b.railgunAddress));
+    const pool = healthy.length > 0 ? healthy : all.filter((b) => !excludeAddresses?.has(b.railgunAddress.toLowerCase()));
+    if (pool.length > 0) {
+      // Sort by highest reliability first, then lowest feePerUnitGas
+      pool.sort((a, b) => {
+        const relDiff = (b.tokenFee.reliability ?? 0) - (a.tokenFee.reliability ?? 0);
+        if (Math.abs(relDiff) > 0.05) return relDiff;
+        const fa = BigInt(a.tokenFee.feePerUnitGas);
+        const fb = BigInt(b.tokenFee.feePerUnitGas);
+        return fa < fb ? -1 : fa > fb ? 1 : 0;
+      });
+      const chosen = pool[0];
+      const snap = await computeSnapshot(chain, models.BroadcasterConnectionStatus.Connected);
+      emitState(snap);
+      return chosen;
+    }
+
     const best = waku.WakuBroadcasterClient.findBestBroadcaster(
       rgChain,
       cfg.wethAddress,
       true,
     );
-    if (best) {
+    if (best && !excludeAddresses?.has(best.railgunAddress.toLowerCase())) {
       const snap = await computeSnapshot(chain, models.BroadcasterConnectionStatus.Connected);
       emitState(snap);
       return best;

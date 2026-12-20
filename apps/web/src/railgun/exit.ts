@@ -48,6 +48,7 @@ import {
 import {
   broadcastProvedRelayAdaptTx,
   findBestWethBroadcaster,
+  markBroadcasterFailed,
 } from "./broadcaster";
 import type { ZkMultiLegQuote } from "../lib/zkRoute";
 
@@ -59,7 +60,7 @@ export const MAYAN_EXPLORER_API_BASE = "https://explorer-api.mayan.finance/v3";
 
 /** Conservative minimum gas limit for RelayAdapt unshield + approve + MayanForwarder + approve(0). */
 export const RELAY_ADAPT_MIN_GAS_LIMIT: Record<ZkChainKey, bigint> = {
-  arbitrum: 2_800_000n,
+  arbitrum: 2_200_000n,
   ethereum: 1_200_000n,
 };
 
@@ -569,16 +570,35 @@ export async function executeGaslessRailgunMayanExit(params: {
     );
   }
 
-  // 2. Discover best Waku Broadcaster accepting WETH for RelayAdapt
-  params.onProgress?.(10, `Finding best Waku Broadcaster accepting WETH on ${cfg.label}…`);
-  const broadcaster = await findBestWethBroadcaster(route.chain);
-  const feePerUnitGas = BigInt(broadcaster.tokenFee.feePerUnitGas);
+  // 2. Discover best Waku Broadcaster accepting WETH for RelayAdapt (with failover across up to 3 broadcasters)
+  const [walletSdk, models] = await Promise.all([
+    import("@railgun-community/wallet"),
+    import("@railgun-community/shared-models"),
+  ]);
+  const networkName: RailgunNetworkName =
+    route.chain === "arbitrum" ? models.NetworkName.Arbitrum : models.NetworkName.Ethereum;
   const minGasLimit = RELAY_ADAPT_MIN_GAS_LIMIT[route.chain];
+  const triedBroadcasters = new Set<string>();
+  const maxBroadcasterAttempts = 3;
+
+  let broadcaster = await findBestWethBroadcaster(route.chain, 12_000, triedBroadcasters);
   const liveFeeData = await createEvmFailoverProvider(route.chain).getFeeData();
-  const estGasPrice = liveFeeData.gasPrice ?? liveFeeData.maxFeePerGas ?? (route.chain === "arbitrum" ? 100_000_000n : 15_000_000_000n);
-  // Railgun formula: (feePerUnitGas * gasLimit * gasPrice) / 10^18, padded 25% for pre-estimate safety.
+  const rawGasPrice = liveFeeData.gasPrice ?? 0n;
+  const rawMaxFee = liveFeeData.maxFeePerGas ?? 0n;
+  // On Arbitrum, use max(gasPrice, maxFeePerGas, 0.03 gwei) so overallBatchMinGasPrice & fee match Broadcaster EIP-1559 pricing.
+  const computeEffectiveGasPrice = (gp: bigint, mf: bigint): bigint => {
+    const base = mf > gp ? mf : gp;
+    if (route.chain === "arbitrum") {
+      const floor = 30_000_000n; // 0.03 gwei
+      return base > floor ? base : floor;
+    }
+    return base > 0n ? base : 15_000_000_000n;
+  };
+  const estGasPrice = computeEffectiveGasPrice(rawGasPrice, rawMaxFee);
+  // Reserve 2.2x of estimated broadcaster fee before sizing Mayan unshield so L2 1.3x multiplier + failover broadcasters always clear solvency.
+  const initialFeePerUnitGas = BigInt(broadcaster.tokenFee.feePerUnitGas);
   const initialBroadcasterReserve =
-    (feePerUnitGas * minGasLimit * estGasPrice * 125n) / (100n * 1_000_000_000_000_000_000n);
+    (initialFeePerUnitGas * minGasLimit * estGasPrice * 220n) / (100n * 1_000_000_000_000_000_000n);
 
   // Determine gross unshield WETH for this chunk (bounded by spendableWethWei - broadcasterReserve)
   let desiredGrossWei: bigint;
@@ -653,94 +673,53 @@ export async function executeGaslessRailgunMayanExit(params: {
   });
 
   // 5. Gas estimate -> final Broadcaster fee -> solvency re-check -> Groth16 proof -> populate -> Waku broadcast
-  const [walletSdk, models] = await Promise.all([
-    import("@railgun-community/wallet"),
-    import("@railgun-community/shared-models"),
-  ]);
-  const networkName: RailgunNetworkName =
-    route.chain === "arbitrum" ? models.NetworkName.Arbitrum : models.NetworkName.Ethereum;
-
-  const feeData = await createEvmFailoverProvider(route.chain).getFeeData();
-  const gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? 1_000_000_000n;
-  const evmGasType = models.getEVMGasTypeForTransaction(networkName, false);
-  const originalGasDetails: TransactionGasDetails =
-    evmGasType === models.EVMGasType.Type2
-      ? {
-          evmGasType: models.EVMGasType.Type2,
-          gasEstimate: minGasLimit,
-          maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
-          maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
-        }
-      : {
-          evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
-          gasEstimate: minGasLimit,
-          gasPrice,
-        };
-  const feeTokenDetails: FeeTokenDetails = {
-    tokenAddress: cfg.wethAddress,
-    feePerUnitGas,
-  };
-
-  params.onProgress?.(32, "Estimating RelayAdapt cross-contract gas…");
-  const gasEst = await walletSdk.gasEstimateForUnprovenCrossContractCalls(
-    models.TXIDVersion.V2_PoseidonMerkle,
-    networkName,
-    railgunWalletId,
-    vault.railgunEncryptionKey,
-    plan.unshieldERC20Amounts,
-    [],
-    [],
-    [],
-    plan.crossContractCalls,
-    originalGasDetails,
-    feeTokenDetails,
-    false, // sendWithPublicWallet = false (gasless via Broadcaster)
-    minGasLimit,
-  );
-
-  const finalGasLimit = gasEst.gasEstimate > minGasLimit ? gasEst.gasEstimate : minGasLimit;
-  const finalGasDetails: TransactionGasDetails =
-    evmGasType === models.EVMGasType.Type2
-      ? {
-          evmGasType: models.EVMGasType.Type2,
-          gasEstimate: finalGasLimit,
-          maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
-          maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
-        }
-      : {
-          evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
-          gasEstimate: finalGasLimit,
-          gasPrice,
-        };
-  const broadcasterFeeAmount = walletSdk.calculateBroadcasterFeeERC20Amount(
-    feeTokenDetails,
-    finalGasDetails,
-  );
-  assertBroadcasterSolvency(bal.spendableWethWei, grossUnshieldWei, broadcasterFeeAmount.amount);
-
-  const broadcasterFeeRecipient = {
-    tokenAddress: broadcasterFeeAmount.tokenAddress,
-    amount: broadcasterFeeAmount.amount,
-    recipientAddress: broadcaster.railgunAddress,
-  };
-
+  //    Automatically fails over to next healthy WETH broadcaster if a broadcaster rejects gas/fee.
   if (chunk) {
     chunk.status = "proving";
     chunk.lastError = undefined;
     await saveZkRoute(route);
   }
 
-  let txHash: string;
-  let nullifiers: string[];
+  let txHash = "";
+  let nullifiers: string[] = [];
+  let finalBroadcasterFeeAmountWei = 0n;
+  let lastBroadcasterErr: unknown;
+
   try {
-    const runProof = async (attempt: number) => {
-      params.onProgress?.(
-        40,
-        attempt === 1
-          ? "Generating local Groth16 RelayAdapt proof (0%)…"
-          : "Retrying Railgun artifact download & Groth16 proof…",
-      );
-      await walletSdk.generateCrossContractCallsProof(
+    for (let bAttempt = 1; bAttempt <= maxBroadcasterAttempts; bAttempt++) {
+      if (bAttempt > 1) {
+        params.onProgress?.(
+          30,
+          `Broadcaster #${bAttempt - 1} rejected tx — failing over to backup Waku Broadcaster #${bAttempt}…`,
+        );
+        broadcaster = await findBestWethBroadcaster(route.chain, 10_000, triedBroadcasters);
+      }
+      triedBroadcasters.add(broadcaster.railgunAddress.toLowerCase());
+
+      const feePerUnitGas = BigInt(broadcaster.tokenFee.feePerUnitGas);
+      const feeData = await createEvmFailoverProvider(route.chain).getFeeData();
+      const gasPrice = computeEffectiveGasPrice(feeData.gasPrice ?? 0n, feeData.maxFeePerGas ?? 0n);
+      const evmGasType = models.getEVMGasTypeForTransaction(networkName, false);
+      const originalGasDetails: TransactionGasDetails =
+        evmGasType === models.EVMGasType.Type2
+          ? {
+              evmGasType: models.EVMGasType.Type2,
+              gasEstimate: minGasLimit,
+              maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
+              maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
+            }
+          : {
+              evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
+              gasEstimate: minGasLimit,
+              gasPrice,
+            };
+      const feeTokenDetails: FeeTokenDetails = {
+        tokenAddress: cfg.wethAddress,
+        feePerUnitGas,
+      };
+
+      params.onProgress?.(32, `Estimating RelayAdapt cross-contract gas (Broadcaster #${bAttempt})…`);
+      const gasEst = await walletSdk.gasEstimateForUnprovenCrossContractCalls(
         models.TXIDVersion.V2_PoseidonMerkle,
         networkName,
         railgunWalletId,
@@ -750,61 +729,138 @@ export async function executeGaslessRailgunMayanExit(params: {
         [],
         [],
         plan.crossContractCalls,
-        broadcasterFeeRecipient,
-        false, // sendWithPublicWallet = false
-        gasPrice,
-        finalGasLimit,
-        (pct, status) => {
-          const scaled = Math.min(88, Math.round(40 + pct * 0.48));
-          params.onProgress?.(scaled, `Groth16 proof (${Math.round(pct)}%): ${status || "proving…"}`);
-        },
+        originalGasDetails,
+        feeTokenDetails,
+        false, // sendWithPublicWallet = false (gasless via Broadcaster)
+        minGasLimit,
       );
-    };
 
-    try {
-      await runProof(1);
-    } catch (proofErr) {
-      const msg = proofErr instanceof Error ? proofErr.message : String(proofErr);
-      if (/network error|timed out|failed to fetch|could not download/i.test(msg)) {
-        await runProof(2);
-      } else {
-        throw proofErr;
+      const finalGasLimit = gasEst.gasEstimate > minGasLimit ? gasEst.gasEstimate : minGasLimit;
+      const finalGasDetails: TransactionGasDetails =
+        evmGasType === models.EVMGasType.Type2
+          ? {
+              evmGasType: models.EVMGasType.Type2,
+              gasEstimate: finalGasLimit,
+              maxFeePerGas: feeData.maxFeePerGas ?? gasPrice,
+              maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 100_000_000n,
+            }
+          : {
+              evmGasType: evmGasType === models.EVMGasType.Type1 ? models.EVMGasType.Type1 : models.EVMGasType.Type0,
+              gasEstimate: finalGasLimit,
+              gasPrice,
+            };
+      const rawBroadcasterFee = walletSdk.calculateBroadcasterFeeERC20Amount(
+        feeTokenDetails,
+        finalGasDetails,
+      );
+      // Add 20% L2 fee buffer on Arbitrum so packaged fee always clears Broadcaster's 1.3x L2 multiplier & baseFee ticks.
+      const paddedFeeAmount =
+        route.chain === "arbitrum"
+          ? (rawBroadcasterFee.amount * 120n) / 100n
+          : (rawBroadcasterFee.amount * 110n) / 100n;
+      const remainingHeadroom = bal.spendableWethWei - grossUnshieldWei;
+      const effectiveFeeAmount =
+        paddedFeeAmount <= remainingHeadroom ? paddedFeeAmount : rawBroadcasterFee.amount;
+      assertBroadcasterSolvency(bal.spendableWethWei, grossUnshieldWei, effectiveFeeAmount);
+      finalBroadcasterFeeAmountWei = effectiveFeeAmount;
+
+      const broadcasterFeeRecipient = {
+        tokenAddress: rawBroadcasterFee.tokenAddress,
+        amount: effectiveFeeAmount,
+        recipientAddress: broadcaster.railgunAddress,
+      };
+
+      const runProof = async (attempt: number) => {
+        params.onProgress?.(
+          40,
+          attempt === 1
+            ? `Generating local Groth16 RelayAdapt proof (Broadcaster #${bAttempt})…`
+            : "Retrying Railgun artifact download & Groth16 proof…",
+        );
+        await walletSdk.generateCrossContractCallsProof(
+          models.TXIDVersion.V2_PoseidonMerkle,
+          networkName,
+          railgunWalletId,
+          vault.railgunEncryptionKey,
+          plan.unshieldERC20Amounts,
+          [],
+          [],
+          [],
+          plan.crossContractCalls,
+          broadcasterFeeRecipient,
+          false, // sendWithPublicWallet = false
+          gasPrice,
+          finalGasLimit,
+          (pct, status) => {
+            const scaled = Math.min(88, Math.round(40 + pct * 0.48));
+            params.onProgress?.(scaled, `Groth16 proof (${Math.round(pct)}%): ${status || "proving…"}`);
+          },
+        );
+      };
+
+      try {
+        await runProof(1);
+      } catch (proofErr) {
+        const msg = proofErr instanceof Error ? proofErr.message : String(proofErr);
+        if (/network error|timed out|failed to fetch|could not download/i.test(msg)) {
+          await runProof(2);
+        } else {
+          throw proofErr;
+        }
+      }
+
+      params.onProgress?.(90, "Populating proved RelayAdapt transaction…");
+      const populated = await walletSdk.populateProvedCrossContractCalls(
+        models.TXIDVersion.V2_PoseidonMerkle,
+        networkName,
+        railgunWalletId,
+        plan.unshieldERC20Amounts,
+        [],
+        [],
+        [],
+        plan.crossContractCalls,
+        broadcasterFeeRecipient,
+        false,
+        gasPrice,
+        finalGasDetails,
+      );
+
+      nullifiers = populated.nullifiers ?? [];
+      if (!populated.transaction.to || !populated.transaction.data) {
+        throw new Error("Railgun populateProvedCrossContractCalls returned empty transaction.");
+      }
+
+      params.onProgress?.(94, `Broadcasting anonymously via Waku Broadcaster #${bAttempt}…`);
+      try {
+        txHash = await broadcastProvedRelayAdaptTx({
+          chain: route.chain,
+          txidVersion: models.TXIDVersion.V2_PoseidonMerkle,
+          to: String(populated.transaction.to),
+          data: String(populated.transaction.data),
+          broadcasterRailgunAddress: broadcaster.railgunAddress,
+          broadcasterFeesID: broadcaster.tokenFee.feesID,
+          nullifiers,
+          overallBatchMinGasPrice: gasPrice,
+          preTransactionPOIsPerTxidLeafPerList: populated.preTransactionPOIsPerTxidLeafPerList ?? {},
+        });
+        lastBroadcasterErr = undefined;
+        break;
+      } catch (bcastErr) {
+        lastBroadcasterErr = bcastErr;
+        const bMsg = bcastErr instanceof Error ? bcastErr.message : String(bcastErr);
+        // Never retry if the note was already spent or transaction already sent!
+        if (/already spent|already been sent/i.test(bMsg)) {
+          throw bcastErr;
+        }
+        markBroadcasterFailed(broadcaster.railgunAddress);
+        if (bAttempt === maxBroadcasterAttempts) {
+          throw bcastErr;
+        }
       }
     }
-
-    params.onProgress?.(90, "Populating proved RelayAdapt transaction…");
-    const populated = await walletSdk.populateProvedCrossContractCalls(
-      models.TXIDVersion.V2_PoseidonMerkle,
-      networkName,
-      railgunWalletId,
-      plan.unshieldERC20Amounts,
-      [],
-      [],
-      [],
-      plan.crossContractCalls,
-      broadcasterFeeRecipient,
-      false,
-      gasPrice,
-      finalGasDetails,
-    );
-
-    nullifiers = populated.nullifiers ?? [];
-    if (!populated.transaction.to || !populated.transaction.data) {
-      throw new Error("Railgun populateProvedCrossContractCalls returned empty transaction.");
+    if (!txHash) {
+      throw lastBroadcasterErr ?? new Error("All Waku Broadcasters failed to accept transaction.");
     }
-
-    params.onProgress?.(94, "Broadcasting anonymously via Waku Broadcaster…");
-    txHash = await broadcastProvedRelayAdaptTx({
-      chain: route.chain,
-      txidVersion: models.TXIDVersion.V2_PoseidonMerkle,
-      to: String(populated.transaction.to),
-      data: String(populated.transaction.data),
-      broadcasterRailgunAddress: broadcaster.railgunAddress,
-      broadcasterFeesID: broadcaster.tokenFee.feesID,
-      nullifiers,
-      overallBatchMinGasPrice: gasPrice,
-      preTransactionPOIsPerTxidLeafPerList: populated.preTransactionPOIsPerTxidLeafPerList ?? {},
-    });
   } catch (err) {
     // CRITICAL: Never leave a chunk permanently stuck in "proving" if proving or broadcast failed!
     const parts: string[] = [];
@@ -853,7 +909,7 @@ export async function executeGaslessRailgunMayanExit(params: {
     txHash,
     nullifiers,
     plan,
-    broadcasterFeeWethWei: broadcasterFeeAmount.amount,
+    broadcasterFeeWethWei: finalBroadcasterFeeAmountWei,
     broadcasterRailgunAddress: broadcaster.railgunAddress,
     mayanStatus,
   };
