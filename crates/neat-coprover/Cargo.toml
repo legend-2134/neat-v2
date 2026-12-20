@@ -1,0 +1,44 @@
+[package]
+name = "neat-coprover"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Neat v2 3-party Rep3 mTLS co-prover daemon: oblivious Arbitrum/Ethereum Railgun V2_PoseidonMerkle shield scan, hard-coded PPOI compliance gate, 2D-tensor 16-level Merkle witness extraction, in-MPC BabyJubJub EdDSA signing, and Track A co-circom 01x02 Groth16 proving."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "neat-coprover"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+ark-serialize = "0.5"
+axum = { version = "0.8", features = ["json", "tokio", "http1", "query"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+rand_chacha = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = "0.13"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+zeroize = { version = "1.8", features = ["derive", "alloc"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
