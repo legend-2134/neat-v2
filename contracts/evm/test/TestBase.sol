@@ -37,6 +37,7 @@ abstract contract TestBase {
 
     // Verified Mainnet Addresses
     address internal constant RAILGUN_PROXY = 0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9;
+    address internal constant MAYAN_FORWARDER = 0x337685fdaB40D39bd02028545a4FfA7D287cC3E2;
     address internal constant MAYAN_SWIFT_V2 = 0x40fFE85A28DC9993541449464d7529a922142960;
 
     // Arbitrum One (42161)

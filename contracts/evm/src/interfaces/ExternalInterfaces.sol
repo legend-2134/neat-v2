@@ -162,3 +162,24 @@ interface IMayanSwiftV2 {
         view
         returns (Status status, uint64 amountIn, uint16 destChainId);
 }
+
+/// @notice Verified live MayanForwarder2 (`0x337685fdaB40D39bd02028545a4FfA7D287cC3E2` on Arbitrum One & Ethereum Mainnet).
+///         Emits `ForwardedERC20(token, amount, mayanProtocol, protocolData)` which Mayan's off-chain
+///         Explorer and SWIFT V2 solver network index to discover `OrderParams`.
+interface IMayanForwarder {
+    struct PermitParams {
+        uint256 value;
+        uint256 deadline;
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+    }
+
+    function forwardERC20(
+        address tokenIn,
+        uint256 amountIn,
+        PermitParams calldata permitParams,
+        address mayanProtocol,
+        bytes calldata protocolData
+    ) external payable;
+}

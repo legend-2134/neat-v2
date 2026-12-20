@@ -4,6 +4,7 @@ pragma solidity 0.8.24;
 import {
     IAggregatorV3,
     IERC20,
+    IMayanForwarder,
     IMayanSwiftV2,
     IRailgunSmartWallet,
     IUSDC
@@ -49,6 +50,7 @@ contract NeatExitRouter {
     // --- Immutables ---
     address public immutable USDC;
     address public immutable RAILGUN_PROXY;
+    address public immutable MAYAN_FORWARDER;
     address public immutable MAYAN_SWIFT;
     address public immutable SOL_USD_FEED;
     address public immutable SEQUENCER_UPTIME_FEED; // address(0) on Ethereum L1
@@ -124,14 +126,15 @@ contract NeatExitRouter {
     constructor(
         address usdc_,
         address railgunProxy_,
+        address mayanForwarder_,
         address mayanSwift_,
         address solUsdFeed_,
         address sequencerUptimeFeed_,
         uint256 solUsdHeartbeat_
     ) {
         if (
-            usdc_ == address(0) || railgunProxy_ == address(0) || mayanSwift_ == address(0)
-                || solUsdFeed_ == address(0)
+            usdc_ == address(0) || railgunProxy_ == address(0) || mayanForwarder_ == address(0)
+                || mayanSwift_ == address(0) || solUsdFeed_ == address(0)
         ) {
             revert ZeroAddress();
         }
@@ -142,6 +145,7 @@ contract NeatExitRouter {
 
         USDC = usdc_;
         RAILGUN_PROXY = railgunProxy_;
+        MAYAN_FORWARDER = mayanForwarder_;
         MAYAN_SWIFT = mayanSwift_;
         SOL_USD_FEED = solUsdFeed_;
         SEQUENCER_UPTIME_FEED = sequencerUptimeFeed_;
@@ -299,39 +303,53 @@ contract NeatExitRouter {
             abi.encode(p.salt, block.chainid, address(this), usdcForMayan, p.destSolanaWallet, p.exitRecoveryEOA)
         );
 
-        // 4. Approve exact amount and create Mayan SWIFT V2 order with ZERO Neat referrer fingerprint.
-        if (!IERC20(USDC).approve(MAYAN_SWIFT, usdcForMayan)) revert TokenApproveFailed();
+        // 4. Approve exact amount to MayanForwarder2 and forward into MayanSwift V2 with ZERO Neat referrer fingerprint.
+        //    Routing through MayanForwarder2 emits `ForwardedERC20(..., protocolData)` so Mayan's off-chain
+        //    Explorer and SWIFT V2 solver network index `OrderParams` immediately.
+        if (!IERC20(USDC).approve(MAYAN_FORWARDER, usdcForMayan)) revert TokenApproveFailed();
 
-        orderHash = IMayanSwiftV2(MAYAN_SWIFT).createOrderWithToken(
+        bytes memory swiftCalldata = abi.encodeCall(
+            IMayanSwiftV2.createOrderWithToken,
+            (
+                USDC,
+                usdcForMayan,
+                IMayanSwiftV2.OrderParams({
+                    payloadType: SWIFT_PAYLOAD_TYPE_DEFAULT,
+                    trader: bytes32(uint256(uint160(p.exitRecoveryEOA))),
+                    destAddr: p.destSolanaWallet,
+                    destChainId: SOLANA_WORMHOLE_CHAIN_ID,
+                    referrerAddr: bytes32(0),
+                    tokenOut: NATIVE_SOL_TOKEN_OUT,
+                    minAmountOut: minAmountOut1e8,
+                    gasDrop: p.gasDropSol,
+                    cancelFee: cancelFee,
+                    refundFee: refundFee,
+                    deadline: uint64(block.timestamp + p.auctionDuration),
+                    referrerBps: 0,
+                    auctionMode: SWIFT_AUCTION_MODE_ENGLISH,
+                    random: randomKey
+                }),
+                ""
+            )
+        );
+
+        IMayanForwarder(MAYAN_FORWARDER).forwardERC20(
             USDC,
             usdcForMayan,
-            IMayanSwiftV2.OrderParams({
-                payloadType: SWIFT_PAYLOAD_TYPE_DEFAULT,
-                trader: bytes32(uint256(uint160(p.exitRecoveryEOA))),
-                destAddr: p.destSolanaWallet,
-                destChainId: SOLANA_WORMHOLE_CHAIN_ID,
-                referrerAddr: bytes32(0),
-                tokenOut: NATIVE_SOL_TOKEN_OUT,
-                minAmountOut: minAmountOut1e8,
-                gasDrop: p.gasDropSol,
-                cancelFee: cancelFee,
-                refundFee: refundFee,
-                deadline: uint64(block.timestamp + p.auctionDuration),
-                referrerBps: 0,
-                auctionMode: SWIFT_AUCTION_MODE_ENGLISH,
-                random: randomKey
-            }),
-            ""
+            IMayanForwarder.PermitParams({value: 0, deadline: 0, v: 0, r: bytes32(0), s: bytes32(0)}),
+            MAYAN_SWIFT,
+            swiftCalldata
         );
 
         // 5. Hard zero-TVL-at-rest & zero-residual-allowance invariants.
         if (
             IERC20(USDC).balanceOf(address(this)) != 0 || address(this).balance != 0
-                || IERC20(USDC).allowance(address(this), MAYAN_SWIFT) != 0
+                || IERC20(USDC).allowance(address(this), MAYAN_FORWARDER) != 0
         ) {
             revert NonZeroResidualBalance();
         }
 
+        orderHash = randomKey;
         emit ExitOrderCreated(orderHash, usdcForMayan, keeperTip, minAmountOut1e8);
     }
 

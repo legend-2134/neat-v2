@@ -6,6 +6,7 @@ import {IERC20, IUSDC} from "../src/interfaces/ExternalInterfaces.sol";
 
 interface Vm {
     function envUint(string calldata) external view returns (uint256);
+    function envOr(string calldata, uint256) external view returns (uint256);
     function envAddress(string calldata) external view returns (address);
     function envBytes32(string calldata) external view returns (bytes32);
     function addr(uint256 privateKey) external pure returns (address);
@@ -31,6 +32,7 @@ contract TestMayanUsdcFill {
     // Verified Arbitrum One Mainnet addresses
     address internal constant ARB_USDC = 0xaf88d065e77c8cC2239327C5EDb3A432268e5831;
     address internal constant ARB_RAILGUN_PROXY = 0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9;
+    address internal constant ARB_MAYAN_FORWARDER = 0x337685fdaB40D39bd02028545a4FfA7D287cC3E2;
     address internal constant ARB_MAYAN_SWIFT_V2 = 0x40fFE85A28DC9993541449464d7529a922142960;
     address internal constant ARB_SOL_USD_FEED = 0x24ceA4b8ce57cdA5058b924B9B9987992450590c;
     address internal constant ARB_SEQUENCER_FEED = 0xFdB631F5EE196F0ed6FAa767959853A9F217697D;
@@ -48,8 +50,8 @@ contract TestMayanUsdcFill {
         address existingRouter = vm.envAddress("ROUTER_ADDR");
 
         address exitEoa = vm.addr(exitEoaPk);
-        uint256 usdcAmount = 10_000_000; // $10.00 USDC (6 decimals)
-        require(IERC20(ARB_USDC).balanceOf(exitEoa) >= usdcAmount, "exitEOA needs >= 10 USDC");
+        uint256 usdcAmount = vm.envOr("USDC_AMOUNT", uint256(10_000_000)); // default $10.00 USDC (6 decimals)
+        require(IERC20(ARB_USDC).balanceOf(exitEoa) >= usdcAmount, "exitEOA insufficient USDC");
 
         vm.startBroadcast(keeperPk);
 
@@ -57,6 +59,7 @@ contract TestMayanUsdcFill {
             ? new NeatExitRouter(
                 ARB_USDC,
                 ARB_RAILGUN_PROXY,
+                ARB_MAYAN_FORWARDER,
                 ARB_MAYAN_SWIFT_V2,
                 ARB_SOL_USD_FEED,
                 ARB_SEQUENCER_FEED,

@@ -6,6 +6,7 @@ import {NeatExitRouter} from "../src/NeatExitRouter.sol";
 import {
     IAggregatorV3,
     IERC20,
+    IMayanForwarder,
     IMayanSwiftV2,
     IRailgunSmartWallet,
     IUSDC
@@ -157,11 +158,34 @@ contract MockMayanSwiftV2 is IMayanSwiftV2 {
     }
 }
 
+contract MockMayanForwarder is IMayanForwarder {
+    event ForwardedERC20(address token, uint256 amount, address mayanProtocol, bytes protocolData);
+
+    function forwardERC20(
+        address tokenIn,
+        uint256 amountIn,
+        PermitParams calldata,
+        address mayanProtocol,
+        bytes calldata protocolData
+    ) external payable override {
+        require(MockEip3009USDC(tokenIn).transferFrom(msg.sender, address(this), amountIn), "fwd_pull");
+        require(MockEip3009USDC(tokenIn).approve(mayanProtocol, amountIn), "fwd_approve");
+        (bool ok, bytes memory ret) = mayanProtocol.call(protocolData);
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+        emit ForwardedERC20(tokenIn, amountIn, mayanProtocol, protocolData);
+    }
+}
+
 contract NeatExitRouterTest is TestBase {
     MockEip3009USDC internal mockUsdc;
     MockAggregator internal mockSolFeed;
     MockAggregator internal mockSeqFeed;
     MockRailgunTransact internal mockRailgun;
+    MockMayanForwarder internal mockForwarder;
     MockMayanSwiftV2 internal mockMayan;
     NeatExitRouter internal router;
 
@@ -174,6 +198,8 @@ contract NeatExitRouterTest is TestBase {
         0x1bd38e15a58374b542dc0500450f4b86a9304318873031523f6fb3a05ff10b99;
 
     bytes32 internal constant MAYAN_ORDER_CREATED_TOPIC0 = keccak256("OrderCreated(bytes32)");
+    bytes32 internal constant MAYAN_FORWARDED_ERC20_TOPIC0 =
+        keccak256("ForwardedERC20(address,uint256,address,bytes)");
 
     function setUp() public {
         vm.warp(1_797_810_000);
@@ -183,11 +209,13 @@ contract NeatExitRouterTest is TestBase {
         // Sequencer UP (0) since 2 hours ago
         mockSeqFeed = new MockAggregator(0, 0, block.timestamp - 7_200, block.timestamp - 7_200);
         mockRailgun = new MockRailgunTransact(mockUsdc);
+        mockForwarder = new MockMayanForwarder();
         mockMayan = new MockMayanSwiftV2();
 
         router = new NeatExitRouter(
             address(mockUsdc),
             address(mockRailgun),
+            address(mockForwarder),
             address(mockMayan),
             address(mockSolFeed),
             address(mockSeqFeed),
@@ -263,11 +291,12 @@ contract NeatExitRouterTest is TestBase {
         IRailgunSmartWallet.Transaction[] memory txs = _dummyRailgunTx(address(router), keccak256(abi.encode(p)));
 
         vm.prank(KEEPER);
-        bytes32 orderHash = router.executeFromRailgun(txs, p);
-        assertEq(orderHash, mockMayan.lastOrderHash(), "orderHash mismatch");
+        bytes32 orderRef = router.executeFromRailgun(txs, p);
+        assertTrue(orderRef != bytes32(0), "orderRef zero");
+        assertTrue(mockMayan.lastOrderHash() != bytes32(0), "mayan orderHash zero");
 
         assertEq(mockUsdc.balanceOf(address(router)), 0, "router must hold 0 USDC");
-        assertEq(mockUsdc.allowance(address(router), address(mockMayan)), 0, "allowance must be 0");
+        assertEq(mockUsdc.allowance(address(router), address(mockForwarder)), 0, "forwarder allowance must be 0");
         assertEq(mockUsdc.balanceOf(KEEPER), 100_000, "keeper tip mismatch");
         assertEq(mockUsdc.balanceOf(address(mockMayan)), 99_900_000, "mayan amount mismatch");
 
@@ -399,11 +428,13 @@ contract NeatExitRouterTest is TestBase {
 
         // 3. Valid Mode B execution
         vm.prank(KEEPER);
-        bytes32 orderHash = router.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
-        assertEq(orderHash, mockMayan.lastOrderHash(), "mode B orderHash mismatch");
+        bytes32 orderRef = router.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
+        assertTrue(orderRef != bytes32(0), "mode B orderRef zero");
+        assertTrue(mockMayan.lastOrderHash() != bytes32(0), "mode B mayan orderHash zero");
         assertEq(exitEoa.balance, 0, "exitEOA still 0 ETH");
         assertEq(mockUsdc.balanceOf(exitEoa), 0, "exitEOA USDC must be 0");
         assertEq(mockUsdc.balanceOf(address(router)), 0, "router USDC must be 0");
+        assertEq(mockUsdc.allowance(address(router), address(mockForwarder)), 0, "forwarder allowance must be 0");
 
         // 4. Replay with same nonce -> AuthNonceAlreadyUsed
         mockUsdc.mint(exitEoa, usdcAmount);
@@ -420,12 +451,13 @@ contract NeatExitRouterTest is TestBase {
 
     // --- Live Dual-Chain Fork Tests ---
 
-    /// @notice Live Arbitrum One Fork: 0-ETH exitEOA -> real USDC EIP-3009 -> Chainlink SOL/USD + Sequencer -> real MayanSwift V2 `createOrderWithToken`.
+    /// @notice Live Arbitrum One Fork: 0-ETH exitEOA -> real USDC EIP-3009 -> Chainlink SOL/USD + Sequencer -> MayanForwarder2 -> MayanSwift V2.
     function testForkArbitrum_ModeB_LiveUsdcAndMayanSwiftV2() public {
         vm.createSelectFork("https://arb1.arbitrum.io/rpc");
+        assertTrue(MAYAN_FORWARDER.code.length > 0, "arb MayanForwarder2 must have code");
 
         NeatExitRouter liveRouter = new NeatExitRouter(
-            ARB_USDC, RAILGUN_PROXY, MAYAN_SWIFT_V2, ARB_SOL_USD_FEED, ARB_SEQUENCER_FEED, 86_400
+            ARB_USDC, RAILGUN_PROXY, MAYAN_FORWARDER, MAYAN_SWIFT_V2, ARB_SOL_USD_FEED, ARB_SEQUENCER_FEED, 86_400
         );
 
         address exitEoa = vm.addr(EXIT_EOA_PK);
@@ -442,44 +474,48 @@ contract NeatExitRouterTest is TestBase {
         uint256 keeperBalBefore = IERC20(ARB_USDC).balanceOf(KEEPER);
         vm.recordLogs();
         vm.prank(KEEPER);
-        bytes32 orderHash = liveRouter.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
+        bytes32 orderRef = liveRouter.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        assertTrue(orderHash != bytes32(0), "arb orderHash zero");
+        assertTrue(orderRef != bytes32(0), "arb orderRef zero");
         assertEq(exitEoa.balance, 0, "arb exitEOA must remain 0 ETH");
         assertEq(IERC20(ARB_USDC).balanceOf(exitEoa), 0, "arb exitEOA USDC must be 0");
         assertEq(IERC20(ARB_USDC).balanceOf(address(liveRouter)), 0, "arb router USDC must be 0");
-        assertEq(IERC20(ARB_USDC).allowance(address(liveRouter), MAYAN_SWIFT_V2), 0, "arb allowance must be 0");
+        assertEq(IERC20(ARB_USDC).allowance(address(liveRouter), MAYAN_FORWARDER), 0, "arb forwarder allowance must be 0");
         assertEq(IERC20(ARB_USDC).balanceOf(KEEPER) - keeperBalBefore, 100_000, "arb keeper tip mismatch");
 
-        // Verify live MayanSwift V2 on-chain order state & emitted OrderCreated(orderHash)
-        (IMayanSwiftV2.Status st, uint64 amtIn, uint16 destChain) = IMayanSwiftV2(MAYAN_SWIFT_V2).orders(orderHash);
-        assertEq(uint256(st), uint256(IMayanSwiftV2.Status.CREATED), "arb Mayan order not CREATED");
-        assertEq(uint256(amtIn), 99_900_000, "arb Mayan order amountIn mismatch");
-        assertEq(uint256(destChain), 1, "arb Mayan order destChainId must be Solana (1)");
-
-        bool sawOrderCreated = false;
+        bool sawForwarded = false;
+        bytes32 orderHash = bytes32(0);
         for (uint256 i = 0; i < logs.length; i++) {
+            if (
+                logs[i].emitter == MAYAN_FORWARDER && logs[i].topics.length > 0
+                    && logs[i].topics[0] == MAYAN_FORWARDED_ERC20_TOPIC0
+            ) {
+                sawForwarded = true;
+            }
             if (
                 logs[i].emitter == MAYAN_SWIFT_V2 && logs[i].topics.length > 0
                     && logs[i].topics[0] == MAYAN_ORDER_CREATED_TOPIC0
             ) {
-                bytes32 emittedKey = abi.decode(logs[i].data, (bytes32));
-                if (emittedKey == orderHash) {
-                    sawOrderCreated = true;
-                    break;
-                }
+                orderHash = abi.decode(logs[i].data, (bytes32));
             }
         }
-        assertTrue(sawOrderCreated, "live Arbitrum MayanSwift V2 OrderCreated event not found");
+        assertTrue(sawForwarded, "live Arbitrum MayanForwarder2 ForwardedERC20 event not emitted");
+        assertTrue(orderHash != bytes32(0), "live Arbitrum MayanSwift V2 OrderCreated event not emitted");
+
+        (IMayanSwiftV2.Status st, uint64 amtIn, uint16 destChain) = IMayanSwiftV2(MAYAN_SWIFT_V2).orders(orderHash);
+        assertEq(uint256(st), uint256(IMayanSwiftV2.Status.CREATED), "arb Mayan order not CREATED");
+        assertEq(uint256(amtIn), 99_900_000, "arb Mayan order amountIn mismatch");
+        assertEq(uint256(destChain), 1, "arb Mayan order destChainId must be Solana (1)");
     }
 
-    /// @notice Live Ethereum Mainnet Fork: 0-ETH exitEOA -> real USDC EIP-3009 -> Chainlink SOL/USD (L1, sequencer=0x0) -> real MayanSwift V2 `createOrderWithToken`.
+    /// @notice Live Ethereum Mainnet Fork: 0-ETH exitEOA -> real USDC EIP-3009 -> Chainlink SOL/USD (L1) -> MayanForwarder2 -> MayanSwift V2.
     function testForkEthereum_ModeB_LiveUsdcAndMayanSwiftV2() public {
         vm.createSelectFork("https://ethereum-rpc.publicnode.com");
+        assertTrue(MAYAN_FORWARDER.code.length > 0, "eth MayanForwarder2 must have code");
 
         NeatExitRouter liveRouter = new NeatExitRouter(
-            ETH_USDC, RAILGUN_PROXY, MAYAN_SWIFT_V2, ETH_SOL_USD_FEED, address(0), 86_400
+            ETH_USDC, RAILGUN_PROXY, MAYAN_FORWARDER, MAYAN_SWIFT_V2, ETH_SOL_USD_FEED, address(0), 86_400
         );
 
         address exitEoa = vm.addr(EXIT_EOA_PK);
@@ -497,35 +533,39 @@ contract NeatExitRouterTest is TestBase {
         uint256 keeperBalBefore = IERC20(ETH_USDC).balanceOf(KEEPER);
         vm.recordLogs();
         vm.prank(KEEPER);
-        bytes32 orderHash = liveRouter.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
+        bytes32 orderRef = liveRouter.executeWithAuth(exitEoa, usdcAmount, p, auth, sig);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        assertTrue(orderHash != bytes32(0), "eth orderHash zero");
+        assertTrue(orderRef != bytes32(0), "eth orderRef zero");
         assertEq(exitEoa.balance, 0, "eth exitEOA must remain 0 ETH");
         assertEq(IERC20(ETH_USDC).balanceOf(exitEoa), 0, "eth exitEOA USDC must be 0");
         assertEq(IERC20(ETH_USDC).balanceOf(address(liveRouter)), 0, "eth router USDC must be 0");
-        assertEq(IERC20(ETH_USDC).allowance(address(liveRouter), MAYAN_SWIFT_V2), 0, "eth allowance must be 0");
+        assertEq(IERC20(ETH_USDC).allowance(address(liveRouter), MAYAN_FORWARDER), 0, "eth forwarder allowance must be 0");
         assertEq(IERC20(ETH_USDC).balanceOf(KEEPER) - keeperBalBefore, 1_000_000, "eth keeper tip mismatch");
+
+        bool sawForwarded = false;
+        bytes32 orderHash = bytes32(0);
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (
+                logs[i].emitter == MAYAN_FORWARDER && logs[i].topics.length > 0
+                    && logs[i].topics[0] == MAYAN_FORWARDED_ERC20_TOPIC0
+            ) {
+                sawForwarded = true;
+            }
+            if (
+                logs[i].emitter == MAYAN_SWIFT_V2 && logs[i].topics.length > 0
+                    && logs[i].topics[0] == MAYAN_ORDER_CREATED_TOPIC0
+            ) {
+                orderHash = abi.decode(logs[i].data, (bytes32));
+            }
+        }
+        assertTrue(sawForwarded, "live Ethereum MayanForwarder2 ForwardedERC20 event not emitted");
+        assertTrue(orderHash != bytes32(0), "live Ethereum MayanSwift V2 OrderCreated event not emitted");
 
         (IMayanSwiftV2.Status st, uint64 amtIn, uint16 destChain) = IMayanSwiftV2(MAYAN_SWIFT_V2).orders(orderHash);
         assertEq(uint256(st), uint256(IMayanSwiftV2.Status.CREATED), "eth Mayan order not CREATED");
         assertEq(uint256(amtIn), 499_000_000, "eth Mayan order amountIn mismatch");
         assertEq(uint256(destChain), 1, "eth Mayan order destChainId must be Solana (1)");
-
-        bool sawOrderCreated = false;
-        for (uint256 i = 0; i < logs.length; i++) {
-            if (
-                logs[i].emitter == MAYAN_SWIFT_V2 && logs[i].topics.length > 0
-                    && logs[i].topics[0] == MAYAN_ORDER_CREATED_TOPIC0
-            ) {
-                bytes32 emittedKey = abi.decode(logs[i].data, (bytes32));
-                if (emittedKey == orderHash) {
-                    sawOrderCreated = true;
-                    break;
-                }
-            }
-        }
-        assertTrue(sawOrderCreated, "live Ethereum MayanSwift V2 OrderCreated event not found");
     }
 
     // --- Canonical Cross-Language Vector Export for `crates/neat-rofl` ---
@@ -538,6 +578,7 @@ contract NeatExitRouterTest is TestBase {
         NeatExitRouter arbRouter = new NeatExitRouter(
             address(mockUsdc),
             address(mockRailgun),
+            address(mockForwarder),
             address(mockMayan),
             address(mockSolFeed),
             address(mockSeqFeed),
