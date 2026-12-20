@@ -80,12 +80,19 @@ export const RAILGUN_PPOI_NODE_URLS: readonly string[] = [
   "https://ppoi.fdi.network",
 ];
 
-/** Relay Protocol API (primary Leg 1 bridge: SOL -> Arbitrum / Ethereum ETH). */
-export const RELAY_API_BASE = "https://api.relay.link";
-export const RELAY_SOLANA_CHAIN_ID = 792703809;
-export const RELAY_SOLANA_NATIVE = "11111111111111111111111111111111";
+/** Keyless LI.FI aggregator API (parallel Leg 1 bridge raced against deBridge DLN). */
+export const LIFI_API_BASE = "https://li.quest/v1";
+export const LIFI_SOLANA_CHAIN = "SOL";
+export const LIFI_SOLANA_NATIVE = "11111111111111111111111111111111";
+/** All Mayan bridge keys on LI.FI — denied so Leg 1 stays strictly disjoint from Leg 2 Mayan SWIFT. */
+export const LIFI_DENY_MAYAN_BRIDGES: readonly string[] = [
+  "mayan",
+  "mayanWH",
+  "mayanMCTP",
+  "mayanFastMCTP",
+];
 
-/** deBridge DLN chain IDs and native token placeholders (automatic Leg 1 fallback). */
+/** deBridge DLN chain IDs and native token placeholders (raced in parallel with LI.FI). */
 export const DEBRIDGE_API_BASE = "https://dln.debridge.finance/v1.0";
 export const DEBRIDGE_SOLANA_CHAIN_ID = 7565164;
 export const DEBRIDGE_SOLANA_NATIVE = "11111111111111111111111111111111";

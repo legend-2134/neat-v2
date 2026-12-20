@@ -42,10 +42,11 @@ import {
 } from "../railgun/exit";
 import {
   buildDebridgeUrl,
+  buildLifiQuoteUrl,
   buildRelayAdaptMayanExitCalldata,
-  buildRelayQuoteBody,
   computeRailgunMiddle,
   estimateZkMultiLegQuote,
+  fetchLifiLeg1,
   sampleZkResidualPct,
   selectBestLeg1Quote,
 } from "../lib/zkRoute";
@@ -139,53 +140,109 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     expect(() => computeRailgunMiddle("ethereum", 8_000_000_000_000_000n, 10)).toThrow(/Broadcaster gas floor/);
   });
 
-  it("uses Relay Protocol as primary Leg 1 bridge, auto-falls back to deBridge on failure, and picks higher net ETH on Ethereum", async () => {
+  it("races keyless LI.FI vs deBridge in parallel (1 SOL -> LI.FI, 10+ SOL -> deBridge) and strictly enforces denyBridges=mayan", async () => {
     const ks = deriveRouteKeyset(TEST_MNEMONIC, 1);
-    const body = buildRelayQuoteBody({
+    const lifiUrl = buildLifiQuoteUrl({
       chain: "arbitrum",
       srcLamports: 1_000_000_000n,
-      userSolAddress: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j",
-      recipientEvmAddress: ks.entryWallet.address,
+      fromSolAddress: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j",
+      toEvmAddress: ks.entryWallet.address,
     });
-    expect(body.originChainId).toBe(792703809);
-    expect(body.destinationChainId).toBe(42161);
-    expect(body.originCurrency).toBe("11111111111111111111111111111111");
-    expect(body.destinationCurrency).toBe("0x0000000000000000000000000000000000000000");
-    expect(body.recipient).toBe(ks.entryWallet.address);
-    expect(body.tradeType).toBe("EXACT_INPUT");
+    expect(lifiUrl).toContain("https://li.quest/v1/quote?");
+    expect(lifiUrl).toContain("fromChain=SOL");
+    expect(lifiUrl).toContain("toChain=42161");
+    expect(lifiUrl).toContain("fromToken=11111111111111111111111111111111");
+    expect(lifiUrl).toContain("toToken=0x0000000000000000000000000000000000000000");
+    expect(lifiUrl).toContain(`toAddress=${ks.entryWallet.address}`);
+    expect(lifiUrl).toContain("denyBridges=mayan");
+    expect(lifiUrl).toContain("denyBridges=mayanFastMCTP");
 
-    // 1. Arbitrum primary -> Relay wins without calling deBridge
-    let debridgeCalled = false;
-    const arbPick = await selectBestLeg1Quote({
+    // Client-side disjointness guard rejects any Mayan tool even if LI.FI ever returned one
+    await expect(
+      fetchLifiLeg1(
+        { chain: "arbitrum", srcLamports: 1_000_000_000n },
+        (async () =>
+          new Response(
+            JSON.stringify({
+              tool: "mayanFastMCTP",
+              toolDetails: { name: "CCTPv2 + Mayan" },
+              estimate: { toAmount: "38200000000000000" },
+            }),
+            { status: 200 },
+          )) as unknown as typeof fetch,
+      ),
+    ).rejects.toThrow(/Disjointness guard rejected/);
+
+    // 1. 1 SOL (< $450): LI.FI avoids deBridge's flat Solana operating expense -> LI.FI wins!
+    const smallPick = await selectBestLeg1Quote({
       mode: "quote",
       chain: "arbitrum",
       srcLamports: 1_000_000_000n,
-      fetchRelayImpl: async () => ({
-        bridge: "relay",
+      fetchLifiImpl: async () => ({
+        bridge: "lifi",
+        bridgeToolName: "Relay",
         chain: "arbitrum",
         srcLamportsIn: 1_000_000_000n,
         srcOperatingExpenseLamports: 0n,
-        srcUsdValue: 60.08,
-        dstEthOutWei: 38_313_000_000_000_000n,
-        dstUsdValue: 59.91,
+        srcUsdValue: 60.1,
+        dstEthOutWei: 38_220_000_000_000_000n,
+        dstUsdValue: 59.8,
         recommendedSlippageBps: 50,
-        etaSeconds: 1,
+        etaSeconds: 15,
       }),
-      fetchDebridgeImpl: async () => {
-        debridgeCalled = true;
-        throw new Error("should not be called");
-      },
+      fetchDebridgeImpl: async () => ({
+        bridge: "debridge",
+        chain: "arbitrum",
+        srcLamportsIn: 1_015_000_000n, // +0.015 SOL flat operating expense
+        srcOperatingExpenseLamports: 15_000_000n,
+        srcUsdValue: 61.0,
+        dstEthOutWei: 38_100_000_000_000_000n,
+        dstUsdValue: 59.6,
+        recommendedSlippageBps: 50,
+        etaSeconds: 9,
+      }),
     });
-    expect(arbPick.bridge).toBe("relay");
-    expect(debridgeCalled).toBe(false);
+    expect(smallPick.bridge).toBe("lifi");
+    expect(smallPick.bridgeToolName).toBe("Relay");
 
-    // 2. Relay error -> automatic fallback to deBridge DLN
+    // 2. 10+ SOL ($600+): deBridge's 0.04% beats LI.FI's 0.25% fixed fee -> deBridge wins!
+    const largePick = await selectBestLeg1Quote({
+      mode: "quote",
+      chain: "arbitrum",
+      srcLamports: 10_000_000_000n,
+      fetchLifiImpl: async () => ({
+        bridge: "lifi",
+        bridgeToolName: "Relay",
+        chain: "arbitrum",
+        srcLamportsIn: 10_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 601,
+        dstEthOutWei: 381_500_000_000_000_000n,
+        dstUsdValue: 597,
+        recommendedSlippageBps: 50,
+        etaSeconds: 2,
+      }),
+      fetchDebridgeImpl: async () => ({
+        bridge: "debridge",
+        chain: "arbitrum",
+        srcLamportsIn: 10_015_000_000n,
+        srcOperatingExpenseLamports: 15_000_000n,
+        srcUsdValue: 601.9,
+        dstEthOutWei: 383_200_000_000_000_000n,
+        dstUsdValue: 600,
+        recommendedSlippageBps: 50,
+        etaSeconds: 9,
+      }),
+    });
+    expect(largePick.bridge).toBe("debridge");
+
+    // 3. Automatic resilience: if LI.FI errors, deBridge wins cleanly
     const fallbackPick = await selectBestLeg1Quote({
       mode: "quote",
       chain: "arbitrum",
       srcLamports: 1_000_000_000n,
-      fetchRelayImpl: async () => {
-        throw new Error("Relay 503");
+      fetchLifiImpl: async () => {
+        throw new Error("LI.FI 503");
       },
       fetchDebridgeImpl: async () => ({
         bridge: "debridge",
@@ -200,36 +257,6 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
       }),
     });
     expect(fallbackPick.bridge).toBe("debridge");
-
-    // 3. Large Ethereum transfer where deBridge quotes strictly higher net ETH per SOL -> picks deBridge
-    const ethPickDebridge = await selectBestLeg1Quote({
-      mode: "quote",
-      chain: "ethereum",
-      srcLamports: 100_000_000_000n,
-      fetchRelayImpl: async () => ({
-        bridge: "relay",
-        chain: "ethereum",
-        srcLamportsIn: 100_000_000_000n,
-        srcOperatingExpenseLamports: 0n,
-        srcUsdValue: 6_000,
-        dstEthOutWei: 3_810_000_000_000_000_000n,
-        dstUsdValue: 5_950,
-        recommendedSlippageBps: 50,
-        etaSeconds: 4,
-      }),
-      fetchDebridgeImpl: async () => ({
-        bridge: "debridge",
-        chain: "ethereum",
-        srcLamportsIn: 100_010_000_000n,
-        srcOperatingExpenseLamports: 10_000_000n,
-        srcUsdValue: 6_000.6,
-        dstEthOutWei: 3_840_000_000_000_000_000n,
-        dstUsdValue: 5_995,
-        recommendedSlippageBps: 50,
-        etaSeconds: 15,
-      }),
-    });
-    expect(ethPickDebridge.bridge).toBe("debridge");
   });
 
   it("samples CSPRNG residual holds strictly within [3%, 12%] and recommends Ethereum at >= $5,000", () => {

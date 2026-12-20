@@ -7,7 +7,7 @@
 
 import { formatEther } from "ethers";
 import type { Quote as MayanQuote } from "@mayanfinance/swap-sdk";
-import { base58Encode } from "../base58";
+import { base58Encode, base64ToBytes } from "../base58";
 import { signAndSend, type StdAccount, type StdWallet } from "../wallet";
 import {
   BPS_DENOM,
@@ -15,14 +15,15 @@ import {
   DEBRIDGE_SOLANA_CHAIN_ID,
   DEBRIDGE_SOLANA_NATIVE,
   EVM_NATIVE_TOKEN,
+  LIFI_API_BASE,
+  LIFI_DENY_MAYAN_BRIDGES,
+  LIFI_SOLANA_CHAIN,
+  LIFI_SOLANA_NATIVE,
   MAYAN_SOLANA_NATIVE,
   PPOI_MIN_STANDBY_SECS,
   RAILGUN_SHIELD_FEE_BPS,
   RAILGUN_TOTAL_FEE_BPS,
   RAILGUN_UNSHIELD_FEE_BPS,
-  RELAY_API_BASE,
-  RELAY_SOLANA_CHAIN_ID,
-  RELAY_SOLANA_NATIVE,
   RESIDUAL_MAX_PCT,
   RESIDUAL_MIN_PCT,
   ZK_CHAINS,
@@ -120,22 +121,12 @@ export function hexToUint8Array(hex: string): Uint8Array {
   return out;
 }
 
-export type Leg1BridgeProvider = "relay" | "debridge";
-
-export interface RelaySolanaInstruction {
-  keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
-  programId: string;
-  data: string;
-}
-
-export interface RelaySolanaStepData {
-  instructions?: RelaySolanaInstruction[];
-  addressLookupTableAddresses?: string[];
-  serializedTransaction?: string;
-}
+export type Leg1BridgeProvider = "lifi" | "debridge";
 
 export interface DebridgeQuoteResult {
   bridge?: Leg1BridgeProvider;
+  /** Human-readable underlying bridge label when routed via LI.FI (e.g. "Relay", "NearIntents", "Across"). */
+  bridgeToolName?: string;
   chain: ZkChainKey;
   srcLamportsIn: bigint;
   srcOperatingExpenseLamports: bigint;
@@ -146,9 +137,8 @@ export interface DebridgeQuoteResult {
   etaSeconds: number;
   orderId?: string;
   txDataHex?: string;
-  relayRequestId?: string;
-  relayCheckEndpoint?: string;
-  relayStepData?: RelaySolanaStepData;
+  /** Base64-encoded Solana transaction returned by LI.FI (`transactionRequest.data`). */
+  lifiTxBase64?: string;
 }
 
 export type Leg1QuoteResult = DebridgeQuoteResult;
@@ -307,120 +297,118 @@ interface RawDebridgeResponse {
   errorId?: string;
 }
 
-/** Default non-sensitive preview addresses used strictly for read-only Relay quote estimation before wallet connect. */
-const RELAY_PREVIEW_SOL_USER = "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j";
-const RELAY_PREVIEW_EVM_RECIPIENT = "0x1111111111111111111111111111111111111111";
+/** Default non-sensitive preview addresses used strictly for read-only LI.FI quote estimation before wallet connect. */
+const LIFI_PREVIEW_SOL_ADDRESS = "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j";
+const LIFI_PREVIEW_EVM_ADDRESS = "0x1111111111111111111111111111111111111111";
 
-interface RawRelayQuoteResponse {
-  requestId?: string;
-  steps?: {
-    id?: string;
-    kind?: string;
-    requestId?: string;
-    items?: {
-      status?: string;
-      data?: RelaySolanaStepData;
-      check?: { endpoint?: string; method?: string };
-    }[];
-  }[];
-  fees?: {
-    relayer?: { amount?: string; amountUsd?: string };
-    gas?: { amount?: string; amountUsd?: string };
+interface RawLifiQuoteResponse {
+  tool?: string;
+  toolDetails?: { key?: string; name?: string };
+  action?: { fromAmount?: string };
+  estimate?: {
+    fromAmount?: string;
+    fromAmountUSD?: string;
+    toAmount?: string;
+    toAmountMin?: string;
+    toAmountUSD?: string;
+    executionDuration?: number;
   };
-  details?: {
-    currencyIn?: { amount?: string; amountUsd?: string };
-    currencyOut?: { amount?: string; minimumAmount?: string; amountUsd?: string };
-    timeEstimate?: number;
+  transactionRequest?: {
+    data?: string;
   };
   message?: string;
-  errorCode?: string;
 }
 
-export interface FetchRelayLeg1Params {
+export interface FetchLifiLeg1Params {
   chain: ZkChainKey;
   srcLamports: bigint;
-  userSolAddress?: string;
-  recipientEvmAddress?: string;
-}
-
-/** Builds the Relay Protocol POST body for Solana SOL -> Arbitrum/Ethereum native ETH. */
-export function buildRelayQuoteBody(params: FetchRelayLeg1Params) {
-  const cfg = ZK_CHAINS[params.chain];
-  return {
-    user: params.userSolAddress || RELAY_PREVIEW_SOL_USER,
-    recipient: params.recipientEvmAddress || RELAY_PREVIEW_EVM_RECIPIENT,
-    originChainId: RELAY_SOLANA_CHAIN_ID,
-    destinationChainId: cfg.chainId,
-    originCurrency: RELAY_SOLANA_NATIVE,
-    destinationCurrency: EVM_NATIVE_TOKEN,
-    amount: params.srcLamports.toString(),
-    tradeType: "EXACT_INPUT" as const,
-  };
+  fromSolAddress?: string;
+  toEvmAddress?: string;
 }
 
 /**
- * Primary Leg 1 bridge: Relay Protocol (`POST https://api.relay.link/quote/v2`, no API key required).
- * Returns exact native ETH output + Solana deposit instructions + `/intents/status/v3` check endpoint.
+ * Builds the keyless LI.FI quote URL (`GET https://li.quest/v1/quote`) with strict
+ * `denyBridges=mayan` (plus all LI.FI Mayan variants) so Leg 1 stays strictly disjoint
+ * from Leg 2 Mayan SWIFT.
  */
-export async function fetchRelayLeg1(
-  params: FetchRelayLeg1Params,
+export function buildLifiQuoteUrl(params: FetchLifiLeg1Params): string {
+  const cfg = ZK_CHAINS[params.chain];
+  const qs = new URLSearchParams({
+    fromChain: LIFI_SOLANA_CHAIN,
+    toChain: String(cfg.chainId),
+    fromToken: LIFI_SOLANA_NATIVE,
+    toToken: EVM_NATIVE_TOKEN,
+    fromAmount: params.srcLamports.toString(),
+    fromAddress: params.fromSolAddress || LIFI_PREVIEW_SOL_ADDRESS,
+    toAddress: params.toEvmAddress || LIFI_PREVIEW_EVM_ADDRESS,
+  });
+  for (const denied of LIFI_DENY_MAYAN_BRIDGES) {
+    qs.append("denyBridges", denied);
+  }
+  return `${LIFI_API_BASE}/quote?${qs.toString()}`;
+}
+
+/**
+ * Keyless LI.FI Leg 1 quote (`GET https://li.quest/v1/quote`, zero API keys, zero backend).
+ * Hard-rejects any response whose selected tool is Mayan to preserve Leg 1 / Leg 2 bridge disjointness.
+ */
+export async function fetchLifiLeg1(
+  params: FetchLifiLeg1Params,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Leg1QuoteResult> {
-  const body = buildRelayQuoteBody(params);
-  const resp = await fetchImpl(`${RELAY_API_BASE}/quote/v2`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = (await resp.json().catch(() => ({}))) as RawRelayQuoteResponse;
-  const outAmt = data.details?.currencyOut?.amount;
+  const url = buildLifiQuoteUrl(params);
+  const resp = await fetchImpl(url, { method: "GET" });
+  const data = (await resp.json().catch(() => ({}))) as RawLifiQuoteResponse;
+  const outAmt = data.estimate?.toAmount;
   if (!resp.ok || !outAmt) {
-    throw new Error(data.message || data.errorCode || `Relay Protocol HTTP ${resp.status}`);
+    throw new Error(data.message || `LI.FI HTTP ${resp.status}`);
   }
-  const depositStep = data.steps?.find((s) => s.kind === "transaction") ?? data.steps?.[0];
-  const firstItem = depositStep?.items?.[0];
-  const relayRequestId = data.requestId || depositStep?.requestId;
-  const relayCheckEndpoint = firstItem?.check?.endpoint || (relayRequestId ? `/intents/status/v3?requestId=${encodeURIComponent(relayRequestId)}` : undefined);
+  const toolKey = String(data.tool ?? "");
+  const toolName = String(data.toolDetails?.name ?? toolKey);
+  if (/mayan/i.test(toolKey) || /mayan/i.test(toolName)) {
+    throw new Error(`Disjointness guard rejected LI.FI Mayan bridge "${toolName || toolKey}" on Leg 1.`);
+  }
 
   return {
-    bridge: "relay",
+    bridge: "lifi",
+    bridgeToolName: toolName || "Disjoint",
     chain: params.chain,
-    srcLamportsIn: BigInt(data.details?.currencyIn?.amount ?? params.srcLamports.toString()),
+    srcLamportsIn: BigInt(data.action?.fromAmount ?? data.estimate?.fromAmount ?? params.srcLamports.toString()),
     srcOperatingExpenseLamports: 0n,
-    srcUsdValue: Number(data.details?.currencyIn?.amountUsd ?? 0),
+    srcUsdValue: Number(data.estimate?.fromAmountUSD ?? 0),
     dstEthOutWei: BigInt(outAmt),
-    dstUsdValue: Number(data.details?.currencyOut?.amountUsd ?? 0),
+    dstUsdValue: Number(data.estimate?.toAmountUSD ?? 0),
     recommendedSlippageBps: 50,
-    etaSeconds: Math.max(1, Number(data.details?.timeEstimate ?? 3)),
-    relayRequestId,
-    relayCheckEndpoint,
-    relayStepData: firstItem?.data,
+    etaSeconds: Math.max(1, Math.round(Number(data.estimate?.executionDuration ?? 20))),
+    lifiTxBase64: data.transactionRequest?.data,
   };
 }
 
-/** Polls Relay Protocol intent execution status (`GET https://api.relay.link/intents/status/v3?requestId=...`). */
-export async function fetchRelayIntentStatus(
-  requestId: string,
-  checkEndpoint?: string,
+/** Polls keyless LI.FI cross-chain transfer status (`GET https://li.quest/v1/status?txHash=...`). */
+export async function fetchLifiStatus(
+  txHash: string,
+  chain: ZkChainKey,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ status: string; fulfilled: boolean }> {
-  const path =
-    checkEndpoint && checkEndpoint.startsWith("/")
-      ? checkEndpoint
-      : `/intents/status/v3?requestId=${encodeURIComponent(requestId)}`;
-  const resp = await fetchImpl(`${RELAY_API_BASE}${path}`, { method: "GET" });
-  if (!resp.ok) throw new Error(`Relay status HTTP ${resp.status}`);
-  const data = (await resp.json()) as { status?: string };
-  const status = String(data.status ?? "pending").toLowerCase();
-  const fulfilled = status === "success" || status === "completed";
+  const cfg = ZK_CHAINS[chain];
+  const qs = new URLSearchParams({
+    txHash,
+    fromChain: LIFI_SOLANA_CHAIN,
+    toChain: String(cfg.chainId),
+  });
+  const resp = await fetchImpl(`${LIFI_API_BASE}/status?${qs.toString()}`, { method: "GET" });
+  if (!resp.ok) throw new Error(`LI.FI status HTTP ${resp.status}`);
+  const data = (await resp.json()) as { status?: string; substatus?: string };
+  const status = String(data.status ?? "PENDING").toUpperCase();
+  const fulfilled = status === "DONE";
   return { status, fulfilled };
 }
 
 /**
- * Selects the optimal Leg 1 quote:
- *   - Primary: Relay Protocol (lowest fees on Arbitrum & small/mid transfers, ~1-4s ETA, zero op surcharge).
- *   - Automatic fallback to deBridge DLN if Relay is unavailable OR if deBridge yields strictly more
- *     net ETH per SOL spent on Ethereum Mainnet transfers.
+ * Parallel keyless Leg 1 auto-router:
+ * Queries LI.FI (`denyBridges=mayan,...`) and deBridge DLN concurrently via `Promise.allSettled`
+ * and automatically picks whichever returns the higher net ETH output per SOL spent
+ * (accounting for deBridge's prepended Solana operating expense).
  */
 export async function selectBestLeg1Quote(params: {
   mode: "quote" | "create-tx";
@@ -428,11 +416,19 @@ export async function selectBestLeg1Quote(params: {
   srcLamports: bigint;
   userSolAddress?: string;
   recipientEvmAddress?: string;
-  fetchRelayImpl?: (p: FetchRelayLeg1Params) => Promise<Leg1QuoteResult>;
+  fetchLifiImpl?: (p: FetchLifiLeg1Params) => Promise<Leg1QuoteResult>;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<Leg1QuoteResult>;
 }): Promise<Leg1QuoteResult> {
-  const relayFn = params.fetchRelayImpl ?? ((p) => fetchRelayLeg1(p));
+  const lifiFn = params.fetchLifiImpl ?? ((p) => fetchLifiLeg1(p));
   const debridgeFn = params.fetchDebridgeImpl ?? ((p) => fetchDebridgeLeg1(p));
+
+  const callLifi = () =>
+    lifiFn({
+      chain: params.chain,
+      srcLamports: params.srcLamports,
+      fromSolAddress: params.userSolAddress,
+      toEvmAddress: params.recipientEvmAddress,
+    }).then((q) => ({ ...q, bridge: "lifi" as const }));
 
   const callDebridge = () =>
     debridgeFn({
@@ -448,86 +444,18 @@ export async function selectBestLeg1Quote(params: {
         : {}),
     }).then((q) => ({ ...q, bridge: "debridge" as const }));
 
-  const callRelay = () =>
-    relayFn({
-      chain: params.chain,
-      srcLamports: params.srcLamports,
-      userSolAddress: params.userSolAddress,
-      recipientEvmAddress: params.recipientEvmAddress,
-    }).then((q) => ({ ...q, bridge: "relay" as const }));
-
-  // On Ethereum Mainnet, compare Relay vs deBridge in parallel and auto-pick whichever gives higher net ETH per SOL spent.
-  if (params.chain === "ethereum") {
-    const [relayRes, debridgeRes] = await Promise.allSettled([callRelay(), callDebridge()]);
-    if (relayRes.status === "fulfilled" && debridgeRes.status === "fulfilled") {
-      const r = relayRes.value;
-      const d = debridgeRes.value;
-      // Compare effective ETH output per lamport spent (accounting for deBridge's prepended operating expense)
-      const rScore = r.dstEthOutWei * d.srcLamportsIn;
-      const dScore = d.dstEthOutWei * r.srcLamportsIn;
-      return dScore > rScore ? d : r;
-    }
-    if (relayRes.status === "fulfilled") return relayRes.value;
-    if (debridgeRes.status === "fulfilled") return debridgeRes.value;
-    throw relayRes.reason instanceof Error ? relayRes.reason : new Error(String(relayRes.reason));
+  const [lifiRes, debridgeRes] = await Promise.allSettled([callLifi(), callDebridge()]);
+  if (lifiRes.status === "fulfilled" && debridgeRes.status === "fulfilled") {
+    const l = lifiRes.value;
+    const d = debridgeRes.value;
+    // Compare exact net ETH per lamport spent (accounts for deBridge's prepended operating expense)
+    const lScore = l.dstEthOutWei * d.srcLamportsIn;
+    const dScore = d.dstEthOutWei * l.srcLamportsIn;
+    return dScore > lScore ? d : l;
   }
-
-  // On Arbitrum (default), use Relay Protocol primary and fall back cleanly to deBridge DLN if Relay fails.
-  try {
-    return await callRelay();
-  } catch {
-    return await callDebridge();
-  }
-}
-
-/**
- * Compiles Relay Protocol's returned Solana deposit step (`instructions` + `addressLookupTableAddresses`)
- * into a serialized v0 VersionedTransaction ready for Wallet Standard `signAndSend`.
- */
-export async function buildRelaySolanaVersionedTx(
-  stepData: RelaySolanaStepData,
-  feePayerSolAddress: string,
-  solanaRpcUrl: string,
-): Promise<Uint8Array> {
-  if (stepData.serializedTransaction) {
-    return hexToUint8Array(stepData.serializedTransaction);
-  }
-  if (!stepData.instructions || stepData.instructions.length === 0) {
-    throw new Error("Relay Protocol returned no Solana deposit instructions.");
-  }
-
-  const web3 = await import("@solana/web3.js");
-  const connection = new web3.Connection(solanaRpcUrl, "confirmed");
-  const payerKey = new web3.PublicKey(feePayerSolAddress);
-
-  const instructions = stepData.instructions.map(
-    (ix) =>
-      new web3.TransactionInstruction({
-        programId: new web3.PublicKey(ix.programId),
-        keys: ix.keys.map((k) => ({
-          pubkey: new web3.PublicKey(k.pubkey),
-          isSigner: k.isSigner,
-          isWritable: k.isWritable,
-        })),
-        data: Buffer.from(hexToUint8Array(ix.data)),
-      }),
-  );
-
-  const altAccounts: import("@solana/web3.js").AddressLookupTableAccount[] = [];
-  for (const addr of stepData.addressLookupTableAddresses ?? []) {
-    const res = await connection.getAddressLookupTable(new web3.PublicKey(addr));
-    if (res.value) altAccounts.push(res.value);
-  }
-
-  const { blockhash } = await connection.getLatestBlockhash("confirmed");
-  const msgV0 = new web3.TransactionMessage({
-    payerKey,
-    recentBlockhash: blockhash,
-    instructions,
-  }).compileToV0Message(altAccounts);
-
-  const vtx = new web3.VersionedTransaction(msgV0);
-  return vtx.serialize();
+  if (lifiRes.status === "fulfilled") return lifiRes.value;
+  if (debridgeRes.status === "fulfilled") return debridgeRes.value;
+  throw lifiRes.reason instanceof Error ? lifiRes.reason : new Error(String(lifiRes.reason));
 }
 
 export async function fetchDebridgeLeg1(
@@ -625,22 +553,22 @@ export interface EstimateZkQuoteInput {
   userSolAddress?: string;
   destinationAddress?: string;
   refundAddress?: string;
-  fetchRelayImpl?: (p: FetchRelayLeg1Params) => Promise<Leg1QuoteResult>;
+  fetchLifiImpl?: (p: FetchLifiLeg1Params) => Promise<Leg1QuoteResult>;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<DebridgeQuoteResult>;
   fetchMayanImpl?: (p: Parameters<typeof fetchMayanLeg2Quote>[0]) => Promise<MayanExitQuoteSummary>;
 }
 
 /**
  * Pure client-side multi-leg quote aggregator:
- *   Relay Protocol (primary) / deBridge DLN (fallback) -> Railgun -> Mayan Swift
+ *   Parallel keyless LI.FI (denyBridges=mayan) vs deBridge DLN -> Railgun -> Mayan Swift
  */
 export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Promise<ZkMultiLegQuote> {
   if (input.solLamports <= 0n) throw new Error("Enter a positive SOL amount.");
   const mayanFn = input.fetchMayanImpl ?? fetchMayanLeg2Quote;
 
-  // Back-compat: if a test only injects fetchDebridgeImpl without fetchRelayImpl, call deBridge directly.
+  // Back-compat: if a test only injects fetchDebridgeImpl without fetchLifiImpl, call deBridge directly.
   const leg1 =
-    input.fetchDebridgeImpl && !input.fetchRelayImpl
+    input.fetchDebridgeImpl && !input.fetchLifiImpl
       ? await input.fetchDebridgeImpl({
           mode: "quote",
           chain: input.chain,
@@ -651,7 +579,7 @@ export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Prom
           chain: input.chain,
           srcLamports: input.solLamports,
           userSolAddress: input.userSolAddress,
-          fetchRelayImpl: input.fetchRelayImpl,
+          fetchLifiImpl: input.fetchLifiImpl,
           fetchDebridgeImpl: input.fetchDebridgeImpl,
         });
 
@@ -757,7 +685,7 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
   // Crash-safety: persist route BEFORE requesting signature or broadcasting anything.
   await saveZkRoute(route);
-  params.onStatus?.("Fetching Relay Protocol / deBridge Leg 1 Solana transaction…", route);
+  params.onStatus?.("Racing keyless LI.FI & deBridge DLN for best Leg 1 Solana transaction…", route);
 
   try {
     const leg1Tx = await selectBestLeg1Quote({
@@ -767,25 +695,22 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
       userSolAddress: params.account.address,
       recipientEvmAddress: keyset.entryWallet.address,
     });
-    const bridgeName = leg1Tx.bridge === "debridge" ? "deBridge DLN" : "Relay Protocol";
-    route.leg1Bridge = leg1Tx.bridge ?? "relay";
-    route.relayRequestId = leg1Tx.relayRequestId;
+    const bridgeName =
+      leg1Tx.bridge === "lifi"
+        ? `LI.FI (${leg1Tx.bridgeToolName || "Disjoint"})`
+        : "deBridge DLN";
+    route.leg1Bridge = leg1Tx.bridge ?? "lifi";
+    route.lifiToolName = leg1Tx.bridgeToolName;
     route.debridgeOrderId = leg1Tx.orderId;
     route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
     await saveZkRoute(route);
 
     let txBytes: Uint8Array;
-    if (route.leg1Bridge === "relay") {
-      if (!leg1Tx.relayStepData) {
-        throw new Error("Relay Protocol returned no Solana deposit step.");
+    if (route.leg1Bridge === "lifi") {
+      if (!leg1Tx.lifiTxBase64) {
+        throw new Error("LI.FI returned no Solana transaction payload.");
       }
-      const rpcUrl =
-        params.solanaRpcUrl ||
-        (typeof location !== "undefined" && location.protocol === "https:"
-          ? `${location.origin}/api/rpc`
-          : "https://api.mainnet-beta.solana.com");
-      params.onStatus?.("Building Relay Solana v0 transaction…", route);
-      txBytes = await buildRelaySolanaVersionedTx(leg1Tx.relayStepData, params.account.address, rpcUrl);
+      txBytes = base64ToBytes(leg1Tx.lifiTxBase64);
     } else {
       if (!leg1Tx.txDataHex) {
         throw new Error("deBridge create-tx returned no Solana transaction payload.");
@@ -801,7 +726,7 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
     params.onStatus?.(`Leg 1 sent via ${bridgeName} (${route.solanaTxSig.slice(0, 8)}…). Waiting for ETH on ${cfg.label}…`, route);
 
-    // Poll Relay/deBridge intent status + entryEOA balance until ETH clears gas reserve.
+    // Poll LI.FI / deBridge status + entryEOA balance until ETH clears gas reserve.
     const pollMs = params.pollIntervalMs ?? 5_000;
     const maxAttempts = params.maxPollAttempts ?? 120; // up to 10 minutes
     let landed = false;
@@ -811,8 +736,8 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
         landed = true;
         break;
       }
-      if (route.leg1Bridge === "relay" && route.relayRequestId) {
-        const st = await fetchRelayIntentStatus(route.relayRequestId, leg1Tx.relayCheckEndpoint).catch(() => null);
+      if (route.leg1Bridge === "lifi" && route.solanaTxSig) {
+        const st = await fetchLifiStatus(route.solanaTxSig, params.chain).catch(() => null);
         if (st?.fulfilled) {
           const recheck = await getEvmNativeBalance(params.chain, route.entryEoaAddress).catch(() => 0n);
           if (recheck > cfg.gasReserveWei) {

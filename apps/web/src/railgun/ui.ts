@@ -129,6 +129,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   let residualMode: "fixed" | "random" = "fixed";
   let residualPct = DEFAULT_ZK_RESIDUAL_PCT;
   let lastWakuBroadcasterCount = 0;
+  let wakuAutoInitScheduled = false;
   let chunkSplitsBps: number[] = [10_000];
   let lastQuote: ZkMultiLegQuote | null = null;
   let quoteReqSeq = 0;
@@ -230,13 +231,26 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     inp.focus();
   }
 
+  function scheduleLazyWakuAutoInit() {
+    if (wakuAutoInitScheduled) return;
+    wakuAutoInitScheduled = true;
+    // Defer Waku peer discovery until after initial paint so first paint stays fast & zero-blocking.
+    window.setTimeout(() => {
+      if (activeRail !== "zk") return;
+      void initWakuBroadcaster(selectedChain, applyWakuState).catch(() => {});
+    }, 800);
+  }
+
   function setPrivateRail(rail: "zk" | "monero") {
     activeRail = rail;
     $("rail-opt-zk").setAttribute("aria-pressed", String(rail === "zk"));
     $("rail-opt-monero").setAttribute("aria-pressed", String(rail === "monero"));
     $("zk-route-panel").hidden = rail !== "zk";
     $("xmr-route-panel").hidden = rail !== "monero";
-    if (rail === "zk" && !lastQuote) void refreshQuoteNow();
+    if (rail === "zk") {
+      if (!lastQuote) void refreshQuoteNow();
+      scheduleLazyWakuAutoInit();
+    }
   }
 
   function setVaultDrawerTab(tab: "xmr" | "zk") {
@@ -315,7 +329,10 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
     // Section 1: Network & Protocol Fees (actual non-recoverable costs)
     const gasTag = q.railgun.broadcasterGasSource === "live_waku" ? "live Waku gas" : "est. gas";
-    const leg1Label = q.leg1.bridge === "debridge" ? `Leg 1 · deBridge DLN (${cfg.label})` : `Leg 1 · Relay Protocol (${cfg.label})`;
+    const leg1Label =
+      q.leg1.bridge === "lifi"
+        ? `Leg 1 · LI.FI (${q.leg1.bridgeToolName || "Disjoint"} · Disjoint)`
+        : `Leg 1 · deBridge DLN (${cfg.label})`;
     const leg1FeeDetail =
       q.leg1.srcOperatingExpenseLamports > 0n
         ? ` (+${opExpSol} SOL op · ~${q.leg1.etaSeconds}s)`
@@ -392,7 +409,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
 
     const reqId = ++quoteReqSeq;
-    $("zk-quote-meta").textContent = `Quoting Relay + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
+    $("zk-quote-meta").textContent = `Quoting LI.FI / deBridge + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
 
     try {
       const destVal = $<HTMLInputElement>("zk-dest").value.trim();
