@@ -2282,6 +2282,7 @@ async function main() {
   zkUi = mountZkUi({
     getSolWallet: () => ({ wallet, account }),
     getSolBalance: () => lastSolBalanceExact,
+    getSolanaRpc: () => settings.solanaRpc,
     openSolConnect: () => $<HTMLDialogElement>("sol-card").showModal(),
     openVaultDrawer: () => $<HTMLDialogElement>("wallet-card").showModal(),
   });

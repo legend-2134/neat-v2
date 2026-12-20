@@ -43,9 +43,11 @@ import {
 import {
   buildDebridgeUrl,
   buildRelayAdaptMayanExitCalldata,
+  buildRelayQuoteBody,
   computeRailgunMiddle,
   estimateZkMultiLegQuote,
   sampleZkResidualPct,
+  selectBestLeg1Quote,
 } from "../lib/zkRoute";
 
 const TEST_MNEMONIC = "test test test test test test test test test test test junk";
@@ -126,14 +128,108 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     expect(liveMid.broadcasterGasSource).toBe("live_waku");
   });
 
-  it("enforces trimmed Arbitrum reserve (0.0001 ETH), Ethereum reserve (0.004 ETH), and rejects dust below reserve/gas", () => {
+  it("enforces trimmed Arbitrum reserve (0.0001 ETH), Arb broadcaster fallback (0.0001 ETH), Ethereum reserve (0.004 ETH), and rejects dust below reserve/gas", () => {
     expect(ARB_ENTRY_GAS_RESERVE_ETH).toBe("0.0001");
     expect(ETH_ENTRY_GAS_RESERVE_ETH).toBe("0.004");
     expect(ZK_CHAINS.arbitrum.gasReserveWei).toBe(100_000_000_000_000n);
+    expect(ZK_CHAINS.arbitrum.estimatedBroadcasterGasWei).toBe(100_000_000_000_000n);
     expect(ZK_CHAINS.ethereum.gasReserveWei).toBe(4_000_000_000_000_000n);
     expect(() => computeRailgunMiddle("arbitrum", 100_000_000_000_000n, 0)).toThrow(/recovery gas reserve/);
     expect(() => computeRailgunMiddle("ethereum", 4_000_000_000_000_000n, 0)).toThrow(/recovery gas reserve/);
     expect(() => computeRailgunMiddle("ethereum", 8_000_000_000_000_000n, 10)).toThrow(/Broadcaster gas floor/);
+  });
+
+  it("uses Relay Protocol as primary Leg 1 bridge, auto-falls back to deBridge on failure, and picks higher net ETH on Ethereum", async () => {
+    const ks = deriveRouteKeyset(TEST_MNEMONIC, 1);
+    const body = buildRelayQuoteBody({
+      chain: "arbitrum",
+      srcLamports: 1_000_000_000n,
+      userSolAddress: "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j",
+      recipientEvmAddress: ks.entryWallet.address,
+    });
+    expect(body.originChainId).toBe(792703809);
+    expect(body.destinationChainId).toBe(42161);
+    expect(body.originCurrency).toBe("11111111111111111111111111111111");
+    expect(body.destinationCurrency).toBe("0x0000000000000000000000000000000000000000");
+    expect(body.recipient).toBe(ks.entryWallet.address);
+    expect(body.tradeType).toBe("EXACT_INPUT");
+
+    // 1. Arbitrum primary -> Relay wins without calling deBridge
+    let debridgeCalled = false;
+    const arbPick = await selectBestLeg1Quote({
+      mode: "quote",
+      chain: "arbitrum",
+      srcLamports: 1_000_000_000n,
+      fetchRelayImpl: async () => ({
+        bridge: "relay",
+        chain: "arbitrum",
+        srcLamportsIn: 1_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 60.08,
+        dstEthOutWei: 38_313_000_000_000_000n,
+        dstUsdValue: 59.91,
+        recommendedSlippageBps: 50,
+        etaSeconds: 1,
+      }),
+      fetchDebridgeImpl: async () => {
+        debridgeCalled = true;
+        throw new Error("should not be called");
+      },
+    });
+    expect(arbPick.bridge).toBe("relay");
+    expect(debridgeCalled).toBe(false);
+
+    // 2. Relay error -> automatic fallback to deBridge DLN
+    const fallbackPick = await selectBestLeg1Quote({
+      mode: "quote",
+      chain: "arbitrum",
+      srcLamports: 1_000_000_000n,
+      fetchRelayImpl: async () => {
+        throw new Error("Relay 503");
+      },
+      fetchDebridgeImpl: async () => ({
+        bridge: "debridge",
+        chain: "arbitrum",
+        srcLamportsIn: 1_007_400_000n,
+        srcOperatingExpenseLamports: 7_400_000n,
+        srcUsdValue: 60.5,
+        dstEthOutWei: 38_100_000_000_000_000n,
+        dstUsdValue: 59.6,
+        recommendedSlippageBps: 50,
+        etaSeconds: 9,
+      }),
+    });
+    expect(fallbackPick.bridge).toBe("debridge");
+
+    // 3. Large Ethereum transfer where deBridge quotes strictly higher net ETH per SOL -> picks deBridge
+    const ethPickDebridge = await selectBestLeg1Quote({
+      mode: "quote",
+      chain: "ethereum",
+      srcLamports: 100_000_000_000n,
+      fetchRelayImpl: async () => ({
+        bridge: "relay",
+        chain: "ethereum",
+        srcLamportsIn: 100_000_000_000n,
+        srcOperatingExpenseLamports: 0n,
+        srcUsdValue: 6_000,
+        dstEthOutWei: 3_810_000_000_000_000_000n,
+        dstUsdValue: 5_950,
+        recommendedSlippageBps: 50,
+        etaSeconds: 4,
+      }),
+      fetchDebridgeImpl: async () => ({
+        bridge: "debridge",
+        chain: "ethereum",
+        srcLamportsIn: 100_010_000_000n,
+        srcOperatingExpenseLamports: 10_000_000n,
+        srcUsdValue: 6_000.6,
+        dstEthOutWei: 3_840_000_000_000_000_000n,
+        dstUsdValue: 5_995,
+        recommendedSlippageBps: 50,
+        etaSeconds: 15,
+      }),
+    });
+    expect(ethPickDebridge.bridge).toBe("debridge");
   });
 
   it("samples CSPRNG residual holds strictly within [3%, 12%] and recommends Ethereum at >= $5,000", () => {

@@ -98,6 +98,8 @@ export interface ZkRouteRecord {
   gasReserveWei: string;
   shieldedWei?: string;
   expectedNetSolOut?: string;
+  leg1Bridge?: "relay" | "debridge";
+  relayRequestId?: string;
   debridgeOrderId?: string;
   solanaTxSig?: string;
   shieldTxHash?: string;

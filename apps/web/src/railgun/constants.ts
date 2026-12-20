@@ -44,7 +44,7 @@ export const ZK_CHAINS: Record<ZkChainKey, ZkChainConfig> = {
     deploymentBlock: 56109834,
     poiLaunchBlock: 223895116,
     gasReserveWei: 100_000_000_000_000n, // 0.0001 ETH (Arbitrum L2 shield + Unshield-to-Origin gas)
-    estimatedBroadcasterGasWei: 400_000_000_000_000n, // 0.0004 ETH fallback when Waku idle
+    estimatedBroadcasterGasWei: 100_000_000_000_000n, // 0.0001 ETH (~$0.16 realistic Arbitrum L2 fallback when Waku idle)
     rpcUrls: [
       "https://arb1.arbitrum.io/rpc",
       "https://arbitrum-one-rpc.publicnode.com",
@@ -80,7 +80,12 @@ export const RAILGUN_PPOI_NODE_URLS: readonly string[] = [
   "https://ppoi.fdi.network",
 ];
 
-/** deBridge DLN chain IDs and native token placeholders. */
+/** Relay Protocol API (primary Leg 1 bridge: SOL -> Arbitrum / Ethereum ETH). */
+export const RELAY_API_BASE = "https://api.relay.link";
+export const RELAY_SOLANA_CHAIN_ID = 792703809;
+export const RELAY_SOLANA_NATIVE = "11111111111111111111111111111111";
+
+/** deBridge DLN chain IDs and native token placeholders (automatic Leg 1 fallback). */
 export const DEBRIDGE_API_BASE = "https://dln.debridge.finance/v1.0";
 export const DEBRIDGE_SOLANA_CHAIN_ID = 7565164;
 export const DEBRIDGE_SOLANA_NATIVE = "11111111111111111111111111111111";

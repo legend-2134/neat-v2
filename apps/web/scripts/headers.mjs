@@ -23,7 +23,8 @@ const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map
 const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
 const monero = list("CSP_MONERO", "https://node.sethforprivacy.com,https://mainnet.xmr.kernal.eu:18089,https://stagenet.xmr.kernal.eu:38089").map(origin);
 const defaultZkRail = [
-  // deBridge DLN
+  // Relay Protocol (primary Leg 1 bridge) & deBridge DLN (automatic fallback)
+  "https://api.relay.link",
   "https://dln.debridge.finance",
   // Mayan Swift quote, explorer, gas, and relayer APIs
   "https://price-api.mayan.finance",

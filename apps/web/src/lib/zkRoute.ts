@@ -20,6 +20,9 @@ import {
   RAILGUN_SHIELD_FEE_BPS,
   RAILGUN_TOTAL_FEE_BPS,
   RAILGUN_UNSHIELD_FEE_BPS,
+  RELAY_API_BASE,
+  RELAY_SOLANA_CHAIN_ID,
+  RELAY_SOLANA_NATIVE,
   RESIDUAL_MAX_PCT,
   RESIDUAL_MIN_PCT,
   ZK_CHAINS,
@@ -117,7 +120,22 @@ export function hexToUint8Array(hex: string): Uint8Array {
   return out;
 }
 
+export type Leg1BridgeProvider = "relay" | "debridge";
+
+export interface RelaySolanaInstruction {
+  keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
+  programId: string;
+  data: string;
+}
+
+export interface RelaySolanaStepData {
+  instructions?: RelaySolanaInstruction[];
+  addressLookupTableAddresses?: string[];
+  serializedTransaction?: string;
+}
+
 export interface DebridgeQuoteResult {
+  bridge?: Leg1BridgeProvider;
   chain: ZkChainKey;
   srcLamportsIn: bigint;
   srcOperatingExpenseLamports: bigint;
@@ -128,7 +146,12 @@ export interface DebridgeQuoteResult {
   etaSeconds: number;
   orderId?: string;
   txDataHex?: string;
+  relayRequestId?: string;
+  relayCheckEndpoint?: string;
+  relayStepData?: RelaySolanaStepData;
 }
+
+export type Leg1QuoteResult = DebridgeQuoteResult;
 
 export interface RailgunMiddleBreakdown {
   chain: ZkChainKey;
@@ -284,6 +307,229 @@ interface RawDebridgeResponse {
   errorId?: string;
 }
 
+/** Default non-sensitive preview addresses used strictly for read-only Relay quote estimation before wallet connect. */
+const RELAY_PREVIEW_SOL_USER = "GJGhmhSAA3eyBzd5f4S4G2wJiHYDXTK4eMtsfHjTkZ5j";
+const RELAY_PREVIEW_EVM_RECIPIENT = "0x1111111111111111111111111111111111111111";
+
+interface RawRelayQuoteResponse {
+  requestId?: string;
+  steps?: {
+    id?: string;
+    kind?: string;
+    requestId?: string;
+    items?: {
+      status?: string;
+      data?: RelaySolanaStepData;
+      check?: { endpoint?: string; method?: string };
+    }[];
+  }[];
+  fees?: {
+    relayer?: { amount?: string; amountUsd?: string };
+    gas?: { amount?: string; amountUsd?: string };
+  };
+  details?: {
+    currencyIn?: { amount?: string; amountUsd?: string };
+    currencyOut?: { amount?: string; minimumAmount?: string; amountUsd?: string };
+    timeEstimate?: number;
+  };
+  message?: string;
+  errorCode?: string;
+}
+
+export interface FetchRelayLeg1Params {
+  chain: ZkChainKey;
+  srcLamports: bigint;
+  userSolAddress?: string;
+  recipientEvmAddress?: string;
+}
+
+/** Builds the Relay Protocol POST body for Solana SOL -> Arbitrum/Ethereum native ETH. */
+export function buildRelayQuoteBody(params: FetchRelayLeg1Params) {
+  const cfg = ZK_CHAINS[params.chain];
+  return {
+    user: params.userSolAddress || RELAY_PREVIEW_SOL_USER,
+    recipient: params.recipientEvmAddress || RELAY_PREVIEW_EVM_RECIPIENT,
+    originChainId: RELAY_SOLANA_CHAIN_ID,
+    destinationChainId: cfg.chainId,
+    originCurrency: RELAY_SOLANA_NATIVE,
+    destinationCurrency: EVM_NATIVE_TOKEN,
+    amount: params.srcLamports.toString(),
+    tradeType: "EXACT_INPUT" as const,
+  };
+}
+
+/**
+ * Primary Leg 1 bridge: Relay Protocol (`POST https://api.relay.link/quote/v2`, no API key required).
+ * Returns exact native ETH output + Solana deposit instructions + `/intents/status/v3` check endpoint.
+ */
+export async function fetchRelayLeg1(
+  params: FetchRelayLeg1Params,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Leg1QuoteResult> {
+  const body = buildRelayQuoteBody(params);
+  const resp = await fetchImpl(`${RELAY_API_BASE}/quote/v2`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await resp.json().catch(() => ({}))) as RawRelayQuoteResponse;
+  const outAmt = data.details?.currencyOut?.amount;
+  if (!resp.ok || !outAmt) {
+    throw new Error(data.message || data.errorCode || `Relay Protocol HTTP ${resp.status}`);
+  }
+  const depositStep = data.steps?.find((s) => s.kind === "transaction") ?? data.steps?.[0];
+  const firstItem = depositStep?.items?.[0];
+  const relayRequestId = data.requestId || depositStep?.requestId;
+  const relayCheckEndpoint = firstItem?.check?.endpoint || (relayRequestId ? `/intents/status/v3?requestId=${encodeURIComponent(relayRequestId)}` : undefined);
+
+  return {
+    bridge: "relay",
+    chain: params.chain,
+    srcLamportsIn: BigInt(data.details?.currencyIn?.amount ?? params.srcLamports.toString()),
+    srcOperatingExpenseLamports: 0n,
+    srcUsdValue: Number(data.details?.currencyIn?.amountUsd ?? 0),
+    dstEthOutWei: BigInt(outAmt),
+    dstUsdValue: Number(data.details?.currencyOut?.amountUsd ?? 0),
+    recommendedSlippageBps: 50,
+    etaSeconds: Math.max(1, Number(data.details?.timeEstimate ?? 3)),
+    relayRequestId,
+    relayCheckEndpoint,
+    relayStepData: firstItem?.data,
+  };
+}
+
+/** Polls Relay Protocol intent execution status (`GET https://api.relay.link/intents/status/v3?requestId=...`). */
+export async function fetchRelayIntentStatus(
+  requestId: string,
+  checkEndpoint?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ status: string; fulfilled: boolean }> {
+  const path =
+    checkEndpoint && checkEndpoint.startsWith("/")
+      ? checkEndpoint
+      : `/intents/status/v3?requestId=${encodeURIComponent(requestId)}`;
+  const resp = await fetchImpl(`${RELAY_API_BASE}${path}`, { method: "GET" });
+  if (!resp.ok) throw new Error(`Relay status HTTP ${resp.status}`);
+  const data = (await resp.json()) as { status?: string };
+  const status = String(data.status ?? "pending").toLowerCase();
+  const fulfilled = status === "success" || status === "completed";
+  return { status, fulfilled };
+}
+
+/**
+ * Selects the optimal Leg 1 quote:
+ *   - Primary: Relay Protocol (lowest fees on Arbitrum & small/mid transfers, ~1-4s ETA, zero op surcharge).
+ *   - Automatic fallback to deBridge DLN if Relay is unavailable OR if deBridge yields strictly more
+ *     net ETH per SOL spent on Ethereum Mainnet transfers.
+ */
+export async function selectBestLeg1Quote(params: {
+  mode: "quote" | "create-tx";
+  chain: ZkChainKey;
+  srcLamports: bigint;
+  userSolAddress?: string;
+  recipientEvmAddress?: string;
+  fetchRelayImpl?: (p: FetchRelayLeg1Params) => Promise<Leg1QuoteResult>;
+  fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<Leg1QuoteResult>;
+}): Promise<Leg1QuoteResult> {
+  const relayFn = params.fetchRelayImpl ?? ((p) => fetchRelayLeg1(p));
+  const debridgeFn = params.fetchDebridgeImpl ?? ((p) => fetchDebridgeLeg1(p));
+
+  const callDebridge = () =>
+    debridgeFn({
+      mode: params.mode,
+      chain: params.chain,
+      srcLamports: params.srcLamports,
+      ...(params.mode === "create-tx"
+        ? {
+            dstRecipient: params.recipientEvmAddress,
+            srcOrderAuthority: params.userSolAddress,
+            dstOrderAuthority: params.recipientEvmAddress,
+          }
+        : {}),
+    }).then((q) => ({ ...q, bridge: "debridge" as const }));
+
+  const callRelay = () =>
+    relayFn({
+      chain: params.chain,
+      srcLamports: params.srcLamports,
+      userSolAddress: params.userSolAddress,
+      recipientEvmAddress: params.recipientEvmAddress,
+    }).then((q) => ({ ...q, bridge: "relay" as const }));
+
+  // On Ethereum Mainnet, compare Relay vs deBridge in parallel and auto-pick whichever gives higher net ETH per SOL spent.
+  if (params.chain === "ethereum") {
+    const [relayRes, debridgeRes] = await Promise.allSettled([callRelay(), callDebridge()]);
+    if (relayRes.status === "fulfilled" && debridgeRes.status === "fulfilled") {
+      const r = relayRes.value;
+      const d = debridgeRes.value;
+      // Compare effective ETH output per lamport spent (accounting for deBridge's prepended operating expense)
+      const rScore = r.dstEthOutWei * d.srcLamportsIn;
+      const dScore = d.dstEthOutWei * r.srcLamportsIn;
+      return dScore > rScore ? d : r;
+    }
+    if (relayRes.status === "fulfilled") return relayRes.value;
+    if (debridgeRes.status === "fulfilled") return debridgeRes.value;
+    throw relayRes.reason instanceof Error ? relayRes.reason : new Error(String(relayRes.reason));
+  }
+
+  // On Arbitrum (default), use Relay Protocol primary and fall back cleanly to deBridge DLN if Relay fails.
+  try {
+    return await callRelay();
+  } catch {
+    return await callDebridge();
+  }
+}
+
+/**
+ * Compiles Relay Protocol's returned Solana deposit step (`instructions` + `addressLookupTableAddresses`)
+ * into a serialized v0 VersionedTransaction ready for Wallet Standard `signAndSend`.
+ */
+export async function buildRelaySolanaVersionedTx(
+  stepData: RelaySolanaStepData,
+  feePayerSolAddress: string,
+  solanaRpcUrl: string,
+): Promise<Uint8Array> {
+  if (stepData.serializedTransaction) {
+    return hexToUint8Array(stepData.serializedTransaction);
+  }
+  if (!stepData.instructions || stepData.instructions.length === 0) {
+    throw new Error("Relay Protocol returned no Solana deposit instructions.");
+  }
+
+  const web3 = await import("@solana/web3.js");
+  const connection = new web3.Connection(solanaRpcUrl, "confirmed");
+  const payerKey = new web3.PublicKey(feePayerSolAddress);
+
+  const instructions = stepData.instructions.map(
+    (ix) =>
+      new web3.TransactionInstruction({
+        programId: new web3.PublicKey(ix.programId),
+        keys: ix.keys.map((k) => ({
+          pubkey: new web3.PublicKey(k.pubkey),
+          isSigner: k.isSigner,
+          isWritable: k.isWritable,
+        })),
+        data: Buffer.from(hexToUint8Array(ix.data)),
+      }),
+  );
+
+  const altAccounts: import("@solana/web3.js").AddressLookupTableAccount[] = [];
+  for (const addr of stepData.addressLookupTableAddresses ?? []) {
+    const res = await connection.getAddressLookupTable(new web3.PublicKey(addr));
+    if (res.value) altAccounts.push(res.value);
+  }
+
+  const { blockhash } = await connection.getLatestBlockhash("confirmed");
+  const msgV0 = new web3.TransactionMessage({
+    payerKey,
+    recentBlockhash: blockhash,
+    instructions,
+  }).compileToV0Message(altAccounts);
+
+  const vtx = new web3.VersionedTransaction(msgV0);
+  return vtx.serialize();
+}
+
 export async function fetchDebridgeLeg1(
   params: Parameters<typeof buildDebridgeUrl>[0],
   fetchImpl: typeof fetch = fetch,
@@ -300,6 +546,7 @@ export async function fetchDebridgeLeg1(
   const dstOut = data.estimation.dstChainTokenOut;
   const dstWeiStr = dstOut.recommendedAmount || dstOut.amount || "0";
   return {
+    bridge: "debridge",
     chain: params.chain,
     srcLamportsIn: BigInt(srcIn?.amount ?? params.srcLamports.toString()),
     srcOperatingExpenseLamports: BigInt(srcIn?.approximateOperatingExpense ?? "0"),
@@ -375,26 +622,38 @@ export interface EstimateZkQuoteInput {
   solLamports: bigint;
   residualPct: number;
   broadcasterGasOverrideWei?: bigint;
+  userSolAddress?: string;
   destinationAddress?: string;
   refundAddress?: string;
+  fetchRelayImpl?: (p: FetchRelayLeg1Params) => Promise<Leg1QuoteResult>;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<DebridgeQuoteResult>;
   fetchMayanImpl?: (p: Parameters<typeof fetchMayanLeg2Quote>[0]) => Promise<MayanExitQuoteSummary>;
 }
 
 /**
  * Pure client-side multi-leg quote aggregator:
- *   deBridge DLN (SOL -> ETH) -> Railgun (0.25% shield + residual + 0.25% unshield + gas) -> Mayan Swift (WETH -> SOL)
+ *   Relay Protocol (primary) / deBridge DLN (fallback) -> Railgun -> Mayan Swift
  */
 export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Promise<ZkMultiLegQuote> {
   if (input.solLamports <= 0n) throw new Error("Enter a positive SOL amount.");
-  const debridgeFn = input.fetchDebridgeImpl ?? ((p) => fetchDebridgeLeg1(p));
   const mayanFn = input.fetchMayanImpl ?? fetchMayanLeg2Quote;
 
-  const leg1 = await debridgeFn({
-    mode: "quote",
-    chain: input.chain,
-    srcLamports: input.solLamports,
-  });
+  // Back-compat: if a test only injects fetchDebridgeImpl without fetchRelayImpl, call deBridge directly.
+  const leg1 =
+    input.fetchDebridgeImpl && !input.fetchRelayImpl
+      ? await input.fetchDebridgeImpl({
+          mode: "quote",
+          chain: input.chain,
+          srcLamports: input.solLamports,
+        })
+      : await selectBestLeg1Quote({
+          mode: "quote",
+          chain: input.chain,
+          srcLamports: input.solLamports,
+          userSolAddress: input.userSolAddress,
+          fetchRelayImpl: input.fetchRelayImpl,
+          fetchDebridgeImpl: input.fetchDebridgeImpl,
+        });
 
   const usdEstimate = leg1.srcUsdValue || leg1.dstUsdValue || 0;
   const recommendedChain = recommendZkChain(usdEstimate);
@@ -441,6 +700,7 @@ export interface ExecuteZkLeg1Params {
   solDestination: string;
   /** Optional 1-3 destination wallets with CSPRNG split weights summing to 10,000 bps. */
   solDestinations?: { address: string; shareBps: number }[];
+  solanaRpcUrl?: string;
   wallet: StdWallet;
   account: StdAccount;
   onStatus?: (msg: string, route: ZkRouteRecord) => void;
@@ -497,34 +757,51 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
   // Crash-safety: persist route BEFORE requesting signature or broadcasting anything.
   await saveZkRoute(route);
-  params.onStatus?.("Fetching deBridge DLN Solana transaction…", route);
+  params.onStatus?.("Fetching Relay Protocol / deBridge Leg 1 Solana transaction…", route);
 
   try {
-    const leg1Tx = await fetchDebridgeLeg1({
+    const leg1Tx = await selectBestLeg1Quote({
       mode: "create-tx",
       chain: params.chain,
       srcLamports: params.solLamports,
-      dstRecipient: keyset.entryWallet.address,
-      srcOrderAuthority: params.account.address,
-      dstOrderAuthority: keyset.entryWallet.address,
+      userSolAddress: params.account.address,
+      recipientEvmAddress: keyset.entryWallet.address,
     });
-    if (!leg1Tx.txDataHex) {
-      throw new Error("deBridge create-tx returned no Solana transaction payload.");
-    }
+    const bridgeName = leg1Tx.bridge === "debridge" ? "deBridge DLN" : "Relay Protocol";
+    route.leg1Bridge = leg1Tx.bridge ?? "relay";
+    route.relayRequestId = leg1Tx.relayRequestId;
     route.debridgeOrderId = leg1Tx.orderId;
     route.expectedEthOutWei = leg1Tx.dstEthOutWei.toString();
     await saveZkRoute(route);
 
-    params.onStatus?.("Approve Solana transaction in wallet…", route);
-    const txBytes = hexToUint8Array(leg1Tx.txDataHex);
+    let txBytes: Uint8Array;
+    if (route.leg1Bridge === "relay") {
+      if (!leg1Tx.relayStepData) {
+        throw new Error("Relay Protocol returned no Solana deposit step.");
+      }
+      const rpcUrl =
+        params.solanaRpcUrl ||
+        (typeof location !== "undefined" && location.protocol === "https:"
+          ? `${location.origin}/api/rpc`
+          : "https://api.mainnet-beta.solana.com");
+      params.onStatus?.("Building Relay Solana v0 transaction…", route);
+      txBytes = await buildRelaySolanaVersionedTx(leg1Tx.relayStepData, params.account.address, rpcUrl);
+    } else {
+      if (!leg1Tx.txDataHex) {
+        throw new Error("deBridge create-tx returned no Solana transaction payload.");
+      }
+      txBytes = hexToUint8Array(leg1Tx.txDataHex);
+    }
+
+    params.onStatus?.(`Approve ${bridgeName} Solana transaction in wallet…`, route);
     const sigBytes = await signAndSend(params.wallet, params.account, txBytes, "solana:mainnet");
     route.solanaTxSig = base58Encode(sigBytes);
     route.phase = "debridge_submitted";
     await saveZkRoute(route);
 
-    params.onStatus?.(`Leg 1 sent (${route.solanaTxSig.slice(0, 8)}…). Waiting for ETH on ${cfg.label}…`, route);
+    params.onStatus?.(`Leg 1 sent via ${bridgeName} (${route.solanaTxSig.slice(0, 8)}…). Waiting for ETH on ${cfg.label}…`, route);
 
-    // Poll deBridge order status + entryEOA balance until ETH clears gas reserve.
+    // Poll Relay/deBridge intent status + entryEOA balance until ETH clears gas reserve.
     const pollMs = params.pollIntervalMs ?? 5_000;
     const maxAttempts = params.maxPollAttempts ?? 120; // up to 10 minutes
     let landed = false;
@@ -534,7 +811,16 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
         landed = true;
         break;
       }
-      if (route.debridgeOrderId) {
+      if (route.leg1Bridge === "relay" && route.relayRequestId) {
+        const st = await fetchRelayIntentStatus(route.relayRequestId, leg1Tx.relayCheckEndpoint).catch(() => null);
+        if (st?.fulfilled) {
+          const recheck = await getEvmNativeBalance(params.chain, route.entryEoaAddress).catch(() => 0n);
+          if (recheck > cfg.gasReserveWei) {
+            landed = true;
+            break;
+          }
+        }
+      } else if (route.debridgeOrderId) {
         const st = await fetchDebridgeOrderStatus(route.debridgeOrderId).catch(() => null);
         if (st?.fulfilled) {
           const recheck = await getEvmNativeBalance(params.chain, route.entryEoaAddress).catch(() => 0n);
@@ -549,7 +835,7 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
 
     if (!landed) {
       throw new Error(
-        `Timed out waiting for deBridge ETH on ${cfg.label} entryEOA ${route.entryEoaAddress}. Use Vault → ZK Recovery to resume or sweep once landed.`,
+        `Timed out waiting for ${bridgeName} ETH on ${cfg.label} entryEOA ${route.entryEoaAddress}. Use Vault → ZK Recovery to resume or sweep once landed.`,
       );
     }
 

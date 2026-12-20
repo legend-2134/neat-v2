@@ -54,6 +54,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 export interface ZkUiDeps {
   getSolWallet: () => { wallet: StdWallet | null; account: StdAccount | null };
   getSolBalance: () => string | undefined;
+  getSolanaRpc: () => string;
   openSolConnect: () => void;
   openVaultDrawer: () => void;
 }
@@ -314,11 +315,16 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
     // Section 1: Network & Protocol Fees (actual non-recoverable costs)
     const gasTag = q.railgun.broadcasterGasSource === "live_waku" ? "live Waku gas" : "est. gas";
+    const leg1Label = q.leg1.bridge === "debridge" ? `Leg 1 · deBridge DLN (${cfg.label})` : `Leg 1 · Relay Protocol (${cfg.label})`;
+    const leg1FeeDetail =
+      q.leg1.srcOperatingExpenseLamports > 0n
+        ? ` (+${opExpSol} SOL op · ~${q.leg1.etaSeconds}s)`
+        : ` (~${q.leg1.etaSeconds}s)`;
     rows.append(
       sectionHeadEl("Network & Protocol Fees"),
       rowEl(
-        `Leg 1 · deBridge DLN (${cfg.label})`,
-        `${solInStr} SOL → ${fmtEthShort(q.leg1.dstEthOutWei)} ETH (+${opExpSol} SOL op · ~${q.leg1.etaSeconds}s)`,
+        leg1Label,
+        `${solInStr} SOL → ${fmtEthShort(q.leg1.dstEthOutWei)} ETH${leg1FeeDetail}`,
       ),
       rowEl(
         "Railgun Shield + Unshield (0.50%)",
@@ -386,7 +392,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
 
     const reqId = ++quoteReqSeq;
-    $("zk-quote-meta").textContent = `Quoting deBridge + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
+    $("zk-quote-meta").textContent = `Quoting Relay + Railgun (${ZK_CHAINS[selectedChain].label}) + Mayan Swift…`;
 
     try {
       const destVal = $<HTMLInputElement>("zk-dest").value.trim();
@@ -397,6 +403,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         solLamports: lamports,
         residualPct,
         broadcasterGasOverrideWei: liveBroadcasterGas,
+        userSolAddress: solPubkey || undefined,
         destinationAddress: validDest,
       });
       if (reqId !== quoteReqSeq) return;
@@ -713,6 +720,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         residualPct,
         solDestination: solDestinations[0].address,
         solDestinations,
+        solanaRpcUrl: deps.getSolanaRpc(),
         wallet,
         account,
         onStatus: (msg) => setZkStatus(msg),
