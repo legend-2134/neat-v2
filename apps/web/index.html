@@ -122,15 +122,18 @@
                 </button>
               </div>
               <div class="row">
-                <strong>Residual WETH Hold</strong><span id="zk-hold-label">Random</span>
+                <strong>Residual WETH Hold</strong><span id="zk-hold-label">0% WETH</span>
               </div>
               <div class="hold-chips" id="zk-residual-chips" role="group" aria-label="Residual WETH hold">
-                <button type="button" data-zk-hold="0" aria-pressed="false">0%</button>
+                <button type="button" data-zk-hold="0" aria-pressed="true">0%</button>
                 <button type="button" data-zk-hold="3" aria-pressed="false">3%</button>
                 <button type="button" data-zk-hold="6" aria-pressed="false">6%</button>
                 <button type="button" data-zk-hold="10" aria-pressed="false">10%</button>
-                <button type="button" data-zk-hold="random" aria-pressed="true">Random 3–12%</button>
+                <button type="button" data-zk-hold="random" aria-pressed="false">Random 3–12%</button>
               </div>
+              <p class="small">
+                Multi-wallet splits also break amount matching with 0% left behind.
+              </p>
             </div>
             <div class="preview" id="zk-quote-card">
               <div class="row">

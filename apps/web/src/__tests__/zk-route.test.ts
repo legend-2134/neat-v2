@@ -3,7 +3,10 @@ import { Interface } from "ethers";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  ARB_ENTRY_GAS_RESERVE_ETH,
+  DEFAULT_ZK_RESIDUAL_PCT,
   ENTRY_TRANSIT_PATH_PREFIX,
+  ETH_ENTRY_GAS_RESERVE_ETH,
   EXIT_RECOVERY_PATH_PREFIX,
   PPOI_MIN_STANDBY_SECS,
   RAILGUN_SHIELD_FEE_BPS,
@@ -94,9 +97,10 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     expect(RAILGUN_SHIELD_FEE_BPS).toBe(25n);
     expect(RAILGUN_UNSHIELD_FEE_BPS).toBe(25n);
     expect(RAILGUN_TOTAL_FEE_BPS).toBe(50n);
+    expect(DEFAULT_ZK_RESIDUAL_PCT).toBe(0);
 
-    // 1.0005 ETH landed on Arbitrum -> 0.0005 ETH kept in entryEOA -> 1.0 ETH shielded
-    const ethLanded = 1_000_500_000_000_000_000n;
+    // 1.0001 ETH landed on Arbitrum -> 0.0001 ETH kept in entryEOA -> 1.0 ETH shielded
+    const ethLanded = 1_000_100_000_000_000_000n;
     const mid = computeRailgunMiddle("arbitrum", ethLanded, 10);
     expect(mid.gasReserveKeptWei).toBe(ZK_CHAINS.arbitrum.gasReserveWei);
     expect(mid.shieldableWei).toBe(1_000_000_000_000_000_000n);
@@ -111,14 +115,23 @@ describe("Railgun fee math, residual sizing & multi-leg quote aggregator", () =>
     expect(mid.netExitWethWei).toBe(
       mid.unshieldGrossWethWei - mid.unshieldFeeWei - ZK_CHAINS.arbitrum.estimatedBroadcasterGasWei,
     );
+    expect(mid.broadcasterGasSource).toBe("estimated");
     expect(mid.totalProtocolFeeWei).toBe(mid.shieldFeeWei + mid.unshieldFeeWei);
     expect(mid.totalProtocolFeeBps).toBe(50);
+
+    // Live Waku Broadcaster fee override marks broadcasterGasSource === "live_waku"
+    const liveMid = computeRailgunMiddle("arbitrum", ethLanded, DEFAULT_ZK_RESIDUAL_PCT, 160_000_000_000_000n);
+    expect(liveMid.residualWethWei).toBe(0n);
+    expect(liveMid.broadcasterGasWei).toBe(160_000_000_000_000n);
+    expect(liveMid.broadcasterGasSource).toBe("live_waku");
   });
 
-  it("enforces larger Ethereum recovery gas reserve (0.004 ETH) and rejects dust below reserve/gas", () => {
-    expect(ZK_CHAINS.arbitrum.gasReserveWei).toBe(500_000_000_000_000n);
+  it("enforces trimmed Arbitrum reserve (0.0001 ETH), Ethereum reserve (0.004 ETH), and rejects dust below reserve/gas", () => {
+    expect(ARB_ENTRY_GAS_RESERVE_ETH).toBe("0.0001");
+    expect(ETH_ENTRY_GAS_RESERVE_ETH).toBe("0.004");
+    expect(ZK_CHAINS.arbitrum.gasReserveWei).toBe(100_000_000_000_000n);
     expect(ZK_CHAINS.ethereum.gasReserveWei).toBe(4_000_000_000_000_000n);
-    expect(() => computeRailgunMiddle("arbitrum", 500_000_000_000_000n, 0)).toThrow(/recovery gas reserve/);
+    expect(() => computeRailgunMiddle("arbitrum", 100_000_000_000_000n, 0)).toThrow(/recovery gas reserve/);
     expect(() => computeRailgunMiddle("ethereum", 4_000_000_000_000_000n, 0)).toThrow(/recovery gas reserve/);
     expect(() => computeRailgunMiddle("ethereum", 8_000_000_000_000_000n, 10)).toThrow(/Broadcaster gas floor/);
   });
@@ -364,9 +377,14 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
       }),
     });
     const clarity = computeZkQuoteClarity(quote);
-    // Kept in vault (~10% residual + 0.0005 ETH reserve) is ~1 SOL (~$100)
-    expect(clarity.keptInVault.approxSolValue).toBeGreaterThan(0.95);
-    expect(clarity.keptInVault.approxSolValue).toBeLessThan(1.05);
+    // Residual (10%) and entryEOA reserve (0.0001 ETH) are strictly separated — never double-counted!
+    expect(clarity.keptInVault.residualSolValue).toBeGreaterThan(0.95);
+    expect(clarity.keptInVault.residualSolValue).toBeLessThan(1.03);
+    expect(clarity.keptInVault.entryReserveSolValue).toBeCloseTo(0.0001 * 24.95, 4);
+    expect(clarity.keptInVault.approxSolValue).toBeCloseTo(
+      clarity.keptInVault.residualSolValue + clarity.keptInVault.entryReserveSolValue,
+      8,
+    );
     // True actual fees should be ~0.8%-1.5% (NOT 11%!)
     expect(clarity.actualFees.effectiveFeePct).toBeGreaterThan(0.4);
     expect(clarity.actualFees.effectiveFeePct).toBeLessThan(2.0);
@@ -374,6 +392,40 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
       clarity.estimatedNetSolOut + clarity.keptInVault.approxSolValue,
       6,
     );
+
+    // At 0% default residual, residualSolValue === 0 while entryReserveSolValue reflects only 0.0001 ETH
+    const quoteZero = await estimateZkMultiLegQuote({
+      chain: "arbitrum",
+      solLamports: 1_000_000_000n, // 1 SOL
+      residualPct: DEFAULT_ZK_RESIDUAL_PCT,
+      broadcasterGasOverrideWei: 150_000_000_000_000n,
+      fetchDebridgeImpl: async () => ({
+        chain: "arbitrum",
+        srcLamportsIn: 1_007_400_000n,
+        srcOperatingExpenseLamports: 7_400_000n,
+        srcUsdValue: 61,
+        dstEthOutWei: 38_200_000_000_000_000n,
+        dstUsdValue: 60.8,
+        recommendedSlippageBps: 50,
+        etaSeconds: 9,
+      }),
+      fetchMayanImpl: async (p) => ({
+        quoteType: "SWIFT",
+        inputWethWei: p.amountInWei,
+        expectedSolOut: (Number(p.amountInWei) / 1e18) * 26.05,
+        minSolOut: (Number(p.amountInWei) / 1e18) * 25.8,
+        etaSeconds: 6,
+        clientEta: "6s",
+        rawQuote: {} as never,
+      }),
+    });
+    const clarityZero = computeZkQuoteClarity(quoteZero);
+    expect(clarityZero.keptInVault.residualSolValue).toBe(0);
+    expect(clarityZero.keptInVault.residualUsdValue).toBe(0);
+    expect(clarityZero.keptInVault.entryReserveEthWei).toBe(100_000_000_000_000n);
+    expect(clarityZero.keptInVault.entryReserveSolValue).toBeCloseTo(0.0001 * 26.05, 4);
+    expect(quoteZero.estimatedNetSolOut).toBeGreaterThan(0.97);
+    expect(quoteZero.railgun.broadcasterGasSource).toBe("live_waku");
   });
 
   it("hard-aborts if PPOI is not spendable or if exitRecoveryEOA collides with entryEOA", () => {

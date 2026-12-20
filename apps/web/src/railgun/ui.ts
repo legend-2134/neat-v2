@@ -7,6 +7,7 @@ import { parseUnits, SOL_DECIMALS } from "../amounts";
 import { validateAssetAddress } from "../thor-assets";
 import type { StdAccount, StdWallet } from "../wallet";
 import {
+  DEFAULT_ZK_RESIDUAL_PCT,
   ZK_CHAINS,
   recommendZkChain,
   type ZkChainKey,
@@ -33,6 +34,7 @@ import {
 import {
   initWakuBroadcaster,
   onWakuStatusChange,
+  tryGetLiveBroadcasterGasEstimateWei,
   type WakuBroadcasterUiState,
 } from "./broadcaster";
 import {
@@ -123,8 +125,9 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   let activeRail: "zk" | "monero" = "zk";
   let selectedChain: ZkChainKey = "arbitrum";
   let userPinnedChain = false;
-  let residualMode: "fixed" | "random" = "random";
-  let residualPct = sampleZkResidualPct();
+  let residualMode: "fixed" | "random" = "fixed";
+  let residualPct = DEFAULT_ZK_RESIDUAL_PCT;
+  let lastWakuBroadcasterCount = 0;
   let chunkSplitsBps: number[] = [10_000];
   let lastQuote: ZkMultiLegQuote | null = null;
   let quoteReqSeq = 0;
@@ -168,6 +171,10 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     pill.textContent = st.label;
     pill.classList.toggle("live", st.status === "connected");
     pill.classList.toggle("bad", st.status === "error");
+    if (st.wethBroadcasterCount > 0 && lastWakuBroadcasterCount === 0 && activeRail === "zk") {
+      scheduleQuoteRefresh();
+    }
+    lastWakuBroadcasterCount = st.wethBroadcasterCount;
   };
   onWakuStatusChange(applyWakuState);
 
@@ -306,6 +313,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     const opExpSol = clarity.actualFees.debridgeOpFeeSol.toFixed(5).replace(/\.?0+$/, "");
 
     // Section 1: Network & Protocol Fees (actual non-recoverable costs)
+    const gasTag = q.railgun.broadcasterGasSource === "live_waku" ? "live Waku gas" : "est. gas";
     rows.append(
       sectionHeadEl("Network & Protocol Fees"),
       rowEl(
@@ -314,7 +322,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       ),
       rowEl(
         "Railgun Shield + Unshield (0.50%)",
-        `${fmtEthShort(q.railgun.totalProtocolFeeWei)} WETH + ~${fmtEthShort(q.railgun.broadcasterGasWei)} WETH gas`,
+        `${fmtEthShort(q.railgun.totalProtocolFeeWei)} WETH + ~${fmtEthShort(q.railgun.broadcasterGasWei)} WETH (${gasTag})`,
       ),
       rowEl(
         `Leg 2 · Mayan ${q.leg2.quoteType} (Gasless Exit)`,
@@ -326,16 +334,22 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       ),
     );
 
-    // Section 2: Kept in Your Vault (NOT a fee — still owned by the user)
+    // Section 2: Kept in Your Vault (NOT a fee — accurately separated, residual row hidden at 0%)
     rows.append(
       sectionHeadEl("Kept in Your Vault — Still yours (spendable or sweepable anytime)", true),
-      rowEl(
-        `Residual kept in 0zk vault (${q.railgun.residualPct}%)`,
-        `${fmtEthShort(q.railgun.residualWethWei)} WETH (~${fmtSolNum(clarity.keptInVault.approxSolValue)} SOL · ${fmtUsd(clarity.keptInVault.approxUsdValue)})`,
-      ),
+    );
+    if (q.railgun.residualPct > 0) {
+      rows.append(
+        rowEl(
+          `Residual kept in 0zk vault (${q.railgun.residualPct}%)`,
+          `${fmtEthShort(q.railgun.residualWethWei)} WETH (~${fmtSolNum(clarity.keptInVault.residualSolValue)} SOL · ${fmtUsd(clarity.keptInVault.residualUsdValue)})`,
+        ),
+      );
+    }
+    rows.append(
       rowEl(
         "Entry EOA recovery gas reserve",
-        `${fmtEthShort(q.railgun.gasReserveKeptWei)} ETH kept in entryEOA`,
+        `${fmtEthShort(q.railgun.gasReserveKeptWei)} ETH (~${fmtSolNum(clarity.keptInVault.entryReserveSolValue)} SOL · ${fmtUsd(clarity.keptInVault.entryReserveUsdValue)})`,
       ),
     );
 
@@ -377,10 +391,12 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     try {
       const destVal = $<HTMLInputElement>("zk-dest").value.trim();
       const validDest = destVal && validateAssetAddress("SOL", destVal) === null ? destVal : undefined;
+      const liveBroadcasterGas = tryGetLiveBroadcasterGasEstimateWei(selectedChain);
       const q = await estimateZkMultiLegQuote({
         chain: selectedChain,
         solLamports: lamports,
         residualPct,
+        broadcasterGasOverrideWei: liveBroadcasterGas,
         destinationAddress: validDest,
       });
       if (reqId !== quoteReqSeq) return;
@@ -389,10 +405,12 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         selectedChain = q.recommendedChain;
         $("zk-chain-arb").setAttribute("aria-pressed", String(selectedChain === "arbitrum"));
         $("zk-chain-eth").setAttribute("aria-pressed", String(selectedChain === "ethereum"));
+        const liveRecGas = tryGetLiveBroadcasterGasEstimateWei(selectedChain);
         const qRec = await estimateZkMultiLegQuote({
           chain: selectedChain,
           solLamports: lamports,
           residualPct,
+          broadcasterGasOverrideWei: liveRecGas,
           destinationAddress: validDest,
         });
         if (reqId !== quoteReqSeq) return;

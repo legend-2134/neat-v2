@@ -80,6 +80,34 @@ export function getWakuBroadcasterState(): WakuBroadcasterUiState {
   return currentState;
 }
 
+/**
+ * Non-blocking read of the best connected Waku Broadcaster's live WETH fee estimate
+ * for a RelayAdapt exit on `chain`, using Railgun's exact formula:
+ *   feeWei = (feePerUnitGas * estimatedGasUnits * gasPriceWei) / 10^18
+ * Returns undefined if Waku is not connected or no WETH broadcaster broadcast is cached yet.
+ */
+export function tryGetLiveBroadcasterGasEstimateWei(
+  chain: ZkChainKey,
+  gasPriceWei: bigint = chain === "arbitrum" ? 100_000_000n : 15_000_000_000n,
+  estimatedGasUnits: bigint = chain === "arbitrum" ? 1_600_000n : 900_000n,
+): bigint | undefined {
+  if (!wakuSdkCache) return undefined;
+  const { waku, models } = wakuSdkCache;
+  if (!waku.WakuBroadcasterClient.isStarted()) return undefined;
+  const rgChain = getRailgunChain(models, chain);
+  const cfg = ZK_CHAINS[chain];
+  const best = waku.WakuBroadcasterClient.findBestBroadcaster(rgChain, cfg.wethAddress, true);
+  if (!best?.tokenFee?.feePerUnitGas) return undefined;
+  try {
+    const feePerUnitGas = BigInt(best.tokenFee.feePerUnitGas);
+    const maxGasWei = estimatedGasUnits * gasPriceWei;
+    const feeWei = (feePerUnitGas * maxGasWei) / 1_000_000_000_000_000_000n;
+    return feeWei > 0n ? feeWei : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function computeSnapshot(chain: ZkChainKey, rawStatus?: BroadcasterConnectionStatus): Promise<WakuBroadcasterUiState> {
   if (!wakuSdkCache) {
     return {

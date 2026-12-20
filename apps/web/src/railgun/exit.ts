@@ -317,11 +317,15 @@ export interface ZkQuoteClarityBreakdown {
   inputUsd: number;
   estimatedNetSolOut: number;
   minNetSolOut: number;
-  /** Funds STILL owned by the user in their local vaults (residual 0zk WETH + entryEOA recovery ETH). */
+  /** Funds STILL owned by the user in their local vaults (separated accurately: 0zk residual vs entryEOA gas reserve). */
   keptInVault: {
     residualWethWei: bigint;
     residualPct: number;
+    residualSolValue: number;
+    residualUsdValue: number;
     entryReserveEthWei: bigint;
+    entryReserveSolValue: number;
+    entryReserveUsdValue: number;
     totalKeptEthWei: bigint;
     approxSolValue: number;
     approxUsdValue: number;
@@ -349,9 +353,13 @@ export function computeZkQuoteClarity(quote: ZkMultiLegQuote): ZkQuoteClarityBre
         ? inputSol / ethTotalFromBridge
         : 0;
 
+  const residualSolValue = (Number(quote.railgun.residualWethWei) / 1e18) * solPerEth;
+  const residualUsdValue = residualSolValue * solUsdPrice;
+  const entryReserveSolValue = (Number(quote.railgun.gasReserveKeptWei) / 1e18) * solPerEth;
+  const entryReserveUsdValue = entryReserveSolValue * solUsdPrice;
   const totalKeptEthWei = quote.railgun.residualWethWei + quote.railgun.gasReserveKeptWei;
-  const keptSol = (Number(totalKeptEthWei) / 1e18) * solPerEth;
-  const keptUsd = keptSol * solUsdPrice;
+  const keptSol = residualSolValue + entryReserveSolValue;
+  const keptUsd = residualUsdValue + entryReserveUsdValue;
 
   const totalValuePreservedSol = quote.estimatedNetSolOut + keptSol;
   const debridgeOpFeeSol = Number(quote.leg1.srcOperatingExpenseLamports) / 1e9;
@@ -369,7 +377,11 @@ export function computeZkQuoteClarity(quote: ZkMultiLegQuote): ZkQuoteClarityBre
     keptInVault: {
       residualWethWei: quote.railgun.residualWethWei,
       residualPct: quote.railgun.residualPct,
+      residualSolValue,
+      residualUsdValue,
       entryReserveEthWei: quote.railgun.gasReserveKeptWei,
+      entryReserveSolValue,
+      entryReserveUsdValue,
       totalKeptEthWei,
       approxSolValue: keptSol,
       approxUsdValue: keptUsd,
@@ -488,7 +500,11 @@ export async function executeGaslessRailgunMayanExit(params: {
   const broadcaster = await findBestWethBroadcaster(route.chain);
   const feePerUnitGas = BigInt(broadcaster.tokenFee.feePerUnitGas);
   const minGasLimit = RELAY_ADAPT_MIN_GAS_LIMIT[route.chain];
-  const initialBroadcasterReserve = (minGasLimit * feePerUnitGas * 125n) / 100n;
+  const liveFeeData = await createEvmFailoverProvider(route.chain).getFeeData();
+  const estGasPrice = liveFeeData.gasPrice ?? liveFeeData.maxFeePerGas ?? (route.chain === "arbitrum" ? 100_000_000n : 15_000_000_000n);
+  // Railgun formula: (feePerUnitGas * gasLimit * gasPrice) / 10^18, padded 25% for pre-estimate safety.
+  const initialBroadcasterReserve =
+    (feePerUnitGas * minGasLimit * estGasPrice * 125n) / (100n * 1_000_000_000_000_000_000n);
 
   // Determine gross unshield WETH for this chunk (bounded by spendableWethWei - broadcasterReserve)
   let desiredGrossWei: bigint;

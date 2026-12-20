@@ -142,6 +142,7 @@ export interface RailgunMiddleBreakdown {
   unshieldGrossWethWei: bigint;
   unshieldFeeWei: bigint;
   broadcasterGasWei: bigint;
+  broadcasterGasSource: "live_waku" | "estimated";
   netExitWethWei: bigint;
   totalProtocolFeeWei: bigint;
   totalProtocolFeeBps: number;
@@ -221,6 +222,7 @@ export function computeRailgunMiddle(
     unshieldGrossWethWei,
     unshieldFeeWei,
     broadcasterGasWei,
+    broadcasterGasSource: broadcasterGasOverrideWei !== undefined ? "live_waku" : "estimated",
     netExitWethWei,
     totalProtocolFeeWei: shieldFeeWei + unshieldFeeWei,
     totalProtocolFeeBps: Number(RAILGUN_TOTAL_FEE_BPS),
@@ -372,6 +374,7 @@ export interface EstimateZkQuoteInput {
   chain: ZkChainKey;
   solLamports: bigint;
   residualPct: number;
+  broadcasterGasOverrideWei?: bigint;
   destinationAddress?: string;
   refundAddress?: string;
   fetchDebridgeImpl?: (p: Parameters<typeof buildDebridgeUrl>[0]) => Promise<DebridgeQuoteResult>;
@@ -395,7 +398,12 @@ export async function estimateZkMultiLegQuote(input: EstimateZkQuoteInput): Prom
 
   const usdEstimate = leg1.srcUsdValue || leg1.dstUsdValue || 0;
   const recommendedChain = recommendZkChain(usdEstimate);
-  const railgun = computeRailgunMiddle(input.chain, leg1.dstEthOutWei, input.residualPct);
+  const railgun = computeRailgunMiddle(
+    input.chain,
+    leg1.dstEthOutWei,
+    input.residualPct,
+    input.broadcasterGasOverrideWei,
+  );
   const leg2 = await mayanFn({
     chain: input.chain,
     amountInWei: railgun.netExitWethWei,

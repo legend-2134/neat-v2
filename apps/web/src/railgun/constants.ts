@@ -26,6 +26,9 @@ export interface ZkChainConfig {
   explorerTxPrefix: string;
 }
 
+export const ARB_ENTRY_GAS_RESERVE_ETH = "0.0001";
+export const ETH_ENTRY_GAS_RESERVE_ETH = "0.004";
+
 export const ZK_CHAINS: Record<ZkChainKey, ZkChainConfig> = {
   arbitrum: {
     key: "arbitrum",
@@ -40,8 +43,8 @@ export const ZK_CHAINS: Record<ZkChainKey, ZkChainConfig> = {
     relayAdapt: "0xB4F2d77bD12c6b548Ae398244d7FAD4ABCE4D89b",
     deploymentBlock: 56109834,
     poiLaunchBlock: 223895116,
-    gasReserveWei: 500_000_000_000_000n, // 0.0005 ETH
-    estimatedBroadcasterGasWei: 400_000_000_000_000n, // 0.0004 ETH
+    gasReserveWei: 100_000_000_000_000n, // 0.0001 ETH (Arbitrum L2 shield + Unshield-to-Origin gas)
+    estimatedBroadcasterGasWei: 400_000_000_000_000n, // 0.0004 ETH fallback when Waku idle
     rpcUrls: [
       "https://arb1.arbitrum.io/rpc",
       "https://arbitrum-one-rpc.publicnode.com",
@@ -96,7 +99,10 @@ export const ETHEREUM_RECOMMENDED_USD_THRESHOLD = 5_000;
 /** Railgun Private Proof of Innocence (PPOI) minimum standby period: 1 hour. */
 export const PPOI_MIN_STANDBY_SECS = 3600;
 
-/** Randomized residual WETH hold range (inclusive %) kept in the user's 0zk vault. */
+/** Default residual WETH hold percentage (0% so users receive full net SOL by default). */
+export const DEFAULT_ZK_RESIDUAL_PCT = 0;
+
+/** Randomized residual WETH hold range (inclusive %) when opt-in Random pill is chosen. */
 export const RESIDUAL_MIN_PCT = 3;
 export const RESIDUAL_MAX_PCT = 12;
 
