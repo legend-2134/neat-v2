@@ -790,7 +790,14 @@ export async function executeGaslessRailgunMayanExit(params: {
     });
   } catch (err) {
     // CRITICAL: Never leave a chunk permanently stuck in "proving" if proving or broadcast failed!
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const parts: string[] = [];
+    let cur: unknown = err;
+    for (let depth = 0; depth < 4 && cur; depth++) {
+      const m = cur instanceof Error ? cur.message : String(cur);
+      if (m && !parts.includes(m)) parts.push(m);
+      cur = cur instanceof Error ? (cur as Error & { cause?: unknown }).cause : undefined;
+    }
+    const rawMsg = parts.join(" — ") || "Unknown exit error";
     const friendly = /network error/i.test(rawMsg)
       ? "Transient network error while downloading Railgun proving artifacts — funds are still safely in your 0zk vault. Click Deliver again to retry."
       : rawMsg;

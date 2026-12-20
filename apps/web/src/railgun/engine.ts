@@ -93,6 +93,26 @@ export async function getEvmTokenBalance(
   return bal;
 }
 
+/**
+ * Normalizes affine 2-element Groth16 proof points (trimmed by @railgun-community/engine's
+ * provePOI) into the 3-element projective form required by snarkjs >= 0.8's `isValidPoint`
+ * check during `groth16.verify`, preserving full cryptographic pairing verification.
+ */
+export function normalizeSnarkProofForVerify<T extends { pi_a?: unknown; pi_b?: unknown; pi_c?: unknown }>(
+  proof: T,
+): T {
+  if (!proof || typeof proof !== "object") return proof;
+  const normG1 = (p: unknown) => (Array.isArray(p) && p.length === 2 ? [p[0], p[1], "1"] : p);
+  const normG2 = (p: unknown) =>
+    Array.isArray(p) && p.length === 2 ? [p[0], p[1], ["1", "0"]] : p;
+  return {
+    ...proof,
+    pi_a: normG1(proof.pi_a),
+    pi_b: normG2(proof.pi_b),
+    pi_c: normG1(proof.pi_c),
+  };
+}
+
 /** Lazily boots the browser Railgun Engine with IndexedDB LevelDB, IndexedDB ArtifactStore, snarkjs prover, and PPOI aggregator. */
 export async function ensureRailgunEngineStarted(): Promise<void> {
   if (engineInitPromise) return engineInitPromise;
@@ -124,10 +144,28 @@ export async function ensureRailgunEngineStarted(): Promise<void> {
       false,
     );
 
-    const snarkjsGroth16 = (snarkjsMod as unknown as { groth16?: unknown; default?: { groth16?: unknown } }).groth16 ??
-      (snarkjsMod as unknown as { default?: { groth16?: unknown } }).default?.groth16;
+    const snarkjsGroth16 = (
+      snarkjsMod as unknown as {
+        groth16?: { fullProve: (...args: unknown[]) => Promise<unknown>; verify: (...args: unknown[]) => Promise<boolean> };
+        default?: { groth16?: { fullProve: (...args: unknown[]) => Promise<unknown>; verify: (...args: unknown[]) => Promise<boolean> } };
+      }
+    ).groth16 ??
+      (
+        snarkjsMod as unknown as {
+          default?: { groth16?: { fullProve: (...args: unknown[]) => Promise<unknown>; verify: (...args: unknown[]) => Promise<boolean> } };
+        }
+      ).default?.groth16;
     if (snarkjsGroth16) {
-      wallet.getProver().setSnarkJSGroth16(snarkjsGroth16 as never);
+      wallet.getProver().setSnarkJSGroth16({
+        fullProve: snarkjsGroth16.fullProve.bind(snarkjsGroth16),
+        verify: (vkey: unknown, publicSignals: unknown, proof: unknown, logger?: unknown) =>
+          snarkjsGroth16.verify(
+            vkey,
+            publicSignals,
+            normalizeSnarkProofForVerify(proof as { pi_a?: unknown; pi_b?: unknown; pi_c?: unknown }),
+            logger,
+          ),
+      } as never);
     }
 
     wallet.setOnBalanceUpdateCallback((event: RailgunBalancesEvent) => {

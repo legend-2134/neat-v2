@@ -32,6 +32,7 @@ import {
   unlockZkVault,
   type ZkRouteRecord,
 } from "../railgun/vault";
+import { normalizeSnarkProofForVerify } from "../railgun/engine";
 import {
   assertBroadcasterSolvency,
   assertNoEntryEoaInLeg2,
@@ -777,6 +778,20 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
       expect(disclosure).toContain(`id="${id}"`);
       expect(html.split(`id="${id}"`)).toHaveLength(2);
     }
+  });
+
+  it("normalizes Railgun 2-element affine POI proofs into snarkjs 0.8 3-element projective points", () => {
+    const trimmed = {
+      pi_a: ["111", "222"],
+      pi_b: [["333", "444"], ["555", "666"]],
+      pi_c: ["777", "888"],
+    };
+    const norm = normalizeSnarkProofForVerify(trimmed);
+    expect(norm.pi_a).toEqual(["111", "222", "1"]);
+    expect(norm.pi_b).toEqual([["333", "444"], ["555", "666"], ["1", "0"]]);
+    expect(norm.pi_c).toEqual(["777", "888", "1"]);
+    // Already-projective 3-element proofs remain unchanged
+    expect(normalizeSnarkProofForVerify(norm)).toEqual(norm);
   });
 
   it("contains zero innerHTML/outerHTML/insertAdjacentHTML/eval/Math.random sinks in all new ZK files", () => {
