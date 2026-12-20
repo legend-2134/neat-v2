@@ -848,3 +848,11 @@ All four layers shipped live end-to-end (no secrets committed; `thor-owner.json`
   * Verified via `./scripts/verify-all.sh` (**ALL GATES GREEN**, `81` web unit tests incl. `wallet.test.ts`, `0` clippy warnings).
 * **Mayan SWIFT Tiered Interface Fee Payout Wallets Wired (2026-12-20):**
   * Configured public fee payout addresses in [apps/web/.env.production](file:///Users/ethangriffin/xmr-sol-ptlc/apps/web/.env.production) and Vercel Production env: EVM `0xc75184932f8e1F9810F723Cd642b6b472eF33E23`, Solana `2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg` (activating `10 / 20 / 25 bps` Mayan SWIFT `ChainReferrers` in production).
+* **FIRST FULL MAINNET END-TO-END MULTI-LEG ZK PRIVATE TRANSFER SETTLED (2026-12-20):**
+  * Live `1 SOL → Arbitrum Railgun 0zk → 1h PPOI Standby → Local Groth16 Joinsplit + POI Proofs → Anonymous Waku Broadcaster → RelayAdapt → Mayan SWIFT → Wallet B SOL` completed end-to-end on `https://neat-web-gules.vercel.app` (100% client-side, zero Neat servers).
+  * Production hardening shipped during live mainnet settlement (`95937ee`, `5b2845a`, `742cc22`, `cf1d16b`, `ca4cfcd`):
+    1. Interrupted `"proving"` chunk crash-recovery + live drawer progress + `Check delivery status` control (`exit.ts`, `ui.ts`).
+    2. Direct `TXIDVersion.V2_PoseidonMerkle` bucket balance reads (`walletForID().getTokenBalancesByBucket`) + V2-only callback filter preventing empty `V3_PoseidonMerkle` events from overwriting live V2 spendable balances (`engine.ts`).
+    3. `normalizeSnarkProofForVerify` wrapper restoring projective Z-coordinates on Railgun's trimmed 2-element affine POI proofs for `snarkjs@0.8.1` `isValidPoint` verification (`engine.ts`).
+    4. `getEVMGasTypeForTransaction(networkName, false)` (`EVMGasType.Type1`) for Railgun Broadcaster transactions (`exit.ts`).
+    5. Arbitrum L2 `max(gasPrice, maxFeePerGas, 0.03 gwei)` + `+20%` L2 broadcaster fee buffer + automatic 3-broadcaster failover with 10-minute cooldown across live WETH broadcasters (`broadcaster.ts`, `exit.ts`).
