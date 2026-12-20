@@ -57,6 +57,87 @@
           </button>
         </div>
         <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
+          <div class="rail-switch" role="group" aria-label="Private route rail">
+            <button id="rail-opt-zk" aria-pressed="true" type="button">
+              <strong>ZK Rail (Arbitrum / Ethereum)</strong>
+              <small class="zk-live-tag">LIVE NOW · deBridge → Railgun → Mayan</small>
+            </button>
+            <button id="rail-opt-monero" aria-pressed="false" type="button">
+              <strong>Native Monero (THORChain + xmr-ptlc)</strong>
+              <small id="rail-opt-monero-sub">Live 1-Way OTC · THORChain Pending</small>
+            </button>
+          </div>
+          <div id="zk-route-panel">
+            <div class="asset">
+              <div class="row">
+                <label for="zk-amount">You send (SOL)</label
+                ><span class="balance" id="zk-balance">Balance: —</span>
+              </div>
+              <div class="row amount">
+                <input
+                  id="zk-amount"
+                  inputmode="decimal"
+                  placeholder="1.00"
+                  value="1"
+                  autocomplete="off"
+                /><span class="badge">SOL</span>
+              </div>
+            </div>
+            <div class="asset">
+              <div class="row">
+                <label for="zk-dest">Destination Solana address</label
+                ><span class="meta">Fresh wallet recommended</span>
+              </div>
+              <input
+                id="zk-dest"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Paste destination SOL address (defaults to connected wallet)"
+              />
+            </div>
+            <div class="asset">
+              <div class="row">
+                <strong>Railgun Privacy Pool</strong>
+                <span class="meta">&lt; $5k Arbitrum · ≥ $5k Ethereum</span>
+              </div>
+              <div class="choices" role="group" aria-label="Railgun chain">
+                <button id="zk-chain-arb" type="button" aria-pressed="true">
+                  Arbitrum (Default &lt; $5k)
+                </button>
+                <button id="zk-chain-eth" type="button" aria-pressed="false">
+                  Ethereum (≥ $5k TVL)
+                </button>
+              </div>
+              <div class="row">
+                <strong>Residual WETH Hold</strong><span id="zk-hold-label">Random</span>
+              </div>
+              <div class="hold-chips" id="zk-residual-chips" role="group" aria-label="Residual WETH hold">
+                <button type="button" data-zk-hold="0" aria-pressed="false">0%</button>
+                <button type="button" data-zk-hold="3" aria-pressed="false">3%</button>
+                <button type="button" data-zk-hold="6" aria-pressed="false">6%</button>
+                <button type="button" data-zk-hold="10" aria-pressed="false">10%</button>
+                <button type="button" data-zk-hold="random" aria-pressed="true">Random 3–12%</button>
+              </div>
+            </div>
+            <div class="preview" id="zk-quote-card">
+              <div class="row">
+                <strong>Multi-Leg ZK Quote</strong>
+                <span id="zk-quote-meta" class="meta">Fetching live quote…</span>
+              </div>
+              <div id="zk-quote-rows" class="zk-quote-rows"></div>
+              <p id="zk-quote-warning" class="small bad" hidden></p>
+              <div class="row">
+                <button id="zk-quote-btn" type="button">Refresh ZK quote</button>
+                <span class="badge">100% Client-Side · Zero Custody</span>
+              </div>
+            </div>
+            <button id="zk-start-btn" class="primary" type="button">
+              Execute Leg 1 (SOL → Railgun 0zk) <i data-icon="right"></i>
+            </button>
+            <div id="zk-status" role="status"></div>
+            <div id="zk-routes-list" hidden></div>
+          </div>
+          <div id="xmr-route-panel" hidden>
           <div class="asset">
             <div class="row">
               <label for="route-amount">You send</label><span class="balance" id="route-balance"></span>
@@ -215,6 +296,7 @@
           </ol>
           <button class="primary" id="review">Preview private route <i data-icon="right"></i></button>
           <div role="status" id="route-status"></div>
+          </div>
         </section>
         <section role="tabpanel" id="swap-card" aria-labelledby="swap-tab" hidden>
           <div class="pair">
@@ -307,9 +389,14 @@
     </main>
     <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
       <div class="row">
-        <h2 id="wallet-card-title">XMR Vault</h2>
+        <h2 id="wallet-card-title">Local Vaults</h2>
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
+      <div class="choices" role="group" aria-label="Vault type">
+        <button id="vault-tab-xmr" type="button" aria-pressed="true">XMR Vault</button>
+        <button id="vault-tab-zk" type="button" aria-pressed="false">ZK Vault (0zk + Recovery)</button>
+      </div>
+      <div id="xmr-vault-panel">
       <div class="row">Local WASM vault<span id="vault-state" class="badge"></span></div>
       <p>Keep only swap funds here. Back up your seed offline before receiving XMR.</p>
       <label
@@ -370,6 +457,99 @@
         </details>
       </div>
       <div id="wallet-status" role="status"></div>
+      </div>
+      <div id="zk-vault-panel" hidden>
+        <div class="row">Local BIP-39 ZK Vault<span id="zk-vault-state" class="badge">New</span></div>
+        <p>
+          Single PIN-encrypted BIP-39 seed in IndexedDB derives your Railgun 0zk wallet, fresh Entry Transit
+          EOAs (m/44'/60'/0'/0/i), and distinct Exit Recovery EOAs (m/44'/60'/1'/0/i).
+        </p>
+        <label
+          >ZK Vault PIN<input
+            type="password"
+            inputmode="numeric"
+            id="zk-pin"
+            placeholder="6+ digits"
+            autocomplete="off"
+        /></label>
+        <div id="zk-import-box" hidden>
+          <label
+            >Import existing 12/24-word BIP-39 mnemonic (optional)<input
+              type="password"
+              id="zk-import-mnemonic"
+              placeholder="word1 word2 ..."
+              autocomplete="off"
+              spellcheck="false"
+          /></label>
+        </div>
+        <div class="row">
+          <button id="zk-vault-create" class="primary" type="button">Create ZK Vault</button>
+          <button id="zk-vault-import-toggle" type="button">Import mnemonic</button>
+          <button id="zk-vault-unlock" class="primary" type="button" hidden>Unlock ZK Vault</button>
+          <button id="zk-vault-lock" type="button" hidden>Lock &amp; Zeroize</button>
+        </div>
+        <div id="zk-vault-tools" hidden>
+          <h3>Railgun 0zk Address</h3>
+          <pre id="zk-address"></pre>
+          <div class="row">
+            <strong>Next Entry Transit EOA</strong>
+          </div>
+          <pre id="zk-entry-eoa"></pre>
+          <div class="row">
+            <strong>Next Exit Recovery EOA (Distinct)</strong>
+          </div>
+          <pre id="zk-exit-eoa"></pre>
+          <div class="row">
+            <button id="zk-sync-ppoi" type="button">Sync 0zk Balances &amp; PPOI</button>
+          </div>
+          <p id="zk-ppoi-balance" class="small">PPOI not synced yet.</p>
+          <details>
+            <summary>ZK Vault BIP-39 Seed Backup</summary>
+            <p>Controls your 0zk balance, Entry Transit EOAs, and Exit Recovery EOAs. Back up offline.</p>
+            <button id="zk-seed-reveal" type="button">Reveal 12-word BIP-39 seed</button>
+            <pre id="zk-seed-pre" class="hidden"></pre>
+          </details>
+          <div id="zk-recovery-panel" class="preview">
+            <strong>1-Click Emergency Recovery</strong>
+            <p class="small">
+              Funds are never frozen. Sweep landed ETH, unshield Pending/Restricted PPOI shields back to
+              entryEOA, or sweep refunded Mayan orders from exitRecoveryEOA.
+            </p>
+            <div class="row">
+              <label
+                >Chain<select id="zk-rec-chain">
+                  <option value="arbitrum">Arbitrum</option>
+                  <option value="ethereum">Ethereum</option>
+                </select></label
+              >
+              <label
+                >Route index<input id="zk-rec-index" type="number" min="0" step="1" value="0"
+              /></label>
+            </div>
+            <label
+              >Destination EVM address (for EOA sweeps)<input
+                id="zk-rec-dest"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="0x..."
+            /></label>
+            <label
+              >Shield tx hash (for Unshield to Origin)<input
+                id="zk-rec-shield-tx"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="0x... (64 hex chars)"
+            /></label>
+            <div class="choices">
+              <button id="zk-rec-sweep-entry" type="button">Sweep entryEOA</button>
+              <button id="zk-rec-unshield-origin" type="button">Unshield to Origin</button>
+              <button id="zk-rec-sweep-exit" type="button">Sweep exitRecoveryEOA</button>
+            </div>
+            <p id="zk-rec-status" role="status"></p>
+          </div>
+        </div>
+        <div id="zk-vault-status" role="status"></div>
+      </div>
     </dialog>
     <dialog id="sol-card" aria-labelledby="sol-card-title" class="">
       <div class="row">

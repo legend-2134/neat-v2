@@ -19,7 +19,14 @@
     "vitest": "^4.1.12"
   },
   "dependencies": {
-    "qrcode-generator": "^2.0.4"
+    "@mayanfinance/swap-sdk": "^16.2.0",
+    "@railgun-community/shared-models": "^8.2.3",
+    "@railgun-community/wallet": "^11.3.5",
+    "ethers": "^6.14.3",
+    "level-js": "^6.1.0",
+    "qrcode-generator": "^2.0.4",
+    "snarkjs": "^0.8.1",
+    "vite-plugin-node-polyfills": "^0.28.0"
   },
-  "description": "Neat \u2014 Non-Custodial Solana \u2194 Monero Wallet & Swap Terminal"
+  "description": "Neat — Non-Custodial Solana ↔ Monero Wallet & Swap Terminal"
 }

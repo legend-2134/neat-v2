@@ -3,6 +3,7 @@
 //   CSP_SOLANA_RPC   comma-separated Solana RPC origins
 //   CSP_THORNODE     comma-separated THORNode API origins
 //   CSP_MONERO       comma-separated Monero node / LWS origins (kept separate from Solana)
+//   CSP_ZK_RAIL      comma-separated ZK Rail origins (deBridge DLN, Mayan Swift, Railgun PPOI/IPFS/QuickSync, Arb/Eth RPCs)
 //   OTC_REWRITE_DEST optional HTTPS origin to proxy /api/otc/:path* to in vercel.json
 //   CSP_SERVICES     comma-separated relay / OTC board origins. The P2P OTC rail fetches
 //                    {VITE_OTC_BOARD_URL or the Settings URL}/api/otc/*, so that board's origin
@@ -21,6 +22,27 @@ const origin = (u) => {
 const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com").map(origin);
 const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
 const monero = list("CSP_MONERO", "https://node.sethforprivacy.com,https://mainnet.xmr.kernal.eu:18089,https://stagenet.xmr.kernal.eu:38089").map(origin);
+const defaultZkRail = [
+  // deBridge DLN
+  "https://dln.debridge.finance",
+  // Mayan Swift quote, explorer, gas, and relayer APIs
+  "https://price-api.mayan.finance",
+  "https://explorer-api.mayan.finance",
+  "https://gas-estimate.mayan.finance",
+  "https://swift-relayer-api.mayan.finance",
+  "https://relayer-api.mayan.finance",
+  // Railgun PPOI aggregator, QuickSync Subsquid indexer, and lazy IPFS Groth16 artifacts
+  "https://ppoi.fdi.network",
+  "https://rail-squid.squids.live",
+  "https://ipfs-lb.com",
+  // Verified Arbitrum & Ethereum public failover RPCs
+  "https://arb1.arbitrum.io",
+  "https://arbitrum-one-rpc.publicnode.com",
+  "https://arbitrum.drpc.org",
+  "https://ethereum-rpc.publicnode.com",
+  "https://eth.drpc.org",
+].join(",");
+const zkRail = list("CSP_ZK_RAIL", defaultZkRail).map(origin);
 const services = list("CSP_SERVICES", "").map(origin);
 const otcRewriteDest = process.env.OTC_REWRITE_DEST ? origin(process.env.OTC_REWRITE_DEST) : "";
 const overlap = monero.filter((m) => solana.some((s) => new URL(s).host === new URL(m).host));
@@ -31,15 +53,17 @@ if (thorSolOverlap.length) throw new Error(`Monero origins must not share a host
 // Turnstile (relay anti-abuse) is the only third-party origin, and only when opted in.
 const turnstile = process.env.CSP_TURNSTILE === "1" ? " https://challenges.cloudflare.com" : "";
 
+const connectOrigins = Array.from(new Set([...solana, ...thor, ...monero, ...zkRail, ...services]));
+
 export const csp = [
   "default-src 'self'",
   `script-src 'self' 'wasm-unsafe-eval'${turnstile}`,
   `frame-src${turnstile || " 'none'"}`,
-  "worker-src 'self'",
+  "worker-src 'self' blob:",
   "style-src 'self'",
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self' ${[...solana, ...thor, ...monero, ...services].join(" ")}`.trim(),
+  `connect-src 'self' ${connectOrigins.join(" ")}`.trim(),
   "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'none'",

@@ -33,6 +33,8 @@ import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
 import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
 import { connect, discoverWallets, signAndSend, signMessage, signTransaction, type SolanaChain, type StdAccount, type StdWallet } from "./wallet";
+import { mountZkUi, type ZkUiHandle } from "./railgun/ui";
+import { lockZkVault } from "./railgun/vault";
 
 type Dir = "sol_to_xmr" | "xmr_to_sol";
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -143,20 +145,27 @@ function row(label: string, value: string): HTMLElement {
 // ---------------------------------------------------------------- wallets (Solana Wallet Standard only; zero MetaMask)
 
 let solBalanceRequest = 0;
+let lastSolBalanceExact: string | undefined;
+let zkUi: ZkUiHandle | null = null;
 function refreshSolBalance(pubkey: string) {
   const req = ++solBalanceRequest;
   ui.setBalanceError("SOL");
+  zkUi?.syncSolWalletState(pubkey);
   void balanceLamports(settings.solanaRpc, pubkey).then((n) => {
     if (req !== solBalanceRequest || account?.address !== pubkey) return;
     const exact = formatUnits(n, SOL_DECIMALS);
+    lastSolBalanceExact = exact;
     ui.setBalance("SOL", exact);
+    zkUi?.syncSolWalletState(pubkey, exact);
     $("sol-account").textContent = `${pubkey}\nBalance: ${exact} SOL`;
     $("sol-status").textContent = "";
     $("sol-status").classList.remove("bad");
   }).catch((e) => {
     if (req !== solBalanceRequest || account?.address !== pubkey) return;
     const msg = (e as Error).message || "Solana RPC balance fetch failed";
+    lastSolBalanceExact = undefined;
     ui.setBalanceError("SOL", msg);
+    zkUi?.syncSolWalletState(pubkey, undefined, msg);
     $("sol-status").textContent = `SOL balance error: ${msg}`;
     $("sol-status").classList.add("bad");
   });
@@ -217,6 +226,9 @@ async function checkStoragePersistence() {
 function zeroizeVolatileSession() {
   const pinEl = $<HTMLInputElement>("pin");
   if (pinEl) pinEl.value = "";
+  const zkPinEl = $<HTMLInputElement>("zk-pin");
+  if (zkPinEl) zkPinEl.value = "";
+  lockZkVault();
   clearBackup();
   vault = null;
   lastVaultSpendablePiconeros = null;
@@ -348,6 +360,7 @@ async function refreshPool() {
         : `XMR pool PENDING LAUNCH${haltTag}`;
     ui.setPool(haltXmrChain===1?"Pending":s.status === "LIVE" ? "Live" : s.status === "PAUSED" ? "Paused" : "Pending");
     pill.className = `pill ${s.status === "LIVE" ? "live" : s.status === "PAUSED" ? "paused" : "pending"}`;
+    zkUi?.syncMoneroPoolStatus(haltXmrChain, s.status === "LIVE");
     updateRoutePreview();
     return { pools: pools.body, inbound: inbound.body, status: s.status as PoolStatus };
   } catch (e) {
@@ -2266,6 +2279,12 @@ async function main() {
   bindSettings();
   renderWallets([]);
   discoverWallets(renderWallets);
+  zkUi = mountZkUi({
+    getSolWallet: () => ({ wallet, account }),
+    getSolBalance: () => lastSolBalanceExact,
+    openSolConnect: () => $<HTMLDialogElement>("sol-card").showModal(),
+    openVaultDrawer: () => $<HTMLDialogElement>("wallet-card").showModal(),
+  });
 
   $("vault-create").addEventListener("click", () => {
     try { onVault(wasm.Vault.create($<HTMLInputElement>("pin").value, new Uint8Array())); status("Vault created. Back up the seed now."); }

@@ -242,7 +242,7 @@ export function setRoutes(
     li.setAttribute("data-state", i + 1 < visibleStep ? "done" : i + 1 === visibleStep ? "active" : ""),
   );
   el("review").hidden = !!step;
-  for (const node of el("route-card").querySelectorAll<HTMLInputElement>("input,button"))
+  for (const node of el("xmr-route-panel").querySelectorAll<HTMLInputElement>("input,button"))
     node.disabled = !!step;
   shield.lockShield(!!step);
   button("view-otc").disabled = false;
