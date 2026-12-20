@@ -32,7 +32,7 @@
         <button data-panel="wallet-card" id="wallet-open">
           <i data-icon="vault"></i><span id="private-label">Private Vault</span><span hidden id="vault-label">Create XMR Vault</span>
         </button>
-        <button data-panel="sol-card" id="connect">
+        <button id="connect" type="button">
           <i data-icon="wallet"></i><span id="sol-label">Connect Wallet</span>
         </button>
         <button data-panel="journal-card" id="activity" aria-label="Activity">
@@ -613,9 +613,13 @@
         <h2 id="sol-card-title">Connect Wallet</h2>
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
-      <p>Choose a Solana Wallet Standard provider.</p>
+      <p>Choose a Solana wallet (Wallet Standard or injected Phantom / Solflare).</p>
       <div id="wallet-buttons"></div>
       <pre id="sol-account">No wallet connected</pre>
+      <div class="row">
+        <button id="sol-retry" type="button">Retry detection</button>
+        <button id="sol-disconnect" type="button" hidden>Disconnect</button>
+      </div>
       <div id="sol-status" role="status"></div>
     </dialog>
     <dialog id="journal-card" aria-labelledby="journal-card-title" class="drawer">

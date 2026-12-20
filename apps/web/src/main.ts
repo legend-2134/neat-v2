@@ -32,7 +32,23 @@ import { DUAL_THORNODE_MAINNET, verifyMemolessRegistrationZeroTrust } from "./re
 import signerWasmUrl from "./signer-wasm/xmr_signer_wasm_bg.wasm?url";
 import qrcode from "qrcode-generator";
 import { errorMessage, thorGet } from "./thornode";
-import { connect, discoverWallets, signAndSend, signMessage, signTransaction, type SolanaChain, type StdAccount, type StdWallet } from "./wallet";
+import {
+  connectSolanaWallet,
+  disconnectSolanaWallet,
+  discoverWallets,
+  getSolanaWalletState,
+  scanAvailableWallets,
+  setSolanaWalletBalance,
+  signAndSend,
+  signMessage,
+  signTransaction,
+  subscribeSolanaWallet,
+  trySilentAutoReconnect,
+  type SolanaChain,
+  type SolanaWalletState,
+  type StdAccount,
+  type StdWallet,
+} from "./wallet";
 import { mountZkUi, type ZkUiHandle } from "./railgun/ui";
 import { lockZkVault } from "./railgun/vault";
 
@@ -142,37 +158,137 @@ function row(label: string, value: string): HTMLElement {
   return r;
 }
 
-// ---------------------------------------------------------------- wallets (Solana Wallet Standard only; zero MetaMask)
+// ---------------------------------------------------------------- wallets (Unified Solana Wallet Store: Wallet Standard + Injected Fallback, zero MetaMask)
 
 let solBalanceRequest = 0;
 let lastSolBalanceExact: string | undefined;
+let lastSyncedPubkey = "";
 let zkUi: ZkUiHandle | null = null;
+const pendingConnectResolvers: Array<(st: SolanaWalletState | null) => void> = [];
+
+function flushPendingConnect(result: SolanaWalletState | null) {
+  while (pendingConnectResolvers.length > 0) {
+    const resolve = pendingConnectResolvers.shift();
+    resolve?.(result);
+  }
+}
+
+function setSolStatus(msg: string, bad = false) {
+  const el = $("sol-status");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.toggle("bad", bad);
+}
+
 function refreshSolBalance(pubkey: string) {
   const req = ++solBalanceRequest;
   ui.setBalanceError("SOL");
-  zkUi?.syncSolWalletState(pubkey);
+  setSolanaWalletBalance(undefined, undefined);
   void balanceLamports(settings.solanaRpc, pubkey).then((n) => {
-    if (req !== solBalanceRequest || account?.address !== pubkey) return;
+    if (req !== solBalanceRequest || getSolanaWalletState().pubkey !== pubkey) return;
     const exact = formatUnits(n, SOL_DECIMALS);
     lastSolBalanceExact = exact;
-    ui.setBalance("SOL", exact);
-    zkUi?.syncSolWalletState(pubkey, exact);
-    $("sol-account").textContent = `${pubkey}\nBalance: ${exact} SOL`;
-    $("sol-status").textContent = "";
-    $("sol-status").classList.remove("bad");
+    setSolanaWalletBalance(exact, undefined);
+    setSolStatus("");
   }).catch((e) => {
-    if (req !== solBalanceRequest || account?.address !== pubkey) return;
+    if (req !== solBalanceRequest || getSolanaWalletState().pubkey !== pubkey) return;
     const msg = (e as Error).message || "Solana RPC balance fetch failed";
     lastSolBalanceExact = undefined;
-    ui.setBalanceError("SOL", msg);
-    zkUi?.syncSolWalletState(pubkey, undefined, msg);
-    $("sol-status").textContent = `SOL balance error: ${msg}`;
-    $("sol-status").classList.add("bad");
+    setSolanaWalletBalance(undefined, msg);
+    setSolStatus(`SOL balance error: ${msg}`, true);
+  });
+}
+
+function applySolanaWalletState(st: SolanaWalletState) {
+  wallet = st.wallet;
+  account = st.account;
+  lastSolBalanceExact = st.balanceExact;
+
+  const acctPre = $("sol-account");
+  const discBtn = $("sol-disconnect");
+
+  if (st.connected && st.pubkey) {
+    const pubkeyChanged = st.pubkey !== lastSyncedPubkey;
+    if (st.balanceError) {
+      ui.setAccount(st.pubkey);
+      ui.setBalanceError("SOL", st.balanceError);
+    } else {
+      ui.setAccount(st.pubkey, st.balanceExact);
+    }
+    if (acctPre) {
+      acctPre.textContent =
+        st.balanceExact !== undefined
+          ? `${st.pubkey}\nBalance: ${st.balanceExact} SOL`
+          : st.pubkey;
+    }
+    if (discBtn) discBtn.hidden = false;
+    if (!st.balanceError && !st.lastError) setSolStatus("");
+
+    if (pubkeyChanged) {
+      lastSyncedPubkey = st.pubkey;
+      resetQuote();
+      void inspectAll();
+      refreshSolBalance(st.pubkey);
+    }
+    renderWallets([...st.wallets]);
+    flushPendingConnect(st);
+  } else {
+    if (lastSyncedPubkey) {
+      lastSyncedPubkey = "";
+      solBalanceRequest++;
+      ui.clearAccount();
+      resetQuote();
+    }
+    if (acctPre) acctPre.textContent = "No wallet connected";
+    if (discBtn) discBtn.hidden = true;
+    if (st.lastError) setSolStatus(st.lastError, true);
+    renderWallets([...st.wallets]);
+  }
+}
+
+function openSolModal() {
+  const dlg = $<HTMLDialogElement>("sol-card");
+  if (!dlg.open) dlg.showModal();
+}
+
+async function requestInteractiveSolConnect(): Promise<SolanaWalletState | null> {
+  const current = getSolanaWalletState();
+  if (current.connected && current.wallet && current.account) return current;
+
+  const available = scanAvailableWallets();
+  renderWallets(available);
+
+  if (available.length === 1) {
+    setSolStatus(`Opening ${available[0].name} for approval…`);
+    try {
+      const next = await connectSolanaWallet(available[0]);
+      const dlg = $<HTMLDialogElement>("sol-card");
+      if (dlg.open) dlg.close();
+      return next;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setSolStatus(msg, true);
+      openSolModal();
+      return null;
+    }
+  }
+
+  if (available.length === 0) {
+    setSolStatus("No Solana wallet detected — install or unlock Phantom or Solflare and click Retry detection.", true);
+  } else {
+    setSolStatus("Select your Solana wallet to connect.");
+  }
+  openSolModal();
+
+  return await new Promise<SolanaWalletState | null>((resolve) => {
+    pendingConnectResolvers.push(resolve);
   });
 }
 
 function renderWallets(ws: StdWallet[]) {
   const box = $("wallet-buttons");
+  if (!box) return;
+  const activeName = getSolanaWalletState().connected ? getSolanaWalletState().providerName.toLowerCase() : "";
   const primary = ["Phantom", "Solflare", "Backpack"];
   const extras = ws.filter((w) => !primary.some((n) => n.toLowerCase() === w.name.toLowerCase()));
   const entries: Array<{ name: string; wallet?: StdWallet }> = [
@@ -181,22 +297,20 @@ function renderWallets(ws: StdWallet[]) {
   ];
   box.replaceChildren(...entries.map(({ name, wallet: w }) => {
     const b = document.createElement("button");
-    b.textContent = name + (w ? " · Connect" : " · Not detected");
+    b.type = "button";
+    const isActive = Boolean(w && activeName && w.name.toLowerCase() === activeName);
+    b.textContent = name + (!w ? " · Not detected" : isActive ? " · Connected" : " · Connect");
     b.dataset.provider = name;
     if (!w) { b.disabled = true; return b; }
     b.addEventListener("click", async () => {
       try {
-        $("sol-status").textContent = "";
-        account = await connect(w);
-        resetQuote();
-        wallet = w;
-        $("sol-account").textContent = account.address;
-        void inspectAll();
-        const pubkey = account.address;
-        ui.setAccount(pubkey);
-        $<HTMLDialogElement>("sol-card").close();
-        refreshSolBalance(pubkey);
-      } catch (e) { $("sol-status").textContent = (e as Error).message; }
+        setSolStatus(`Opening ${w.name} for approval…`);
+        await connectSolanaWallet(w);
+        const dlg = $<HTMLDialogElement>("sol-card");
+        if (dlg.open) dlg.close();
+      } catch (e) {
+        setSolStatus(e instanceof Error ? e.message : String(e), true);
+      }
     });
     return b;
   }));
@@ -1609,10 +1723,17 @@ async function startPrivateRoute() {
     return;
   }
   if (draft.source === "SOL" && (!wallet || !account)) {
-    routeStatus("Connect your Solana wallet first to sign Leg 1.", true);
-    $<HTMLDialogElement>("summary").close();
-    $<HTMLDialogElement>("sol-card").showModal();
-    return;
+    routeStatus("Requesting Solana wallet approval…");
+    const connected = await requestInteractiveSolConnect();
+    if (!connected?.connected || !wallet || !account) {
+      routeStatus(
+        connected?.lastError ||
+          getSolanaWalletState().lastError ||
+          "Solana wallet not connected — approve Phantom or Solflare and retry.",
+        true,
+      );
+      return;
+    }
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -1822,7 +1943,7 @@ async function resumePrivateRoute(id: string, activePlan?: FundingPlanInput) {
         account.address, rec.amountNative, blockhash, vaultAddr, q.body, inbound.body, Math.floor(Date.now() / 1000),
       ));
       routeStatus(`Sign Leg 1 in ${wallet.name}: ${formatUnits(BigInt(tx.lamports), SOL_DECIMALS)} SOL → local XMR vault via THORChain Streaming (30 bps)`);
-      const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN));
+      const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN, settings.solanaRpc));
       rec.leg1TxId = sig;
       rec.leg1InboundVault = tx.vault;
       rec.leg1Memo = tx.memo;
@@ -1924,7 +2045,12 @@ async function executeSwap() {
   if (addrErr) throw new Error(addrErr);
 
   if (pay === "SOL") {
-    if (!wallet || !account) throw new Error("Connect a Solana wallet first.");
+    if (!wallet || !account) {
+      const connected = await requestInteractiveSolConnect();
+      if (!connected?.connected || !wallet || !account) {
+        throw new Error(getSolanaWalletState().lastError || "Connect a Solana wallet first.");
+      }
+    }
     const path = wasm.thorQuoteSwapPath(JSON.stringify({
       from_asset: ASSETS.SOL.thorAsset,
       to_asset: ASSETS[receive].thorAsset,
@@ -1943,7 +2069,7 @@ async function executeSwap() {
       ? wasm.buildSolToXmrTx(account.address, amountNative.toString(), blockhash, dest, q.body, inbound.body, Math.floor(Date.now() / 1000))
       : wasm.buildSolInboundSwapTx(account.address, amountNative.toString(), blockhash, ASSETS[receive].thorAsset, dest, q.body, inbound.body, Math.floor(Date.now() / 1000)));
     status(`Sign in ${wallet.name}: ${formatUnits(BigInt(tx.lamports), SOL_DECIMALS)} SOL to THORChain vault ${tx.vault}\nmemo ${tx.memo}`);
-    const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN));
+    const sig = base58Encode(await signAndSend(wallet, account, base64ToBytes(tx.transaction_base64), SOL_CHAIN, settings.solanaRpc));
     status(`Sent ${sig}. Tracking on THORChain…`);
     refreshSolBalance(account.address);
     void track(sig, receive);
@@ -2277,15 +2403,19 @@ async function main() {
   ui.initialized(!!store.get("xmr-sol-vault"));
   renderSettings();
   bindSettings();
-  renderWallets([]);
-  discoverWallets(renderWallets);
   zkUi = mountZkUi({
-    getSolWallet: () => ({ wallet, account }),
-    getSolBalance: () => lastSolBalanceExact,
+    getSolWallet: () => {
+      const st = getSolanaWalletState();
+      return { wallet: st.wallet, account: st.account };
+    },
+    getSolBalance: () => getSolanaWalletState().balanceExact ?? lastSolBalanceExact,
     getSolanaRpc: () => settings.solanaRpc,
-    openSolConnect: () => $<HTMLDialogElement>("sol-card").showModal(),
+    openSolConnect: openSolModal,
+    ensureSolConnected: requestInteractiveSolConnect,
     openVaultDrawer: () => $<HTMLDialogElement>("wallet-card").showModal(),
   });
+  // Passive auto-reconnect only if the wallet already pre-authorized this origin (strictly { silent: true }).
+  void trySilentAutoReconnect();
 
   $("vault-create").addEventListener("click", () => {
     try { onVault(wasm.Vault.create($<HTMLInputElement>("pin").value, new Uint8Array())); status("Vault created. Back up the seed now."); }
@@ -2444,4 +2574,36 @@ ui.mount(
   },
 );
 for (const id of ["amount", "dest"]) $(id).addEventListener("input", resetQuote);
+
+// Bind unified Solana wallet controls & start discovery immediately (BEFORE WASM init!)
+// so early wallet-standard:register-wallet events are never missed and Connect works immediately.
+subscribeSolanaWallet(applySolanaWalletState);
+discoverWallets(renderWallets);
+$("connect").addEventListener("click", () => {
+  if (getSolanaWalletState().connected) {
+    renderWallets(scanAvailableWallets());
+    openSolModal();
+  } else {
+    void requestInteractiveSolConnect();
+  }
+});
+$("sol-retry").addEventListener("click", () => {
+  const found = scanAvailableWallets();
+  renderWallets(found);
+  setSolStatus(
+    found.length
+      ? `Detected ${found.map((w) => w.name).join(", ")}. Choose a wallet to connect.`
+      : "No Solana wallet detected — install or unlock Phantom or Solflare and retry.",
+    found.length === 0,
+  );
+});
+$("sol-disconnect").addEventListener("click", async () => {
+  await disconnectSolanaWallet();
+  const dlg = $<HTMLDialogElement>("sol-card");
+  if (dlg.open) dlg.close();
+});
+$("sol-card").addEventListener("close", () => {
+  flushPendingConnect(getSolanaWalletState().connected ? getSolanaWalletState() : null);
+});
+
 void main().catch(() => { $("wallet-status").textContent = $("route-status").textContent = "Vault module unavailable. Reload to retry."; });

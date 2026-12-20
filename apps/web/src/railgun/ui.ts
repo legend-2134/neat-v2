@@ -5,7 +5,13 @@
 import { formatEther, isAddress } from "ethers";
 import { formatUnits, parseUnits, SOL_DECIMALS } from "../amounts";
 import { validateAssetAddress } from "../thor-assets";
-import type { StdAccount, StdWallet } from "../wallet";
+import {
+  getSolanaWalletState,
+  subscribeSolanaWallet,
+  type SolanaWalletState,
+  type StdAccount,
+  type StdWallet,
+} from "../wallet";
 import {
   DEFAULT_ZK_RESIDUAL_PCT,
   ZK_CHAINS,
@@ -56,6 +62,7 @@ export interface ZkUiDeps {
   getSolBalance: () => string | undefined;
   getSolanaRpc: () => string;
   openSolConnect: () => void;
+  ensureSolConnected: () => Promise<SolanaWalletState | null>;
   openVaultDrawer: () => void;
 }
 
@@ -307,7 +314,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
         : `${residualPct}% WETH`;
   }
 
-  function syncSolDisplay() {
+  function syncSolDisplay(prevPubkey = "") {
     const balEl = $("zk-balance");
     if (solBalance !== undefined) {
       const [w, f = ""] = solBalance.split(".");
@@ -325,10 +332,26 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       balEl.title = "";
     }
     const destInput = $<HTMLInputElement>("zk-dest");
-    if (solPubkey && !destInput.value.trim()) {
-      destInput.value = solPubkey;
+    const curVal = destInput.value.trim();
+    if (solPubkey) {
+      if (!curVal || (prevPubkey && curVal === prevPubkey)) {
+        destInput.value = solPubkey;
+      }
+    } else if (prevPubkey && curVal === prevPubkey) {
+      destInput.value = "";
+    }
+    if (solPubkey && $("zk-status").textContent.toLowerCase().includes("connect")) {
+      setZkStatus("");
     }
   }
+
+  subscribeSolanaWallet((st) => {
+    const prev = solPubkey;
+    solPubkey = st.connected ? st.pubkey : "";
+    solBalance = st.connected ? st.balanceExact : undefined;
+    solBalanceErr = st.connected ? st.balanceError : undefined;
+    syncSolDisplay(prev);
+  });
 
   function renderQuoteCard(q: ZkMultiLegQuote | null, errMsg?: string) {
     const card = $("zk-quote-card");
@@ -460,12 +483,13 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
       const destVal = $<HTMLInputElement>("zk-dest").value.trim();
       const validDest = destVal && validateAssetAddress("SOL", destVal) === null ? destVal : undefined;
       const liveBroadcasterGas = tryGetLiveBroadcasterGasEstimateWei(selectedChain);
+      const activePubkey = getSolanaWalletState().pubkey || solPubkey || undefined;
       const q = await estimateZkMultiLegQuote({
         chain: selectedChain,
         solLamports: lamports,
         residualPct,
         broadcasterGasOverrideWei: liveBroadcasterGas,
-        userSolAddress: solPubkey || undefined,
+        userSolAddress: activePubkey,
         destinationAddress: validDest,
       });
       if (reqId !== quoteReqSeq) return;
@@ -480,6 +504,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
           solLamports: lamports,
           residualPct,
           broadcasterGasOverrideWei: liveRecGas,
+          userSolAddress: activePubkey,
           destinationAddress: validDest,
         });
         if (reqId !== quoteReqSeq) return;
@@ -950,11 +975,23 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
 
   async function handleStartZkLeg1() {
     if (busy) return;
-    const { wallet, account } = deps.getSolWallet();
+    const storeState = getSolanaWalletState();
+    let wallet = storeState.wallet ?? deps.getSolWallet().wallet;
+    let account = storeState.account ?? deps.getSolWallet().account;
     if (!wallet || !account) {
-      setZkStatus("Connect your Solana wallet first.", true);
-      deps.openSolConnect();
-      return;
+      setZkStatus("Requesting Solana wallet approval…");
+      const connected = await deps.ensureSolConnected();
+      const refreshed = getSolanaWalletState();
+      wallet = connected?.wallet ?? refreshed.wallet ?? deps.getSolWallet().wallet;
+      account = connected?.account ?? refreshed.account ?? deps.getSolWallet().account;
+      if (!wallet || !account) {
+        const errMsg =
+          refreshed.lastError ||
+          "Solana wallet not connected — approve Phantom or Solflare popup and retry.";
+        setZkStatus(errMsg, true);
+        return;
+      }
+      setZkStatus("");
     }
 
     const inputs = getDestInputs();
@@ -1259,10 +1296,11 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     setPrivateRail,
     getPrivateRail: () => activeRail,
     syncSolWalletState(pubkey: string, balance?: string, balanceError?: string) {
+      const prev = solPubkey;
       solPubkey = pubkey;
       solBalance = balance;
       solBalanceErr = balanceError;
-      syncSolDisplay();
+      syncSolDisplay(prev);
     },
     syncMoneroPoolStatus(haltXmrChain: number | null, xmrPoolLive: boolean) {
       const sub = $("rail-opt-monero-sub");

@@ -694,6 +694,10 @@ td button.primary {
 .note {
   display: block;
 }
+dialog:not([open]) {
+  display: none;
+  pointer-events: none;
+}
 dialog {
   width: min(425px, calc(100% - 24px));
   max-height: 92dvh;

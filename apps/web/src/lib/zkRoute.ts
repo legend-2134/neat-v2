@@ -985,7 +985,7 @@ export async function executeZkLeg1(params: ExecuteZkLeg1Params): Promise<ZkRout
     }
 
     params.onStatus?.(`Approve ${bridgeName} Solana transaction in wallet…`, route);
-    const sigBytes = await signAndSend(params.wallet, params.account, txBytes, "solana:mainnet");
+    const sigBytes = await signAndSend(params.wallet, params.account, txBytes, "solana:mainnet", params.solanaRpcUrl);
     route.solanaTxSig = base58Encode(sigBytes);
     route.phase = "debridge_submitted";
     await saveZkRoute(route);

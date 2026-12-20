@@ -164,6 +164,19 @@ export function setAccount(pubkey: string, balance?: string) {
   }
   drawTokens();
 }
+export function clearAccount() {
+  const prev = sol;
+  sol = "";
+  delete balances.SOL;
+  delete balanceErrors.SOL;
+  el("sol-label").title = "";
+  el("sol-label").textContent = "Connect Wallet";
+  if (pair.receive === "SOL" && prev && field("dest").value === prev) {
+    field("dest").value = "";
+    reset();
+  }
+  drawTokens();
+}
 export function setBalanceError(token: Token, err?: string) {
   if (err) {
     balanceErrors[token] = err;
