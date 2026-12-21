@@ -119,12 +119,13 @@ pub fn compute_shield_blinded_commitment_hex(
 /// Query Railgun QuickSync Subsquid for a specific shield by `npk` hex (crash recovery + shield confirmation).
 fn query_quicksync_shield_by_npk(
     chain_id: u64,
+    tree_number: u16,
     npk_hex: &str,
 ) -> Result<Option<LiveShieldInfo>, String> {
     let url = quicksync_url_for_chain(chain_id)?;
     let npk_lower = npk_hex.to_lowercase();
     let query = format!(
-        r#"{{ commitments(where: {{ commitmentType_eq: ShieldCommitment, preimage: {{ npk_eq: "{npk_lower}" }} }}, limit: 1, orderBy: treePosition_DESC) {{ treeNumber treePosition hash blockTimestamp }} }}"#
+        r#"{{ commitments(where: {{ treeNumber_eq: {tree_number}, commitmentType_eq: ShieldCommitment }}, limit: 1000, orderBy: treePosition_DESC) {{ treeNumber treePosition blockTimestamp ... on ShieldCommitment {{ preimage {{ npk }} }} }} }}"#
     );
     let resp = ureq::post(url)
         .set("content-type", "application/json")
@@ -137,10 +138,15 @@ fn query_quicksync_shield_by_npk(
         .pointer("/data/commitments")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "quicksync_npk_schema_err".to_string())?;
-    let Some(c) = arr.first() else {
+    let Some(c) = arr.iter().find(|item| {
+        item.pointer("/preimage/npk")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case(&npk_lower))
+            .unwrap_or(false)
+    }) else {
         return Ok(None);
     };
-    let tree_number = c["treeNumber"]
+    let found_tree = c["treeNumber"]
         .as_u64()
         .ok_or_else(|| "quicksync_bad_tree".to_string())? as u16;
     let block_timestamp = c["blockTimestamp"]
@@ -149,7 +155,7 @@ fn query_quicksync_shield_by_npk(
         .or_else(|| c["blockTimestamp"].as_u64())
         .ok_or_else(|| "quicksync_bad_ts".to_string())?;
     Ok(Some(LiveShieldInfo {
-        tree_number,
+        tree_number: found_tree,
         block_timestamp,
     }))
 }
@@ -414,7 +420,6 @@ async fn fetch_pending_jobs_resilient(
                     for j in list {
                         by_id.insert(j.job_id, j);
                     }
-                    fetched_from_chain = true;
                     break;
                 }
                 Ok(Err(e)) => logger.log("0x00000000", 0, "sapphire_poll", &e),
@@ -540,8 +545,9 @@ async fn tick_single_job(
         let npk_fr = Bn254Fr::from_str(&job.npk_dec).map_err(|_| "invalid_npk".to_string())?;
         let npk_hex = format!("0x{}", hex::encode(fr_to_be_bytes(npk_fr)));
         let cid = chain.chain_id();
+        let tn = job.tree_number;
         if let Ok(Some(existing)) =
-            tokio::task::spawn_blocking(move || query_quicksync_shield_by_npk(cid, &npk_hex))
+            tokio::task::spawn_blocking(move || query_quicksync_shield_by_npk(cid, tn, &npk_hex))
                 .await
                 .map_err(|_| "qs_join_err".to_string())?
         {

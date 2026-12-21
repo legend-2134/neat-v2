@@ -398,7 +398,15 @@ pub fn process_sealed_job(
     let r_nonce = BabyJubFr::rand(&mut rng);
     let r8 = BjjPoint::base8().mul_bjj_scalar(r_nonce);
     let eddsa_h = poseidon5([r8.x, r8.y, pub_key.x, pub_key.y, sighash]);
-    let s_l = r_nonce + bn254_mod_l(eddsa_h) * sk_sub;
+    // Circomlib `EdDSAPoseidonVerifier` checks `S * BASE8 == R8 + h * (8 * A)`.
+    // Support both unshifted subgroup scalars (`A = sk * BASE8` -> `sk_eff = 8 * sk mod l`)
+    // and pre-multiplied circomlib scalars (`8 * A = sk * BASE8` -> `sk_eff = sk`).
+    let sk_eff = if BjjPoint::base8().mul_bjj_scalar(sk_sub) == pub_key {
+        sk_sub * BabyJubFr::from(8u64)
+    } else {
+        sk_sub
+    };
+    let s_l = r_nonce + bn254_mod_l(eddsa_h) * sk_eff;
     let s_fp = bjj_to_bn254(s_l);
     if !verify_eddsa_equation(pub_key, r8, s_fp, eddsa_h) {
         logger.log(&job_id_hex, chain.chain_id(), "sign", "eddsa_selfcheck_fail");
