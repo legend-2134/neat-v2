@@ -17,6 +17,18 @@ interface ImportMetaEnv {
   /** Optional Neat on-chain Mayan SWIFT referrer fee payout addresses (EVM 0x... and Solana base58). */
   readonly VITE_NEAT_FEE_EVM_ADDRESS?: string;
   readonly VITE_NEAT_FEE_SOL_ADDRESS?: string;
+  /** Neat v2 One-Click Consumer Rail contract & Oasis ROFL endpoints. */
+  readonly VITE_ARB_EXIT_ROUTER?: string;
+  readonly VITE_ARB_SHIELD_FACTORY?: string;
+  readonly VITE_ETH_EXIT_ROUTER?: string;
+  readonly VITE_ETH_SHIELD_FACTORY?: string;
+  readonly VITE_SAPPHIRE_RPC_URL?: string;
+  readonly VITE_SAPPHIRE_JOB_QUEUE?: string;
+  readonly VITE_ROFL_APP_ID?: string;
+  readonly VITE_ROFL_RELAY_URL?: string;
+  readonly VITE_ROFL_X25519_PUBKEY_FALLBACK?: string;
+  readonly VITE_COMPLIANCE_API_URL?: string;
+  readonly VITE_LEG1_APP_FEE_BPS?: string;
 }
 interface ImportMeta {
   readonly env: ImportMetaEnv;

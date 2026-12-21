@@ -1,0 +1,500 @@
+// Bit-for-bit Track B (`NeatExitRouter.sol`, `ShieldForwarderFactory.sol`) EIP-712 / EIP-3009 / ABI
+// and Track C (`crates/neat-rofl/src/crypto.rs`) ephemeral X25519 + HKDF-SHA256 + AES-256-GCM sealing.
+//
+// Cross-verified in Vitest against:
+//   - `contracts/evm/test/vectors/exit_intent_v2.json`
+//   - `crates/neat-rofl/tests/vectors/x25519_seal_v2.json`
+
+import { gcm } from "@noble/ciphers/aes.js";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { hkdf } from "@noble/hashes/hkdf";
+import { sha256 } from "@noble/hashes/sha256";
+import {
+  AbiCoder,
+  SigningKey,
+  concat,
+  getAddress,
+  getBytes,
+  getCreate2Address,
+  hexlify,
+  keccak256,
+  toUtf8Bytes,
+  type Wallet,
+} from "ethers";
+import { base58Decode } from "../base58";
+import { ZERO_MAYAN_REFERRER } from "./config";
+
+const abi = AbiCoder.defaultAbiCoder();
+
+export const SEALED_ENVELOPE_VERSION = 1;
+export const SEALED_OVERHEAD_BYTES = 1 + 32 + 12 + 16;
+export const MAX_SEALED_PAYLOAD_BYTES = 4096;
+const HKDF_SEAL_SALT = toUtf8Bytes("neat-rofl-x25519-v2");
+
+const EIP712_DOMAIN_TYPEHASH = keccak256(
+  toUtf8Bytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+);
+const NEAT_EXIT_ROUTER_NAME_HASH = keccak256(toUtf8Bytes("NeatExitRouter"));
+const NEAT_EXIT_ROUTER_VERSION_HASH = keccak256(toUtf8Bytes("2"));
+const EXIT_INTENT_TYPEHASH = keccak256(
+  toUtf8Bytes("ExitIntent(address exitEOA,uint256 usdcAmount,bytes32 exitParamsHash)"),
+);
+const TRANSFER_WITH_AUTH_TYPEHASH = keccak256(
+  toUtf8Bytes(
+    "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)",
+  ),
+);
+
+const EXECUTE_WITH_AUTH_SELECTOR = keccak256(
+  toUtf8Bytes(
+    "executeWithAuth(address,uint256,(bytes32,address,uint16,uint64,uint64,uint256,uint64,bytes32),(uint256,uint256,bytes32,uint8,bytes32,bytes32),bytes)",
+  ),
+).slice(0, 10);
+
+const PREDICT_ADDRESS_SELECTOR = keccak256(
+  toUtf8Bytes("predictAddress((bytes32,bytes32[3],bytes32,address,uint64,uint256))"),
+).slice(0, 10);
+
+const EMERGENCY_REFUND_SELECTOR = keccak256(
+  toUtf8Bytes("emergencyRefund((bytes32,bytes32[3],bytes32,address,uint64,uint256))"),
+).slice(0, 10);
+
+export interface TrackBExitParams {
+  destSolanaWallet: string; // bytes32 hex (32-byte raw Solana pubkey)
+  exitRecoveryEoa: string; // 20-byte EVM address
+  maxSlippageBps: number; // uint16 <= 1000
+  notBefore: number; // uint64
+  auctionDuration: number; // uint64 (60..3600)
+  maxKeeperTipUsdc: bigint; // uint256
+  gasDropSol: bigint; // uint64 (1e8 normalized SOL)
+  salt: string; // bytes32 hex
+}
+
+export interface TrackBEip3009Auth {
+  validAfter: number; // uint256
+  validBefore: number; // uint256
+  nonce: string; // bytes32 hex
+  v: number; // uint8 (27 or 28)
+  r: string; // bytes32 hex
+  s: string; // bytes32 hex
+}
+
+export interface TrackBShieldParams {
+  npk: string; // bytes32 hex
+  encryptedBundle: [string, string, string]; // bytes32[3]
+  shieldKey: string; // bytes32 hex
+  recoveryAddr: string; // 20-byte EVM address
+  refundAfter: number; // uint64
+  maxKeeperTipUsdc: bigint; // uint256
+}
+
+/** Exact JSON wire shape expected by `crates/neat-rofl/src/crypto.rs::RoflJobPayload`. */
+export interface RoflJobPayloadWire {
+  job_id: string;
+  chain_id: number;
+  token: string;
+  tree_number: number;
+  scan_window_start: number;
+  scan_window_end: number;
+  created_at_unix: number;
+  target_dwell_unix: number;
+  exit_jitter_secs: number;
+  tranche_usdc: number;
+  exit_eoa: string;
+  unshield_to_origin_addr: string;
+  spending_key_scalar_dec: string;
+  public_key_x_dec: string;
+  public_key_y_dec: string;
+  nullifying_key_dec: string;
+  npk_dec: string;
+  random_in_dec: string;
+  random_change_dec: string;
+  eip3009_auth: {
+    from: string;
+    to: string;
+    value: number;
+    valid_after: number;
+    valid_before: number;
+    nonce: string;
+    v: number;
+    r: string;
+    s: string;
+  };
+  exit_intent_sig: string;
+  exit_params: {
+    wallet_b_solana: string;
+    min_out_lamports: number;
+    keeper_tip_usdc: number;
+    deadline_unix: number;
+    mayan_referrer: string;
+    exit_router_contract: string;
+  };
+  shield_forwarder?: {
+    factory_addr: string;
+    predicted_forwarder: string;
+    npk: string;
+    encrypted_bundle: [string, string, string];
+    shield_key: string;
+    recovery_addr: string;
+    refund_after: number;
+    max_keeper_tip_usdc: number;
+  };
+}
+
+/** Converts a Solana base58 public key into 32-byte `0x...` hex (`bytes32`). */
+export function solanaPubkeyToBytes32Hex(base58Addr: string): string {
+  const raw = base58Decode(base58Addr.trim());
+  if (raw.length !== 32) {
+    throw new Error(`Invalid Solana public key byte length: ${raw.length}`);
+  }
+  return hexlify(raw);
+}
+
+/** Exact match to `NeatExitRouter.DOMAIN_SEPARATOR()`. */
+export function computeNeatExitDomainSeparator(
+  chainId: number,
+  verifyingContract: string,
+): string {
+  return keccak256(
+    abi.encode(
+      ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+      [
+        EIP712_DOMAIN_TYPEHASH,
+        NEAT_EXIT_ROUTER_NAME_HASH,
+        NEAT_EXIT_ROUTER_VERSION_HASH,
+        BigInt(chainId),
+        getAddress(verifyingContract),
+      ],
+    ),
+  );
+}
+
+/** Exact match to `NeatExitRouter.hashExitParams(ExitParams)`. */
+export function hashExitParams(p: TrackBExitParams): string {
+  return keccak256(
+    abi.encode(
+      [
+        "tuple(bytes32 destSolanaWallet, address exitRecoveryEOA, uint16 maxSlippageBps, uint64 notBefore, uint64 auctionDuration, uint256 maxKeeperTipUsdc, uint64 gasDropSol, bytes32 salt)",
+      ],
+      [
+        [
+          p.destSolanaWallet,
+          getAddress(p.exitRecoveryEoa),
+          p.maxSlippageBps,
+          BigInt(p.notBefore),
+          BigInt(p.auctionDuration),
+          p.maxKeeperTipUsdc,
+          p.gasDropSol,
+          p.salt,
+        ],
+      ],
+    ),
+  );
+}
+
+/** Exact match to `NeatExitRouter.hashExitIntent(exitEOA, usdcAmount, exitParamsHash)`. */
+export function hashExitIntent(
+  chainId: number,
+  verifyingContract: string,
+  exitEoa: string,
+  usdcAmount: bigint,
+  exitParamsHash: string,
+): string {
+  const structHash = keccak256(
+    abi.encode(
+      ["bytes32", "address", "uint256", "bytes32"],
+      [EXIT_INTENT_TYPEHASH, getAddress(exitEoa), usdcAmount, exitParamsHash],
+    ),
+  );
+  const domainSep = computeNeatExitDomainSeparator(chainId, verifyingContract);
+  return keccak256(concat(["0x1901", domainSep, structHash]));
+}
+
+/** Signs `ExitIntent` with `exitEoa` (enforcing EIP-2 low-S) returning 65-byte `0x{r}{s}{v}` hex. */
+export function signExitIntent(
+  exitEoaWallet: Wallet,
+  chainId: number,
+  verifyingContract: string,
+  usdcAmount: bigint,
+  p: TrackBExitParams,
+): { exitParamsHash: string; digest: string; signatureHex: string } {
+  const exitParamsHash = hashExitParams(p);
+  const digest = hashExitIntent(
+    chainId,
+    verifyingContract,
+    exitEoaWallet.address,
+    usdcAmount,
+    exitParamsHash,
+  );
+  const sk = new SigningKey(exitEoaWallet.privateKey);
+  const sig = sk.sign(digest);
+  const vHex = sig.v.toString(16).padStart(2, "0");
+  const signatureHex = `0x${sig.r.slice(2)}${sig.s.slice(2)}${vHex}`;
+  return { exitParamsHash, digest, signatureHex };
+}
+
+/** Exact match to `abi.encodeCall(NeatExitRouter.executeWithAuth, (...))`. */
+export function encodeExecuteWithAuthCalldata(
+  exitEoa: string,
+  usdcAmount: bigint,
+  p: TrackBExitParams,
+  auth: TrackBEip3009Auth,
+  intentSigHex: string,
+): string {
+  const sigBytes = getBytes(intentSigHex);
+  if (sigBytes.length !== 65) {
+    throw new Error(`Invalid ExitIntent signature length: ${sigBytes.length}`);
+  }
+  const encodedArgs = abi.encode(
+    [
+      "address",
+      "uint256",
+      "tuple(bytes32,address,uint16,uint64,uint64,uint256,uint64,bytes32)",
+      "tuple(uint256,uint256,bytes32,uint8,bytes32,bytes32)",
+      "bytes",
+    ],
+    [
+      getAddress(exitEoa),
+      usdcAmount,
+      [
+        p.destSolanaWallet,
+        getAddress(p.exitRecoveryEoa),
+        p.maxSlippageBps,
+        BigInt(p.notBefore),
+        BigInt(p.auctionDuration),
+        p.maxKeeperTipUsdc,
+        p.gasDropSol,
+        p.salt,
+      ],
+      [
+        BigInt(auth.validAfter),
+        BigInt(auth.validBefore),
+        auth.nonce,
+        auth.v,
+        auth.r,
+        auth.s,
+      ],
+      intentSigHex,
+    ],
+  );
+  return `${EXECUTE_WITH_AUTH_SELECTOR}${encodedArgs.slice(2)}`;
+}
+
+/** Computes Native USDC EIP-712 `DOMAIN_SEPARATOR()` (`name = "USD Coin"`, `version = "2"`). */
+export function computeUsdcDomainSeparator(
+  chainId: number,
+  usdcAddress: string,
+  domainName = "USD Coin",
+  domainVersion = "2",
+): string {
+  return keccak256(
+    abi.encode(
+      ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+      [
+        EIP712_DOMAIN_TYPEHASH,
+        keccak256(toUtf8Bytes(domainName)),
+        keccak256(toUtf8Bytes(domainVersion)),
+        BigInt(chainId),
+        getAddress(usdcAddress),
+      ],
+    ),
+  );
+}
+
+/** Pre-signs Native USDC EIP-3009 `TransferWithAuthorization` from `exitEoa` to `NeatExitRouter`. */
+export function signUsdcTransferWithAuthorization(params: {
+  exitEoaWallet: Wallet;
+  chainId: number;
+  usdcAddress: string;
+  toRouterAddress: string;
+  valueUsdc: bigint;
+  validAfter: number;
+  validBefore: number;
+  nonceHex: string;
+  domainName?: string;
+  domainVersion?: string;
+}): TrackBEip3009Auth & { digest: string } {
+  const from = getAddress(params.exitEoaWallet.address);
+  const to = getAddress(params.toRouterAddress);
+  const structHash = keccak256(
+    abi.encode(
+      ["bytes32", "address", "address", "uint256", "uint256", "uint256", "bytes32"],
+      [
+        TRANSFER_WITH_AUTH_TYPEHASH,
+        from,
+        to,
+        params.valueUsdc,
+        BigInt(params.validAfter),
+        BigInt(params.validBefore),
+        params.nonceHex,
+      ],
+    ),
+  );
+  const domainSep = computeUsdcDomainSeparator(
+    params.chainId,
+    params.usdcAddress,
+    params.domainName ?? "USD Coin",
+    params.domainVersion ?? "2",
+  );
+  const digest = keccak256(concat(["0x1901", domainSep, structHash]));
+  const sk = new SigningKey(params.exitEoaWallet.privateKey);
+  const sig = sk.sign(digest);
+  return {
+    validAfter: params.validAfter,
+    validBefore: params.validBefore,
+    nonce: params.nonceHex,
+    v: sig.v,
+    r: sig.r,
+    s: sig.s,
+    digest,
+  };
+}
+
+/** ABI-encodes `ShieldForwarderFactory.ShieldParams` (8 static 32-byte words). */
+export function abiEncodeShieldParams(p: TrackBShieldParams): string {
+  return abi.encode(
+    ["tuple(bytes32,bytes32[3],bytes32,address,uint64,uint256)"],
+    [
+      [
+        p.npk,
+        p.encryptedBundle,
+        p.shieldKey,
+        getAddress(p.recoveryAddr),
+        BigInt(p.refundAfter),
+        p.maxKeeperTipUsdc,
+      ],
+    ],
+  );
+}
+
+/** Exact match to `ShieldForwarderFactory.computeSalt(ShieldParams)`. */
+export function computeShieldSalt(p: TrackBShieldParams): string {
+  return keccak256(abiEncodeShieldParams(p));
+}
+
+/** Local EIP-1014 CREATE2 prediction matching `ShieldForwarderFactory.predictAddress(p)`. */
+export function predictShieldForwarderLocal(
+  factoryAddress: string,
+  initCodeHash: string,
+  p: TrackBShieldParams,
+): string {
+  return getCreate2Address(getAddress(factoryAddress), computeShieldSalt(p), initCodeHash);
+}
+
+export function encodePredictShieldForwarderCalldata(p: TrackBShieldParams): string {
+  return `${PREDICT_ADDRESS_SELECTOR}${abiEncodeShieldParams(p).slice(2)}`;
+}
+
+export function encodeEmergencyRefundCalldata(p: TrackBShieldParams): string {
+  return `${EMERGENCY_REFUND_SELECTOR}${abiEncodeShieldParams(p).slice(2)}`;
+}
+
+// --- Ephemeral X25519 + HKDF-SHA256 + AES-256-GCM Job Sealing (Bit-for-Bit Rust Match) ---
+
+export interface DeterministicSealOutput {
+  sealed: Uint8Array;
+  ephemeralPubkey: Uint8Array;
+  aeadKey: Uint8Array;
+}
+
+function deriveSealAeadKey(
+  sharedSecret: Uint8Array,
+  ephPub: Uint8Array,
+  rxPub: Uint8Array,
+): Uint8Array {
+  const info = new Uint8Array(64);
+  info.set(ephPub, 0);
+  info.set(rxPub, 32);
+  return hkdf(sha256, sharedSecret, HKDF_SEAL_SALT, info, 32);
+}
+
+/**
+ * Deterministic seal matching `crates/neat-rofl/src/crypto.rs::seal_bytes_deterministic`.
+ * Strictly for cross-language test vector verification — production callers MUST use `sealRoflJobPayload`.
+ */
+export function sealBytesDeterministic(
+  enclavePubkeyBytes: Uint8Array,
+  ephSecretBytes: Uint8Array,
+  nonceBytes: Uint8Array,
+  jobIdBytes: Uint8Array,
+  plaintext: Uint8Array,
+): DeterministicSealOutput {
+  if (enclavePubkeyBytes.length !== 32) throw new Error("enclavePubkey must be 32 bytes");
+  if (ephSecretBytes.length !== 32) throw new Error("ephSecret must be 32 bytes");
+  if (nonceBytes.length !== 12) throw new Error("nonce must be 12 bytes");
+  if (jobIdBytes.length !== 32) throw new Error("jobId must be 32 bytes");
+
+  const ephPub = x25519.getPublicKey(ephSecretBytes);
+  const shared = x25519.getSharedSecret(ephSecretBytes, enclavePubkeyBytes);
+  const aeadKey = deriveSealAeadKey(shared, ephPub, enclavePubkeyBytes);
+
+  const cipher = gcm(aeadKey, nonceBytes, jobIdBytes);
+  const ct = cipher.encrypt(plaintext);
+
+  const sealed = new Uint8Array(1 + 32 + 12 + ct.length);
+  sealed[0] = SEALED_ENVELOPE_VERSION;
+  sealed.set(ephPub, 1);
+  sealed.set(nonceBytes, 33);
+  sealed.set(ct, 45);
+
+  if (sealed.length > MAX_SEALED_PAYLOAD_BYTES) {
+    throw new Error(`Sealed payload ${sealed.length} exceeds 4096-byte NeatJobQueue cap`);
+  }
+  return { sealed, ephemeralPubkey: ephPub, aeadKey };
+}
+
+/**
+ * Seals a `RoflJobPayloadWire` client-side to the enclave's Oasis Sapphire X25519 pubkey using OS CSPRNG.
+ * Enforces zero Mayan referrer (`0x0000...0000`) and `<= 4096`-byte ciphertext limit.
+ */
+export function sealRoflJobPayload(
+  enclavePubkeyHex: string,
+  jobIdHex: string,
+  payload: RoflJobPayloadWire,
+): Uint8Array {
+  if (payload.exit_params.mayan_referrer.toLowerCase() !== ZERO_MAYAN_REFERRER) {
+    throw new Error("Hard invariant violation: Leg 2 Mayan referrer must be 0x0");
+  }
+  const enclavePub = getBytes(enclavePubkeyHex);
+  const jobId = getBytes(jobIdHex);
+  const plaintext = toUtf8Bytes(JSON.stringify(payload));
+  const ephSecret = new Uint8Array(32);
+  const nonce = new Uint8Array(12);
+  crypto.getRandomValues(ephSecret);
+  crypto.getRandomValues(nonce);
+
+  try {
+    const out = sealBytesDeterministic(enclavePub, ephSecret, nonce, jobId, plaintext);
+    out.aeadKey.fill(0);
+    return out.sealed;
+  } finally {
+    ephSecret.fill(0);
+    nonce.fill(0);
+    plaintext.fill(0);
+  }
+}
+
+/** Opens a sealed payload (used in cross-language roundtrip tests). */
+export function openBytesWithSecret(
+  enclaveSecretBytes: Uint8Array,
+  jobIdBytes: Uint8Array,
+  sealed: Uint8Array,
+): Uint8Array {
+  if (sealed.length < SEALED_OVERHEAD_BYTES || sealed.length > MAX_SEALED_PAYLOAD_BYTES) {
+    throw new Error("Invalid sealed payload length");
+  }
+  if (sealed[0] !== SEALED_ENVELOPE_VERSION) {
+    throw new Error(`Unsupported envelope version: ${sealed[0]}`);
+  }
+  const ephPub = sealed.slice(1, 33);
+  const nonce = sealed.slice(33, 45);
+  const ct = sealed.slice(45);
+  const rxPub = x25519.getPublicKey(enclaveSecretBytes);
+  const shared = x25519.getSharedSecret(enclaveSecretBytes, ephPub);
+  const aeadKey = deriveSealAeadKey(shared, ephPub, rxPub);
+  try {
+    return gcm(aeadKey, nonce, jobIdBytes).decrypt(ct);
+  } finally {
+    aeadKey.fill(0);
+  }
+}

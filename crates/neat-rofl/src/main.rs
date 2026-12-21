@@ -9,7 +9,9 @@ use neat_rofl::queue::{
     build_relay_router, IpRateLimiter, RelayApiState, DEFAULT_POW_DIFFICULTY_BITS,
     DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_REFILL_SECS,
 };
-use neat_rofl::worker::{run_rofl_dry_run_fork, RoflDryRunForkOpts};
+use neat_rofl::worker::{
+    run_full_arbitrum_pipeline_fork_e2e, run_rofl_dry_run_fork, RoflDryRunForkOpts,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,14 @@ struct Cli {
     /// Run full `--dry-run-fork` E2E verification (X25519 + PPOI gate + 01x02.zkey prove + Arbitrum fork verify + Zero-PII audit).
     #[arg(long)]
     dry_run_fork: bool,
+
+    /// Run complete unbroken Arbitrum One Anvil fork pipeline (`deployAndShield -> Railgun Shield -> +3600s -> transact -> NeatExitRouter -> MayanForwarder2 -> MayanSwift V2`).
+    #[arg(long)]
+    full_pipeline_e2e: bool,
+
+    /// Path to compiled `contracts/evm/out` artifacts for `--full-pipeline-e2e`.
+    #[arg(long, default_value = "contracts/evm/out")]
+    contracts_out_dir: PathBuf,
 
     /// Use deterministic in-memory mock instead of `/run/rofl-appd.sock` (dev/test ONLY).
     #[arg(long)]
@@ -61,6 +71,61 @@ struct Cli {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if cli.full_pipeline_e2e {
+        let rpc = match cli.fork_rpc_url {
+            Some(r) => r,
+            None => {
+                eprintln!("--full-pipeline-e2e requires --fork-rpc-url http://127.0.0.1:18545");
+                return ExitCode::FAILURE;
+            }
+        };
+        match run_full_arbitrum_pipeline_fork_e2e(
+            &rpc,
+            &cli.wasm_01x02,
+            &cli.zkey_01x02,
+            &cli.contracts_out_dir,
+        )
+        .await
+        {
+            Ok(rep) => {
+                println!("NEAT-ROFL --full-pipeline-e2e PASSED");
+                println!("  factory_addr               : {}", rep.factory_addr);
+                println!("  router_addr                : {}", rep.router_addr);
+                println!("  predicted_forwarder        : {}", rep.predicted_forwarder);
+                println!(
+                    "  railgun_shield             : tree={} leaf={} value={} change_utxo={}",
+                    rep.shield_tree_number,
+                    rep.shield_leaf_index,
+                    rep.shielded_value_usdc,
+                    rep.change_utxo_usdc
+                );
+                println!("  effective_dwell_unix       : {}", rep.effective_dwell_unix);
+                println!("  witness_ms                 : {:.2} ms", rep.witness_ms);
+                println!("  groth16_prove_ms           : {:.2} ms", rep.prove_ms);
+                println!("  transact_tx_hash           : {}", rep.transact_tx_hash);
+                println!("  exit_tx_hash               : {}", rep.exit_tx_hash);
+                println!("  mayan_order_hash           : {}", rep.mayan_order_hash);
+                println!(
+                    "  mayan_events               : ForwardedERC20={} OrderCreated={}",
+                    rep.forwarded_erc20_emitted, rep.order_created_emitted
+                );
+                println!(
+                    "  zero_balance_invariants    : fwd_usdc={} router_usdc={} exit_eoa_eth={}",
+                    rep.forwarder_usdc_after, rep.router_usdc_after, rep.exit_eoa_eth_wei
+                );
+                println!(
+                    "  zero_pii_log_audit_passed  : {}",
+                    rep.zero_pii_log_audit_passed
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("NEAT-ROFL --full-pipeline-e2e FAILED: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if cli.dry_run_fork {
         let opts = RoflDryRunForkOpts {

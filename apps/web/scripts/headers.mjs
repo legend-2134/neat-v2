@@ -40,12 +40,14 @@ const defaultZkRail = [
   // Waku DNS-over-HTTPS peer discovery (ENR tree resolution)
   "https://cloudflare-dns.com",
   "https://dns.google",
-  // Verified Arbitrum & Ethereum public failover RPCs
+  // Verified Arbitrum, Ethereum & Oasis Sapphire public failover RPCs
   "https://arb1.arbitrum.io",
   "https://arbitrum-one-rpc.publicnode.com",
   "https://arbitrum.drpc.org",
   "https://ethereum-rpc.publicnode.com",
   "https://eth.drpc.org",
+  "https://sapphire.oasis.io",
+  "https://testnet.sapphire.oasis.io",
 ].join(",");
 const zkRail = list("CSP_ZK_RAIL", defaultZkRail).map(origin);
 const services = list("CSP_SERVICES", "").map(origin);

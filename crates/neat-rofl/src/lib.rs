@@ -13,11 +13,15 @@ pub mod zkey;
 #[cfg(test)]
 mod tests {
     use crate::appd::RoflAppdClient;
-    use crate::crypto::{open_job_payload, seal_job_payload, RoflJobPayload};
+    use crate::crypto::{
+        open_job_payload, seal_bytes_deterministic, seal_job_payload, RoflJobPayload,
+        ShieldForwarderJob,
+    };
     use crate::logging::AuditLogger;
     use crate::policy::{
-        validate_enclave_job_policy, validate_track_b_exit_params, EnclavePolicy,
-        MAX_BETA_TRANCHE_USDC,
+        validate_enclave_job_policy, validate_shield_forwarder_policy,
+        validate_track_b_exit_params, EnclavePolicy, MAX_BETA_TRANCHE_USDC,
+        MAX_SHIELD_KEEPER_TIP_USDC,
     };
     use crate::queue::{
         build_relay_router, decode_pending_jobs_return, encode_claim_and_complete_calldata,
@@ -27,9 +31,13 @@ mod tests {
     };
     use crate::router::{
         compute_domain_separator, encode_execute_with_auth_calldata, hash_exit_intent,
-        hash_exit_params, TrackBEip3009Auth, TrackBExitParams,
+        hash_exit_params, predict_shield_forwarder_address, ShieldParamsAbi, TrackBEip3009Auth,
+        TrackBExitParams, ARBITRUM_NEAT_EXIT_ROUTER_HEX,
     };
-    use crate::worker::{replica_stagger_secs, run_rofl_dry_run_fork, RoflDryRunForkOpts};
+    use crate::worker::{
+        compute_effective_dwell_unix, evaluate_ingress_shield_watcher, replica_stagger_secs,
+        run_rofl_dry_run_fork, IngressWatchOutcome, RoflDryRunForkOpts,
+    };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use neat_coprover::config::{
@@ -92,6 +100,7 @@ mod tests {
                 mayan_referrer: NEAT_V2_MAYAN_REFERRER_HEX.to_string(),
                 exit_router_contract: router.to_string(),
             },
+            shield_forwarder: None,
         };
         (p, job_id)
     }
@@ -484,5 +493,257 @@ mod tests {
         assert_eq!(rep.flagged_sapphire_status, QUEUE_STATUS_ABORTED_TO_ORIGIN);
         assert!(rep.flagged_router_forbidden);
         assert!(rep.zero_pii_log_audit_passed);
+    }
+
+    #[tokio::test]
+    async fn test_shield_forwarder_policy_ingress_watcher_and_dwell_anchor() {
+        let appd = RoflAppdClient::local_dev_mock("ingress-test");
+        let keys = appd.derive_enclave_keys().await.unwrap();
+        let logger = AuditLogger::capturing();
+
+        let (mut job, job_id) = sample_payload();
+        let factory = [0x55u8; 20];
+        let init_hash = [0xAAu8; 32];
+        let npk = [0x12u8; 32];
+        let abi_p = ShieldParamsAbi {
+            npk,
+            encrypted_bundle: [[0x01u8; 32], [0x02u8; 32], [0x03u8; 32]],
+            shield_key: [0x04u8; 32],
+            recovery_addr: parse_evm_address(&job.unshield_to_origin_addr).unwrap(),
+            refund_after: job.created_at_unix + 86_400,
+            max_keeper_tip_usdc: 250_000,
+        };
+        let predicted = predict_shield_forwarder_address(factory, init_hash, &abi_p);
+
+        job.shield_forwarder = Some(ShieldForwarderJob {
+            factory_addr: format!("0x{}", hex::encode(factory)),
+            predicted_forwarder: format!("0x{}", hex::encode(predicted)),
+            npk: format!("0x{}", hex::encode(npk)),
+            encrypted_bundle: [
+                format!("0x{}", hex::encode([0x01u8; 32])),
+                format!("0x{}", hex::encode([0x02u8; 32])),
+                format!("0x{}", hex::encode([0x03u8; 32])),
+            ],
+            shield_key: format!("0x{}", hex::encode([0x04u8; 32])),
+            recovery_addr: job.unshield_to_origin_addr.clone(),
+            refund_after: abi_p.refund_after,
+            max_keeper_tip_usdc: abi_p.max_keeper_tip_usdc,
+        });
+
+        // 1. Valid policy passes with CREATE2 verification
+        validate_shield_forwarder_policy(
+            &job,
+            job.shield_forwarder.as_ref().unwrap(),
+            None,
+            Some(init_hash),
+        )
+        .unwrap();
+
+        // 2. Rejects tip > $5.00, refund_after < +24h, recovery != origin, and wrong CREATE2 address
+        let mut bad_tip = job.shield_forwarder.clone().unwrap();
+        bad_tip.max_keeper_tip_usdc = MAX_SHIELD_KEEPER_TIP_USDC + 1;
+        assert_eq!(
+            validate_shield_forwarder_policy(&job, &bad_tip, None, None),
+            Err("shield_keeper_tip_exceeds_5_usdc")
+        );
+
+        let mut bad_refund = job.shield_forwarder.clone().unwrap();
+        bad_refund.refund_after = job.created_at_unix + 86_399;
+        assert_eq!(
+            validate_shield_forwarder_policy(&job, &bad_refund, None, None),
+            Err("shield_refund_after_below_24h")
+        );
+
+        let mut bad_rec = job.shield_forwarder.clone().unwrap();
+        bad_rec.recovery_addr = job.exit_eoa.clone();
+        assert_eq!(
+            validate_shield_forwarder_policy(&job, &bad_rec, None, None),
+            Err("shield_recovery_mismatch_origin")
+        );
+
+        let mut bad_pred = job.shield_forwarder.clone().unwrap();
+        bad_pred.predicted_forwarder = format!("0x{}", "77".repeat(20));
+        assert_eq!(
+            validate_shield_forwarder_policy(&job, &bad_pred, None, Some(init_hash)),
+            Err("predicted_forwarder_create2_mismatch")
+        );
+
+        // 3. Ingress watcher states: Waiting -> Stagger -> Ready -> Expired
+        let now = job.created_at_unix + 100;
+        assert_eq!(
+            evaluate_ingress_shield_watcher(
+                &job_id,
+                &job,
+                &keys,
+                50_000_000, // too small for 100 USDC tranche
+                None,
+                25,
+                25,
+                None,
+                Some(init_hash),
+                0,
+                now,
+                &logger
+            )
+            .unwrap(),
+            IngressWatchOutcome::WaitingForDeposit
+        );
+
+        // Replica 2 must wait 30s stagger after deposit first seen
+        assert_eq!(
+            evaluate_ingress_shield_watcher(
+                &job_id,
+                &job,
+                &keys,
+                102_000_000,
+                Some(now),
+                25,
+                25,
+                None,
+                Some(init_hash),
+                2,
+                now + 10,
+                &logger
+            )
+            .unwrap(),
+            IngressWatchOutcome::WaitingReplicaStagger {
+                ready_at_unix: now + 30
+            }
+        );
+
+        // Replica 0 (or after stagger) -> ReadyDeployAndShield
+        match evaluate_ingress_shield_watcher(
+            &job_id,
+            &job,
+            &keys,
+            102_000_000,
+            Some(now),
+            25,
+            25,
+            None,
+            Some(init_hash),
+            0,
+            now,
+            &logger,
+        )
+        .unwrap()
+        {
+            IngressWatchOutcome::ReadyDeployAndShield {
+                predicted_forwarder,
+                expected_shielded_usdc,
+                keeper_tip_usdc,
+                calldata,
+                ..
+            } => {
+                assert_eq!(predicted_forwarder, predicted);
+                assert_eq!(keeper_tip_usdc, 250_000);
+                assert!(expected_shielded_usdc > 100_250_626);
+                assert_eq!(calldata.len(), 4 + 9 * 32);
+            }
+            other => panic!("expected ReadyDeployAndShield, got {other:?}"),
+        }
+
+        // Past refund_after without deposit -> ExpiredRefundable
+        match evaluate_ingress_shield_watcher(
+            &job_id,
+            &job,
+            &keys,
+            0,
+            None,
+            25,
+            25,
+            None,
+            Some(init_hash),
+            0,
+            abi_p.refund_after,
+            &logger,
+        )
+        .unwrap()
+        {
+            IngressWatchOutcome::ExpiredRefundable {
+                sapphire_claim_calldata,
+            } => {
+                assert_eq!(sapphire_claim_calldata.len(), 68);
+                assert_eq!(sapphire_claim_calldata[67], QUEUE_STATUS_ABORTED_TO_ORIGIN);
+            }
+            other => panic!("expected ExpiredRefundable, got {other:?}"),
+        }
+
+        // 4. Dwell anchoring strictly enforces `max(target_dwell, shield_block_timestamp + 3600)`
+        let slow_bridge_shield_ts = job.created_at_unix + 420; // 7m bridge delay
+        assert_eq!(
+            compute_effective_dwell_unix(job.target_dwell_unix, slow_bridge_shield_ts),
+            slow_bridge_shield_ts + 3_600
+        );
+        assert_eq!(
+            compute_effective_dwell_unix(job.created_at_unix + 28_800, slow_bridge_shield_ts),
+            job.created_at_unix + 28_800
+        );
+        assert_eq!(
+            ARBITRUM_NEAT_EXIT_ROUTER_HEX,
+            "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4"
+        );
+    }
+
+    #[test]
+    fn test_export_and_verify_x25519_seal_v2_vector() {
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let enclave_sk_bytes = [0x11u8; 32];
+        let eph_sk_bytes = [0x22u8; 32];
+        let nonce_bytes = [0x33u8; 12];
+        let mut job_id = [0u8; 32];
+        job_id[0] = 0xCA;
+        job_id[1] = 0xFE;
+        job_id[2] = 0xBA;
+        job_id[3] = 0xBE;
+
+        let enclave_sk = StaticSecret::from(enclave_sk_bytes);
+        let enclave_pk = PublicKey::from(&enclave_sk);
+
+        let (mut payload, _) = sample_payload();
+        payload.job_id = format!("0x{}", hex::encode(job_id));
+        payload.exit_params.exit_router_contract = ARBITRUM_NEAT_EXIT_ROUTER_HEX.to_string();
+        payload.eip3009_auth.to = ARBITRUM_NEAT_EXIT_ROUTER_HEX.to_string();
+        let plaintext_str = serde_json::to_string(&payload).unwrap();
+
+        let det = seal_bytes_deterministic(
+            enclave_pk.as_bytes(),
+            eph_sk_bytes,
+            nonce_bytes,
+            &job_id,
+            plaintext_str.as_bytes(),
+        )
+        .unwrap();
+        let sealed = det.sealed;
+        let eph_pk_bytes = det.eph_pubkey;
+        let aead_key = det.aead_key;
+
+        // Round-trip open_job_payload verification
+        let opened = open_job_payload(&enclave_sk, &job_id, &sealed).unwrap();
+        assert_eq!(opened.job_id, payload.job_id);
+        assert_eq!(opened.tranche_usdc, payload.tranche_usdc);
+
+        // Export canonical cross-language vector for apps/web Vitest
+        let vec_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");
+        std::fs::create_dir_all(&vec_dir).unwrap();
+        let vec_json = serde_json::json!({
+            "envelope_version": 1,
+            "hkdf_salt_utf8": "neat-rofl-x25519-v2",
+            "enclave_secret_hex": format!("0x{}", hex::encode(enclave_sk_bytes)),
+            "enclave_pubkey_hex": format!("0x{}", hex::encode(enclave_pk.as_bytes())),
+            "ephemeral_secret_hex": format!("0x{}", hex::encode(eph_sk_bytes)),
+            "ephemeral_pubkey_hex": format!("0x{}", hex::encode(eph_pk_bytes)),
+            "nonce_hex": format!("0x{}", hex::encode(nonce_bytes)),
+            "job_id_hex": format!("0x{}", hex::encode(job_id)),
+            "derived_aead_key_hex": format!("0x{}", hex::encode(aead_key)),
+            "plaintext_utf8": plaintext_str,
+            "sealed_hex": format!("0x{}", hex::encode(&sealed)),
+        });
+        std::fs::write(
+            vec_dir.join("x25519_seal_v2.json"),
+            serde_json::to_string_pretty(&vec_json).unwrap() + "\n",
+        )
+        .unwrap();
     }
 }

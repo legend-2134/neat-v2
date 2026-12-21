@@ -269,8 +269,11 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     activeRail = rail;
     $("private-label").hidden = rail !== "zk";
     $("vault-label").hidden = rail === "zk";
+    $("rail-opt-v2")?.setAttribute("aria-pressed", "false");
     $("rail-opt-zk").setAttribute("aria-pressed", String(rail === "zk"));
     $("rail-opt-monero").setAttribute("aria-pressed", String(rail === "monero"));
+    const v2Panel = $("v2-route-panel");
+    if (v2Panel) v2Panel.hidden = true;
     $("zk-route-panel").hidden = rail !== "zk";
     $("xmr-route-panel").hidden = rail !== "monero";
     if (rail === "zk") {

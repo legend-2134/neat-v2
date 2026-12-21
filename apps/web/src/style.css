@@ -1511,3 +1511,24 @@ dialog details {
 #zk-hero .vault-indicator:before{flex:none}
 #zk-advanced .key-row strong{font-weight:500}
 #zk-vault-panel .bad{overflow-wrap:anywhere}
+
+/* Neat v2 4-Field 1-Click Consumer Rail */
+.rail-switch-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+#v2-route-panel{display:grid;gap:12px}
+#v2-route-panel .asset,#v2-route-panel .preview{border-radius:16px;border-color:rgba(255,255,255,.08)}
+#v2-route-panel .asset{display:grid;gap:10px}
+#v2-route-panel .row{flex-wrap:wrap}
+#v2-route-panel .row.amount{flex-wrap:nowrap}
+#v2-route-panel .amount .badge{flex:none;font-size:14px;padding:7px 14px}
+#v2-route-panel .amount input{flex:1}
+#v2-route-panel .v2-tranche-row{justify-content:space-between;align-items:center;gap:8px}
+#v2-route-panel .v2-disclosure{text-align:center;color:var(--muted);margin-top:-4px}
+#v2-route-panel .v2-preview{display:grid;gap:10px}
+#v2-route-panel .v2-divider{height:1px;background:var(--line);margin:8px 0}
+#v2-route-panel .v2-recovery-box{display:grid;gap:8px}
+#v2-route-panel .v2-confirm-card{display:grid;gap:10px;border-color:#26a17b55}
+#v2-route-panel #v2-receipt-pre{max-height:240px;overflow:auto;font-size:11px;line-height:1.45}
+#v2-status:empty{display:none}
+@media(max-width:520px){
+  .rail-switch-3{grid-template-columns:1fr}
+}

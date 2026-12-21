@@ -19,6 +19,27 @@ pub const SEALED_OVERHEAD_BYTES: usize = 1 + 32 + 12 + 16;
 /// Matches `NeatJobQueue.MAX_PAYLOAD_BYTES`.
 pub const MAX_SEALED_PAYLOAD_BYTES: usize = 4096;
 
+/// On-chain `ShieldForwarderFactory.ShieldParams` embedded inside the sealed job payload so
+/// `neat-rofl` can autonomously watch `predicted_forwarder` and submit `deployAndShield(...)`
+/// even after the user closes Chrome right after signing Leg 1 on Solana.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ShieldForwarderJob {
+    pub factory_addr: String,
+    pub predicted_forwarder: String,
+    /// `bytes32` hex encoding of `npk` (big-endian BN254 scalar).
+    pub npk: String,
+    /// Railgun `ShieldCiphertext.encryptedBundle` (`bytes32[3]` hex strings).
+    pub encrypted_bundle: [String; 3],
+    /// Railgun `ShieldCiphertext.shieldKey` (`bytes32` hex string).
+    pub shield_key: String,
+    /// Immutable 24h escape hatch address (MUST equal `unshield_to_origin_addr`).
+    pub recovery_addr: String,
+    /// Unix timestamp (`>= created_at_unix + 86400`) after which `emergencyRefund` unlocks.
+    pub refund_after: u64,
+    /// Capped USDC keeper tip (`<= 5_000_000` = `$5.00`).
+    pub max_keeper_tip_usdc: u128,
+}
+
 /// Plaintext job secret decrypted ONLY inside TDX enclave RAM and zeroized automatically on drop.
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RoflJobPayload {
@@ -55,6 +76,9 @@ pub struct RoflJobPayload {
     /// Mode B exit parameters (`mayan_referrer` MUST be `0x0`).
     #[zeroize(skip)]
     pub exit_params: ExitParams,
+    /// Autonomous Leg 1 CREATE2 `ShieldForwarderFactory.deployAndShield` parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shield_forwarder: Option<ShieldForwarderJob>,
 }
 
 fn derive_aead_key(shared_secret: &[u8; 32], eph_pub: &[u8; 32], rx_pub: &[u8; 32]) -> [u8; 32] {
@@ -67,6 +91,54 @@ fn derive_aead_key(shared_secret: &[u8; 32], eph_pub: &[u8; 32], rx_pub: &[u8; 3
     key
 }
 
+/// Output of `seal_bytes_deterministic` for cross-language test vectors.
+pub struct DeterministicSealResult {
+    pub sealed: Vec<u8>,
+    pub eph_pubkey: [u8; 32],
+    pub aead_key: [u8; 32],
+}
+
+/// Seal arbitrary plaintext bytes using caller-provided ephemeral key and nonce.
+/// Strictly for deterministic cross-language test vector verification — production code MUST use `seal_job_payload` (`OsRng`).
+pub fn seal_bytes_deterministic(
+    enclave_pubkey_bytes: &[u8; 32],
+    eph_secret_bytes: [u8; 32],
+    nonce_bytes: [u8; 12],
+    job_id_bytes: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<DeterministicSealResult, String> {
+    let rx_pub = PublicKey::from(*enclave_pubkey_bytes);
+    let eph_secret = StaticSecret::from(eph_secret_bytes);
+    let eph_pub = PublicKey::from(&eph_secret);
+    let shared = eph_secret.diffie_hellman(&rx_pub);
+    let aead_key = derive_aead_key(shared.as_bytes(), eph_pub.as_bytes(), enclave_pubkey_bytes);
+
+    let cipher = Aes256Gcm::new_from_slice(&aead_key).map_err(|_| "cipher_init_error")?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: job_id_bytes,
+            },
+        )
+        .map_err(|_| "seal_encrypt_error")?;
+
+    let mut out = Vec::with_capacity(1 + 32 + 12 + ct.len());
+    out.push(SEALED_ENVELOPE_VERSION);
+    out.extend_from_slice(eph_pub.as_bytes());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    if out.len() > MAX_SEALED_PAYLOAD_BYTES {
+        return Err("sealed_payload_exceeds_4096_bytes".to_string());
+    }
+    Ok(DeterministicSealResult {
+        sealed: out,
+        eph_pubkey: *eph_pub.as_bytes(),
+        aead_key,
+    })
+}
+
 /// Seal a `RoflJobPayload` to the enclave's published X25519 public key (client-side helper & tests).
 /// Enforces `<= 4096` bytes to match `NeatJobQueue.MAX_PAYLOAD_BYTES`.
 pub fn seal_job_payload(
@@ -75,41 +147,24 @@ pub fn seal_job_payload(
     payload: &RoflJobPayload,
 ) -> Result<Vec<u8>, String> {
     let mut plaintext = serde_json::to_vec(payload).map_err(|_| "payload_serialize_error")?;
-    let rx_pub = PublicKey::from(*enclave_pubkey_bytes);
     let mut eph_raw = [0u8; 32];
     OsRng.fill_bytes(&mut eph_raw);
-    let eph_secret = StaticSecret::from(eph_raw);
-    eph_raw.zeroize();
-    let eph_pub = PublicKey::from(&eph_secret);
-
-    let shared = eph_secret.diffie_hellman(&rx_pub);
-    let mut aead_key = derive_aead_key(shared.as_bytes(), eph_pub.as_bytes(), enclave_pubkey_bytes);
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let cipher = Aes256Gcm::new_from_slice(&aead_key).map_err(|_| "cipher_init_error")?;
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &plaintext,
-                aad: job_id_bytes,
-            },
-        )
-        .map_err(|_| "seal_encrypt_error")?;
+    let res = seal_bytes_deterministic(
+        enclave_pubkey_bytes,
+        eph_raw,
+        nonce_bytes,
+        job_id_bytes,
+        &plaintext,
+    );
+    eph_raw.zeroize();
+    nonce_bytes.zeroize();
     plaintext.zeroize();
-    aead_key.zeroize();
-
-    let mut out = Vec::with_capacity(1 + 32 + 12 + ct.len());
-    out.push(SEALED_ENVELOPE_VERSION);
-    out.extend_from_slice(eph_pub.as_bytes());
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct);
-
-    if out.len() > MAX_SEALED_PAYLOAD_BYTES {
-        return Err("sealed_payload_exceeds_4096_bytes".to_string());
-    }
-    Ok(out)
+    let mut det = res?;
+    det.aead_key.zeroize();
+    Ok(det.sealed)
 }
 
 /// Decrypt an X25519-sealed `RoflJobPayload` strictly inside TDX enclave memory.

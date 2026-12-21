@@ -57,17 +57,129 @@
           </button>
         </div>
         <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
-          <div class="rail-switch" role="group" aria-label="Private route rail">
-            <button id="rail-opt-zk" aria-pressed="true" type="button">
-              <strong>Private (ZK)</strong>
-              <small class="zk-live-tag">Arbitrum or Ethereum</small>
+          <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail">
+            <button id="rail-opt-v2" aria-pressed="true" type="button">
+              <strong>One-Click (v2)</strong>
+              <small class="zk-live-tag">1 Sig · Close Tab</small>
+            </button>
+            <button id="rail-opt-zk" aria-pressed="false" type="button">
+              <strong>Self-Hosted ZK</strong>
+              <small class="zk-live-tag">Browser Prover (v1)</small>
             </button>
             <button id="rail-opt-monero" aria-pressed="false" type="button">
               <strong>Native Monero</strong>
               <small id="rail-opt-monero-sub">Live 1-Way OTC · THORChain Pending</small>
             </button>
           </div>
-          <div id="zk-route-panel">
+          <div id="v2-route-panel">
+            <div class="asset">
+              <div class="row">
+                <label for="v2-amount">Amount (SOL)</label
+                ><span class="balance" id="v2-balance">Balance: —</span>
+              </div>
+              <div class="row amount">
+                <input
+                  id="v2-amount"
+                  inputmode="decimal"
+                  placeholder="2.00"
+                  value="2"
+                  autocomplete="off"
+                /><span class="badge">SOL</span>
+              </div>
+              <div class="row v2-tranche-row">
+                <span id="v2-tranche-pill" class="pill">Estimating…</span>
+                <span id="v2-chain-pill" class="meta">Auto Arbitrum / Ethereum</span>
+              </div>
+            </div>
+            <div class="asset">
+              <div class="row">
+                <label for="v2-dest">Recipient (Wallet B)</label>
+                <span class="meta">Distinct Solana wallet</span>
+              </div>
+              <div class="row">
+                <input
+                  id="v2-dest"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Paste fresh Solana destination address"
+                />
+              </div>
+              <p id="v2-dest-hint" class="small">
+                Use a fresh destination Solana wallet (distinct from Wallet A).
+              </p>
+            </div>
+            <div class="asset">
+              <div class="row">
+                <strong>Privacy Level</strong>
+                <span class="meta">Dwell + randomized exit jitter</span>
+              </div>
+              <div class="choices" role="group" aria-label="Privacy level">
+                <button id="v2-privacy-standard" type="button" aria-pressed="true">
+                  Standard (1–2h)
+                </button>
+                <button id="v2-privacy-deep" type="button" aria-pressed="false">
+                  Deep (8–24h)
+                </button>
+              </div>
+            </div>
+            <div class="preview v2-preview">
+              <div class="row">
+                <strong>All-in estimate</strong>
+                <span class="badge">Max $5,000 Beta</span>
+              </div>
+              <p id="v2-fee-summary" class="small">Fetching live Native USDC tranche quote…</p>
+              <details id="v2-details-drawer">
+                <summary>Fee breakdown, Enclave Attestation &amp; Self-Sweep Recovery</summary>
+                <div id="v2-fee-breakdown" class="zk-quote-rows"></div>
+                <div class="v2-divider"></div>
+                <div id="v2-enclave-details" class="zk-quote-rows"></div>
+                <div class="v2-divider"></div>
+                <div class="v2-recovery-box">
+                  <div class="row">
+                    <strong>Self-Sweep Recovery</strong>
+                    <span class="meta">Zero custody · 24h escape hatch</span>
+                  </div>
+                  <p class="small">
+                    Re-derive your deterministic recovery EOAs via Phantom <code>signMessage</code> to trigger
+                    <code>emergencyRefund</code> after 24h, or self-sweep directly in browser if ROFL is offline.
+                  </p>
+                  <div class="row">
+                    <label
+                      >Transfer index<input id="v2-rec-index" type="number" min="0" step="1" value="0"
+                    /></label>
+                    <button id="v2-rec-rederive" type="button">Re-derive recovery keys</button>
+                  </div>
+                  <button id="v2-rec-open-v1" type="button">Open browser Railgun self-sweep (v1 Vault)</button>
+                  <p id="v2-recovery-status" class="small" role="status"></p>
+                </div>
+              </details>
+            </div>
+            <button id="v2-send-btn" class="primary" type="button">
+              Send Privately <i data-icon="right"></i>
+            </button>
+            <p class="small v2-disclosure">
+              Attested Intel TDX Enclave · Zero Custody · Mandatory PPOI
+            </p>
+            <div id="v2-status" role="status"></div>
+            <div id="v2-confirm-card" class="preview v2-confirm-card" hidden>
+              <div class="row">
+                <strong>Transfer queued — safe to close this tab</strong>
+                <span id="v2-confirm-status-pill" class="pill live">Queued on Sapphire</span>
+              </div>
+              <div class="row">
+                <span class="muted">Opaque Job ID</span>
+                <code id="v2-confirm-job-id" class="mono"></code>
+              </div>
+              <p id="v2-confirm-meta" class="small"></p>
+              <div class="row">
+                <button id="v2-download-receipt" type="button">Download Compliance Receipt (.json)</button>
+                <button id="v2-toggle-summary" type="button">Tax Summary</button>
+                <button id="v2-refresh-status" type="button">Refresh</button>
+              </div>
+              <pre id="v2-receipt-pre" hidden></pre>
+            </div>
+          </div>
+          <div id="zk-route-panel" hidden>
             <div class="asset">
               <div class="row">
                 <label for="zk-amount">You send (SOL)</label

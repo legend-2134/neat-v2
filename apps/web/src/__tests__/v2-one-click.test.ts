@@ -1,0 +1,370 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { Wallet, getBytes, hexlify, toUtf8Bytes, toUtf8String, verifyMessage } from "ethers";
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_ARB_EXIT_ROUTER,
+  V2_MAX_BETA_TRANCHE_USD,
+  ZERO_MAYAN_REFERRER,
+  getV2Config,
+  selectV2TrancheAndChain,
+} from "../v2/config";
+import {
+  LOCAL_SANCTIONED_SOLANA_ADDRESSES,
+  buildComplianceReceipt,
+  formatComplianceReceiptSummary,
+  screenIngressWalletA,
+  validateDistinctRecipient,
+} from "../v2/compliance";
+import {
+  computeNeatExitDomainSeparator,
+  encodeExecuteWithAuthCalldata,
+  hashExitIntent,
+  hashExitParams,
+  openBytesWithSecret,
+  sealBytesDeterministic,
+  sealRoflJobPayload,
+  signExitIntent,
+  signUsdcTransferWithAuthorization,
+  type RoflJobPayloadWire,
+} from "../v2/crypto";
+import { deriveV2TransferKeysFromSignature } from "../v2/keys";
+import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
+import { submitSealedJobToRoflRelay } from "../v2/rofl";
+
+const REPO_ROOT = resolve(__dirname, "../../../..");
+const EXIT_INTENT_VECTOR_PATH = resolve(
+  REPO_ROOT,
+  "contracts/evm/test/vectors/exit_intent_v2.json",
+);
+const X25519_SEAL_VECTOR_PATH = resolve(
+  REPO_ROOT,
+  "crates/neat-rofl/tests/vectors/x25519_seal_v2.json",
+);
+
+describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () => {
+  it("matches contracts/evm/test/vectors/exit_intent_v2.json byte-for-byte", () => {
+    const vec = JSON.parse(readFileSync(EXIT_INTENT_VECTOR_PATH, "utf8")) as {
+      chain_id: number;
+      verifying_contract: string;
+      exit_eoa: string;
+      usdc_amount: number;
+      exit_params: {
+        dest_solana_wallet: string;
+        exit_recovery_eoa: string;
+        max_slippage_bps: number;
+        not_before: number;
+        auction_duration: number;
+        max_keeper_tip_usdc: number;
+        gas_drop_sol: number;
+        salt: string;
+      };
+      eip3009_auth: {
+        valid_after: number;
+        valid_before: number;
+        nonce: string;
+        v: number;
+        r: string;
+        s: string;
+      };
+      domain_separator: string;
+      exit_params_hash: string;
+      exit_intent_digest: string;
+      intent_sig: string;
+      execute_with_auth_calldata: string;
+    };
+
+    const domainSep = computeNeatExitDomainSeparator(vec.chain_id, vec.verifying_contract);
+    expect(domainSep.toLowerCase()).toBe(vec.domain_separator.toLowerCase());
+
+    const params = {
+      destSolanaWallet: vec.exit_params.dest_solana_wallet,
+      exitRecoveryEoa: vec.exit_params.exit_recovery_eoa,
+      maxSlippageBps: vec.exit_params.max_slippage_bps,
+      notBefore: vec.exit_params.not_before,
+      auctionDuration: vec.exit_params.auction_duration,
+      maxKeeperTipUsdc: BigInt(vec.exit_params.max_keeper_tip_usdc),
+      gasDropSol: BigInt(vec.exit_params.gas_drop_sol),
+      salt: vec.exit_params.salt,
+    };
+
+    const paramsHash = hashExitParams(params);
+    expect(paramsHash.toLowerCase()).toBe(vec.exit_params_hash.toLowerCase());
+
+    const digest = hashExitIntent(
+      vec.chain_id,
+      vec.verifying_contract,
+      vec.exit_eoa,
+      BigInt(vec.usdc_amount),
+      paramsHash,
+    );
+    expect(digest.toLowerCase()).toBe(vec.exit_intent_digest.toLowerCase());
+
+    // Verify exact signing key matches Solidity vm.sign(EXIT_EOA_PK, intentDigest)
+    const testWallet = new Wallet(
+      "0xa11ce00000000000000000000000000000000000000000000000000000000001",
+    );
+    expect(testWallet.address.toLowerCase()).toBe(vec.exit_eoa.toLowerCase());
+    const signed = signExitIntent(
+      testWallet,
+      vec.chain_id,
+      vec.verifying_contract,
+      BigInt(vec.usdc_amount),
+      params,
+    );
+    expect(signed.signatureHex.toLowerCase()).toBe(vec.intent_sig.toLowerCase());
+
+    const calldata = encodeExecuteWithAuthCalldata(
+      vec.exit_eoa,
+      BigInt(vec.usdc_amount),
+      params,
+      {
+        validAfter: vec.eip3009_auth.valid_after,
+        validBefore: vec.eip3009_auth.valid_before,
+        nonce: vec.eip3009_auth.nonce,
+        v: vec.eip3009_auth.v,
+        r: vec.eip3009_auth.r,
+        s: vec.eip3009_auth.s,
+      },
+      vec.intent_sig,
+    );
+    expect(calldata.toLowerCase()).toBe(vec.execute_with_auth_calldata.toLowerCase());
+  });
+
+  it("matches crates/neat-rofl/tests/vectors/x25519_seal_v2.json byte-for-byte", () => {
+    const vec = JSON.parse(readFileSync(X25519_SEAL_VECTOR_PATH, "utf8")) as {
+      enclave_secret_hex: string;
+      enclave_pubkey_hex: string;
+      ephemeral_secret_hex: string;
+      ephemeral_pubkey_hex: string;
+      nonce_hex: string;
+      job_id_hex: string;
+      derived_aead_key_hex: string;
+      plaintext_utf8: string;
+      sealed_hex: string;
+    };
+
+    const res = sealBytesDeterministic(
+      getBytes(vec.enclave_pubkey_hex),
+      getBytes(vec.ephemeral_secret_hex),
+      getBytes(vec.nonce_hex),
+      getBytes(vec.job_id_hex),
+      toUtf8Bytes(vec.plaintext_utf8),
+    );
+
+    expect(hexlify(res.ephemeralPubkey).toLowerCase()).toBe(vec.ephemeral_pubkey_hex.toLowerCase());
+    expect(hexlify(res.aeadKey).toLowerCase()).toBe(vec.derived_aead_key_hex.toLowerCase());
+    expect(hexlify(res.sealed).toLowerCase()).toBe(vec.sealed_hex.toLowerCase());
+
+    // Roundtrip decryption using enclave secret + AAD tamper rejection
+    const opened = openBytesWithSecret(
+      getBytes(vec.enclave_secret_hex),
+      getBytes(vec.job_id_hex),
+      res.sealed,
+    );
+    expect(toUtf8String(opened)).toBe(vec.plaintext_utf8);
+
+    const wrongJobId = getBytes(vec.job_id_hex);
+    wrongJobId[0] ^= 0xff;
+    expect(() =>
+      openBytesWithSecret(getBytes(vec.enclave_secret_hex), wrongJobId, res.sealed),
+    ).toThrow();
+  });
+
+  it("rejects non-zero Mayan referrer inside sealRoflJobPayload", () => {
+    const vec = JSON.parse(readFileSync(X25519_SEAL_VECTOR_PATH, "utf8")) as {
+      enclave_pubkey_hex: string;
+      job_id_hex: string;
+      plaintext_utf8: string;
+    };
+    const payload = JSON.parse(vec.plaintext_utf8) as RoflJobPayloadWire;
+    payload.exit_params.mayan_referrer = "0x1111111111111111111111111111111111111111";
+    expect(() =>
+      sealRoflJobPayload(vec.enclave_pubkey_hex, vec.job_id_hex, payload),
+    ).toThrow(/referrer must be 0x0/i);
+
+    payload.exit_params.mayan_referrer = ZERO_MAYAN_REFERRER;
+    const sealed = sealRoflJobPayload(vec.enclave_pubkey_hex, vec.job_id_hex, payload);
+    expect(sealed.length).toBeGreaterThan(61);
+    expect(sealed.length).toBeLessThanOrEqual(4096);
+  });
+
+  it("solves and verifies real 20-bit SHA-256 Hashcash PoW matching neat-rofl", () => {
+    const jobId = new Uint8Array(32).fill(0xab);
+    const notBefore = 1_800_003_600;
+    const payload = new Uint8Array(128).fill(0xcd);
+
+    const sol = solveHashcashPowSync(jobId, notBefore, payload, 20);
+    expect(sol.nonce.length).toBeGreaterThan(0);
+    expect(verifyHashcashPow(jobId, notBefore, payload, sol.nonce, 20)).toBe(true);
+    expect(verifyHashcashPow(jobId, notBefore + 1, payload, sol.nonce, 20)).toBe(false);
+    expect(verifyHashcashPow(jobId, notBefore, payload, "", 20)).toBe(false);
+  });
+
+  it("enforces pre-ingress Wallet A compliance screening fail-closed & blocks Wallet B == Wallet A", async () => {
+    const sanctioned = Array.from(LOCAL_SANCTIONED_SOLANA_ADDRESSES)[0];
+    const localRes = await screenIngressWalletA(sanctioned);
+    expect(localRes.allowed).toBe(false);
+    expect(localRes.source).toBe("local_ofac");
+
+    const cleanWalletA = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
+    const cleanWalletB = "F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G";
+
+    // Confirm Wallet B == Wallet A is hard-blocked
+    const same = validateDistinctRecipient(cleanWalletA, cleanWalletA);
+    expect(same.ok).toBe(false);
+    const distinct = validateDistinctRecipient(cleanWalletA, cleanWalletB);
+    expect(distinct.ok).toBe(true);
+
+    // Confirm compliance API only ever receives Wallet A (never Wallet B) and fails closed on HTTP 500
+    const seenUrls: string[] = [];
+    const failClosedRes = await screenIngressWalletA(cleanWalletA, {
+      complianceApiUrl: "https://risk.example/v1/screen",
+      failClosedOnApiError: true,
+      fetchImpl: (async (url: string | URL | Request) => {
+        seenUrls.push(String(url));
+        return new Response("err", { status: 500 });
+      }) as typeof fetch,
+    });
+    expect(failClosedRes.allowed).toBe(false);
+    expect(seenUrls).toHaveLength(1);
+    expect(seenUrls[0]).toContain(cleanWalletA);
+    expect(seenUrls[0]).not.toContain(cleanWalletB);
+
+    // Confirm flagged API response blocks
+    const flaggedRes = await screenIngressWalletA(cleanWalletA, {
+      complianceApiUrl: "https://risk.example/v1/screen",
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ flagged: true, reason: "OFAC match" }), {
+          status: 200,
+        })) as typeof fetch,
+    });
+    expect(flaggedRes.allowed).toBe(false);
+    expect(flaggedRes.reason).toContain("OFAC");
+  });
+
+  it("selects rounded Native USDC tranches, auto-routes Arb/Eth, and enforces $5,000 beta cap", () => {
+    const cfg = getV2Config();
+    expect(cfg.chains.arbitrum.exitRouterAddress).toBe(DEFAULT_ARB_EXIT_ROUTER);
+
+    const small = selectV2TrancheAndChain(120, 1.5);
+    expect(small.ok).toBe(true);
+    if (small.ok) {
+      expect(small.trancheUsd).toBe(100);
+      expect(small.chain).toBe("arbitrum");
+    }
+
+    const lowGweiEth = selectV2TrancheAndChain(120, 0.25);
+    expect(lowGweiEth.ok).toBe(true);
+    if (lowGweiEth.ok) {
+      expect(lowGweiEth.chain).toBe("ethereum");
+    }
+
+    const large = selectV2TrancheAndChain(600, 12);
+    expect(large.ok).toBe(true);
+    if (large.ok) {
+      expect(large.trancheUsd).toBe(500);
+      expect(large.chain).toBe("ethereum");
+    }
+
+    const tooLarge = selectV2TrancheAndChain(V2_MAX_BETA_TRANCHE_USD + 1000, 1);
+    expect(tooLarge.ok).toBe(false);
+    if (!tooLarge.ok) expect(tooLarge.code).toBe("above_beta_cap");
+
+    const tooSmall = selectV2TrancheAndChain(10, 1);
+    expect(tooSmall.ok).toBe(false);
+    if (!tooSmall.ok) expect(tooSmall.code).toBe("below_min");
+  });
+
+  it("deterministically derives isolated exitEOA, exitRecoveryEOA, and unshieldToOriginEoa from 1 signature", () => {
+    const sig = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) sig[i] = (i * 7 + 13) & 0xff;
+
+    const k0a = deriveV2TransferKeysFromSignature(sig, 0);
+    const k0b = deriveV2TransferKeysFromSignature(sig, 0);
+    const k1 = deriveV2TransferKeysFromSignature(sig, 1);
+
+    expect(k0a.exitEoa.address).toBe(k0b.exitEoa.address);
+    expect(k0a.exitRecoveryEoa.address).toBe(k0b.exitRecoveryEoa.address);
+    expect(k0a.unshieldToOriginEoa.address).toBe(k0b.unshieldToOriginEoa.address);
+
+    // Strict isolation across roles & across transfer indices
+    expect(k0a.exitEoa.address).not.toBe(k0a.exitRecoveryEoa.address);
+    expect(k0a.exitEoa.address).not.toBe(k0a.unshieldToOriginEoa.address);
+    expect(k0a.exitEoa.address).not.toBe(k1.exitEoa.address);
+
+    // Verify EIP-3009 signing with derived exitEOA produces valid low-S signature
+    const auth = signUsdcTransferWithAuthorization({
+      exitEoaWallet: k0a.exitEoa,
+      chainId: 42161,
+      usdcAddress: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+      toRouterAddress: DEFAULT_ARB_EXIT_ROUTER,
+      valueUsdc: 100_000_000n,
+      validAfter: 0,
+      validBefore: 1_900_000_000,
+      nonceHex: "0x" + "aa".repeat(32),
+    });
+    expect([27, 28]).toContain(auth.v);
+    expect(auth.r.length).toBe(66);
+    expect(auth.s.length).toBe(66);
+    void verifyMessage;
+  });
+
+  it("blocks Solana transfer if ROFL POST /v1/jobs returns non-200/201 and builds valid compliance receipts", async () => {
+    await expect(
+      submitSealedJobToRoflRelay({
+        relayUrl: "https://rofl.example",
+        jobIdHex: "0x" + "11".repeat(32),
+        notBefore: 1_800_003_600,
+        sealedBytes: new Uint8Array(80).fill(1),
+        powNonce: "deadbeef",
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ error: "invalid_pow" }), { status: 403 })) as typeof fetch,
+      }),
+    ).rejects.toThrow(/Solana funds were NOT sent/i);
+
+    const receipt = buildComplianceReceipt({
+      jobId: "0x" + "22".repeat(32),
+      transferIndex: 0,
+      chain: "arbitrum",
+      chainId: 42161,
+      trancheUsd: 100,
+      trancheUsdc: "100000000",
+      solAmountIn: "1.8",
+      walletA: "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      walletB: "F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G",
+      privacyLevel: "standard",
+      createdAtUnix: 1_800_000_000,
+      targetDwellUnix: 1_800_005_000,
+      exitJitterSecs: 300,
+      refundAfter: 1_800_086_400,
+      predictedForwarder: "0x0c6c075f2f980b8f1b90d1ffd4fa666cfb893cd0",
+      shieldFactoryAddress: "0xff5379aaef63f3d140d92d13913ae62d14bc357c",
+      exitRouterAddress: DEFAULT_ARB_EXIT_ROUTER,
+      exitEoaAddress: "0x56262F1779298D9c7C22f5273ee254C3d8e4fA4F",
+      exitRecoveryEoaAddress: "0x3333333333333333333333333333333333333333",
+      unshieldToOriginAddress: "0x9999999999999999999999999999999999999999",
+      roflAppId: "rofl1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      enclaveX25519Pubkey: "0x" + "77".repeat(32),
+      sapphireQueueAddress: "0x" + "88".repeat(20),
+      leg1BridgeLabel: "LI.FI (Across · Arbitrum USDC)",
+      leg1TxSignature: "5TESTSIG",
+      status: "queued",
+    });
+    expect(receipt.compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(true);
+    expect(receipt.compliance_gates.gate_2_railgun_ppoi_mandatory).toBe(true);
+    expect(receipt.egress.mayan_referrer_tag).toBe("0x0000000000000000000000000000000000000000");
+    expect(formatComplianceReceiptSummary(receipt)).toContain("NEAT v2 — CLIENT-SIDE COMPLIANCE & TAX PROOF");
+  });
+
+  it("contains zero innerHTML/outerHTML/eval usage across apps/web/src/v2", () => {
+    const v2Dir = resolve(__dirname, "../v2");
+    const files = readdirSync(v2Dir).filter((f) => f.endsWith(".ts"));
+    expect(files.length).toBeGreaterThanOrEqual(6);
+    for (const file of files) {
+      const src = readFileSync(resolve(v2Dir, file), "utf8");
+      const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+      expect(codeOnly).not.toMatch(/\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b|\beval\(/);
+    }
+  });
+});

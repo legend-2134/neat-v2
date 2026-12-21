@@ -51,6 +51,7 @@ import {
 } from "./wallet";
 import { mountZkUi, type ZkUiHandle } from "./railgun/ui";
 import { lockZkVault } from "./railgun/vault";
+import { mountV2Ui, type V2UiHandle } from "./v2/ui";
 
 type Dir = "sol_to_xmr" | "xmr_to_sol";
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -164,6 +165,7 @@ let solBalanceRequest = 0;
 let lastSolBalanceExact: string | undefined;
 let lastSyncedPubkey = "";
 let zkUi: ZkUiHandle | null = null;
+let v2Ui: V2UiHandle | null = null;
 const pendingConnectResolvers: Array<(st: SolanaWalletState | null) => void> = [];
 
 function flushPendingConnect(result: SolanaWalletState | null) {
@@ -2414,6 +2416,20 @@ async function main() {
     ensureSolConnected: requestInteractiveSolConnect,
     openVaultDrawer: () => $<HTMLDialogElement>("wallet-card").showModal(),
   });
+  v2Ui = mountV2Ui({
+    getSolWallet: () => {
+      const st = getSolanaWalletState();
+      return { wallet: st.wallet, account: st.account };
+    },
+    getSolanaRpc: () => settings.solanaRpc,
+    ensureSolConnected: requestInteractiveSolConnect,
+    openV1VaultRecovery: () => zkUi?.openZkVaultTab(),
+    onRailChanged: (rail) => {
+      if (rail === "zk") zkUi?.setPrivateRail("zk");
+      else if (rail === "monero") zkUi?.setPrivateRail("monero");
+    },
+  });
+  void v2Ui;
   // Passive auto-reconnect only if the wallet already pre-authorized this origin (strictly { silent: true }).
   void trySilentAutoReconnect();
 

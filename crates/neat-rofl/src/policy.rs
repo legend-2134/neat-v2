@@ -1,6 +1,9 @@
 //! Hard enclave policy validator enforced inside TDX RAM before any signing or proving.
 
-use crate::crypto::RoflJobPayload;
+use crate::crypto::{RoflJobPayload, ShieldForwarderJob};
+use crate::router::{
+    predict_shield_forwarder_address, query_predict_forwarder_address, ShieldParamsAbi,
+};
 use neat_coprover::config::{
     parse_bytes32, parse_evm_address, SupportedChain, MAX_EXIT_JITTER_SECS, MIN_DWELL_SECS,
     MIN_EXIT_JITTER_SECS, NEAT_V2_MAYAN_REFERRER_HEX,
@@ -8,6 +11,10 @@ use neat_coprover::config::{
 
 /// Default beta tranche ceiling (`$5,000.00` in 6-decimal USDC micro-units).
 pub const MAX_BETA_TRANCHE_USDC: u128 = 5_000_000_000;
+/// Hard cap on Leg 1 `ShieldForwarderFactory` keeper tip (`$5.00` in 6-decimal USDC).
+pub const MAX_SHIELD_KEEPER_TIP_USDC: u128 = 5_000_000;
+/// Minimum 24-hour escape hatch delay (`refund_after >= created_at_unix + 86400`).
+pub const MIN_SHIELD_REFUND_DELAY_SECS: u64 = 86_400;
 
 /// Enclave-enforced policy parameters.
 #[derive(Debug, Clone, Copy)]
@@ -96,7 +103,72 @@ pub fn validate_enclave_job_policy(
     parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_auth_r")?;
     parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_auth_s")?;
 
+    if let Some(sf) = &job.shield_forwarder {
+        validate_shield_forwarder_policy(job, sf, None, None)?;
+    }
+
     Ok(chain)
+}
+
+/// Parse & validate `ShieldForwarderJob` bounds (plus optional on-chain `predictAddress` or
+/// local EIP-1014 CREATE2 verification against `init_code_hash`).
+pub fn validate_shield_forwarder_policy(
+    job: &RoflJobPayload,
+    sf: &ShieldForwarderJob,
+    rpc_url_opt: Option<&str>,
+    local_init_code_hash: Option<[u8; 32]>,
+) -> Result<([u8; 20], [u8; 20], ShieldParamsAbi), &'static str> {
+    let factory = parse_evm_address(&sf.factory_addr).map_err(|_| "invalid_shield_factory")?;
+    let predicted =
+        parse_evm_address(&sf.predicted_forwarder).map_err(|_| "invalid_predicted_forwarder")?;
+    let recovery = parse_evm_address(&sf.recovery_addr).map_err(|_| "invalid_shield_recovery")?;
+    let origin =
+        parse_evm_address(&job.unshield_to_origin_addr).map_err(|_| "invalid_origin_addr")?;
+    let npk = parse_bytes32(&sf.npk).map_err(|_| "invalid_shield_npk")?;
+    let shield_key = parse_bytes32(&sf.shield_key).map_err(|_| "invalid_shield_key")?;
+    let bundle = [
+        parse_bytes32(&sf.encrypted_bundle[0]).map_err(|_| "invalid_shield_bundle_0")?,
+        parse_bytes32(&sf.encrypted_bundle[1]).map_err(|_| "invalid_shield_bundle_1")?,
+        parse_bytes32(&sf.encrypted_bundle[2]).map_err(|_| "invalid_shield_bundle_2")?,
+    ];
+
+    if factory == [0u8; 20] || predicted == [0u8; 20] || npk == [0u8; 32] {
+        return Err("zero_shield_forwarder_field");
+    }
+    if recovery != origin {
+        return Err("shield_recovery_mismatch_origin");
+    }
+    if sf.refund_after < job.created_at_unix.saturating_add(MIN_SHIELD_REFUND_DELAY_SECS) {
+        return Err("shield_refund_after_below_24h");
+    }
+    if sf.max_keeper_tip_usdc > MAX_SHIELD_KEEPER_TIP_USDC {
+        return Err("shield_keeper_tip_exceeds_5_usdc");
+    }
+
+    let abi_params = ShieldParamsAbi {
+        npk,
+        encrypted_bundle: bundle,
+        shield_key,
+        recovery_addr: recovery,
+        refund_after: sf.refund_after,
+        max_keeper_tip_usdc: sf.max_keeper_tip_usdc,
+    };
+
+    if let Some(init_hash) = local_init_code_hash {
+        let expected = predict_shield_forwarder_address(factory, init_hash, &abi_params);
+        if expected != predicted {
+            return Err("predicted_forwarder_create2_mismatch");
+        }
+    }
+    if let Some(rpc) = rpc_url_opt {
+        let onchain = query_predict_forwarder_address(rpc, &sf.factory_addr, &abi_params)
+            .map_err(|_| "predict_address_rpc_failed")?;
+        if onchain != predicted {
+            return Err("predicted_forwarder_onchain_mismatch");
+        }
+    }
+
+    Ok((factory, predicted, abi_params))
 }
 
 /// Validate Track B `NeatExitRouter.ExitParams` bounds inside the enclave before constructing calldata.
