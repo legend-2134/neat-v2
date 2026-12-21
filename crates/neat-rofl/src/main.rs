@@ -4,13 +4,15 @@
 use clap::Parser;
 use neat_coprover::config::RAILGUN_01X02_VKEY_IPFS;
 use neat_rofl::appd::{RoflAppdClient, DEFAULT_APPD_SOCKET};
+use neat_rofl::daemon::{spawn_worker_loop, DaemonConfig, DEFAULT_PPOI_AGGREGATOR_URL};
 use neat_rofl::logging::AuditLogger;
 use neat_rofl::queue::{
-    build_relay_router, IpRateLimiter, RelayApiState, DEFAULT_POW_DIFFICULTY_BITS,
-    DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_REFILL_SECS,
+    build_relay_router, IpRateLimiter, RelayApiState, SapphireRelayForwarder,
+    DEFAULT_POW_DIFFICULTY_BITS, DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_REFILL_SECS,
 };
 use neat_rofl::worker::{
     run_full_arbitrum_pipeline_fork_e2e, run_rofl_dry_run_fork, RoflDryRunForkOpts,
+    RoflProverEngine,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -66,6 +68,26 @@ struct Cli {
     /// Path to unmodified Railgun `01x02.zkey`.
     #[arg(long, default_value = "/app/artifacts/01x02.zkey")]
     zkey_01x02: PathBuf,
+
+    /// Oasis Sapphire RPC URL for `NeatJobQueue.getPendingJobs` polling.
+    #[arg(long, env = "SAPPHIRE_RPC_URL")]
+    sapphire_rpc_url: Option<String>,
+
+    /// Oasis Sapphire `NeatJobQueue.sol` contract address.
+    #[arg(long, env = "SAPPHIRE_JOB_QUEUE")]
+    sapphire_job_queue: Option<String>,
+
+    /// Arbitrum One RPC URL for ingress shielding, Merkle sync, and Mode B submission.
+    #[arg(long, env = "ARB_RPC_URL", default_value = "https://arb1.arbitrum.io/rpc")]
+    arb_rpc_url: String,
+
+    /// Ethereum Mainnet private RPC URL (Flashbots Protect).
+    #[arg(long, env = "ETH_PRIVATE_RPC_URL", default_value = "https://rpc.flashbots.net/fast")]
+    eth_private_rpc_url: String,
+
+    /// Railgun PPOI aggregator URL (fail-closed compliance gate).
+    #[arg(long, env = "PPOI_URL", default_value = DEFAULT_PPOI_AGGREGATOR_URL)]
+    ppoi_url: String,
 }
 
 #[tokio::main]
@@ -187,21 +209,92 @@ async fn main() -> ExitCode {
         RoflAppdClient::unix(&cli.appd_socket)
     };
 
-    let keys = match appd.derive_enclave_keys().await {
-        Ok(k) => k,
-        Err(e) => {
-            logger.log("0x00000000", 0, "boot_keys", &e);
-            return ExitCode::FAILURE;
+    let mut keys_opt = None;
+    for attempt in 1..=5u32 {
+        match appd.derive_enclave_keys().await {
+            Ok(k) => {
+                keys_opt = Some(k);
+                break;
+            }
+            Err(e) => {
+                logger.log("0x00000000", 0, "boot_keys", &e);
+                if attempt < 5 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
         }
+    }
+    let Some(keys) = keys_opt else {
+        return ExitCode::FAILURE;
     };
-    if let Err(e) = appd
-        .publish_boot_metadata(&keys, RAILGUN_01X02_VKEY_IPFS)
-        .await
-    {
-        logger.log("0x00000000", 0, "boot_metadata", &e);
+
+    let mut metadata_ok = false;
+    for attempt in 1..=5u32 {
+        match appd
+            .publish_boot_metadata(&keys, RAILGUN_01X02_VKEY_IPFS)
+            .await
+        {
+            Ok(_) => {
+                metadata_ok = true;
+                break;
+            }
+            Err(e) => {
+                logger.log("0x00000000", 0, "boot_metadata", &e);
+                if attempt < 5 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+    if !metadata_ok {
         return ExitCode::FAILURE;
     }
     logger.log("0x00000000", 0, "boot", "ready");
+    let keys = Arc::new(keys);
+
+    let sapphire_relay = cli
+        .sapphire_job_queue
+        .as_ref()
+        .filter(|q| !q.trim().is_empty())
+        .map(|q| SapphireRelayForwarder {
+            appd: appd.clone(),
+            queue_contract_hex: q.trim().to_string(),
+        });
+
+    if let (Some(sapphire_rpc), Some(sapphire_queue)) = (
+        cli.sapphire_rpc_url
+            .as_ref()
+            .filter(|s| !s.trim().is_empty()),
+        cli.sapphire_job_queue
+            .as_ref()
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        match RoflProverEngine::load(&cli.wasm_01x02, &cli.zkey_01x02) {
+            Ok(engine) => {
+                logger.log("0x00000000", 0, "boot_prover", "ready");
+                let _worker = spawn_worker_loop(
+                    DaemonConfig {
+                        sapphire_rpc_url: sapphire_rpc.trim().to_string(),
+                        sapphire_job_queue: sapphire_queue.trim().to_string(),
+                        arb_rpc_url: cli.arb_rpc_url.clone(),
+                        eth_private_rpc_url: cli.eth_private_rpc_url.clone(),
+                        ppoi_url: cli.ppoi_url.clone(),
+                        replica_index: cli.replica_index,
+                        poll_interval_secs: 30,
+                        ppoi_grace_window_secs: 900,
+                    },
+                    appd.clone(),
+                    keys.clone(),
+                    Arc::new(engine),
+                    logger.clone(),
+                );
+            }
+            Err(e) => {
+                logger.log("0x00000000", 0, "boot_prover", &e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let app = build_relay_router(RelayApiState {
         replica_index: cli.replica_index,
@@ -214,6 +307,7 @@ async fn main() -> ExitCode {
         ))),
         logger: logger.clone(),
         relayed_jobs: Arc::new(Mutex::new(Vec::new())),
+        sapphire_relay,
     });
 
     let listener = match tokio::net::TcpListener::bind(&cli.http_bind).await {

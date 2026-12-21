@@ -2,6 +2,8 @@
 
 pub mod appd;
 pub mod crypto;
+pub mod daemon;
+pub mod evm_tx;
 pub mod logging;
 pub mod policy;
 pub mod queue;
@@ -101,6 +103,7 @@ mod tests {
                 exit_router_contract: router.to_string(),
             },
             shield_forwarder: None,
+            track_b_exit: None,
         };
         (p, job_id)
     }
@@ -231,6 +234,7 @@ mod tests {
             rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(4, 60))),
             logger: logger.clone(),
             relayed_jobs: Arc::new(Mutex::new(Vec::new())),
+            sapphire_relay: None,
         });
         let mut ct_bytes = vec![0x01u8];
         ct_bytes.extend_from_slice(&[0xAAu8; 64]);

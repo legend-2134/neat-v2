@@ -54,6 +54,7 @@ RUN set -eu; \
 # Stage 2: Minimal distroless-grade linux/amd64 runtime image (zero RUN drift, non-root, read-only friendly)
 FROM --platform=linux/amd64 debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
+WORKDIR /app/artifacts
 WORKDIR /app
 COPY --from=builder --chmod=0444 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder --chmod=0555 /src/target/x86_64-unknown-linux-gnu/release/neat-rofl /app/neat-rofl

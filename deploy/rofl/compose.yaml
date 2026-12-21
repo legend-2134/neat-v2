@@ -1,11 +1,14 @@
-# Oasis ROFL runtime compose manifest for `neat-rofl`.
-# IMPORTANT: Replace `<DIGEST>` with the exact immutable SHA-256 digest pushed to ghcr.io
-# BEFORE running `oasis rofl build --verify`. Never use `:latest` tags in TDX enclaves.
+# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Testnet RC1).
+# Pinned immutable linux/amd64 SHA-256 digest — never use `:latest` tags in TDX enclaves.
 
 services:
   neat-rofl:
-    image: "ghcr.io/neat-protocol/neat-rofl@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:ceca7c9d7e19367000cc7f84b280d411d7aa292823092a8347a5e3ae24b4ec6d"
     platform: linux/amd64
+    # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
+    # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,
+    # `no-new-privileges`, and `cap_drop: ALL` inside the TDX guest VM.
+    user: "0:0"
     restart: always
     read_only: true
     security_opt:
@@ -18,14 +21,25 @@ services:
       - /run/rofl-appd.sock:/run/rofl-appd.sock
     ports:
       - "8080:8080"
+    annotations:
+      net.oasis.proxy.ports.8080.mode: terminate-tls
     environment:
       - RUST_BACKTRACE=0
       - RAYON_NUM_THREADS=4
+      - SAPPHIRE_RPC_URL=https://testnet.sapphire.oasis.io
+      - SAPPHIRE_JOB_QUEUE=0xd404f436Ca5Fc25B3B30AaEDDfc3813aa5Fc1ce0
+      - ARB_RPC_URL=https://arb1.arbitrum.io/rpc
+      - ARB_SHIELD_FACTORY=0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF
+      - ARB_EXIT_ROUTER=0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4
+      - POW_DIFFICULTY_BITS=20
+      - REPLICA_INDEX=0
     command:
       - "--appd-socket"
       - "/run/rofl-appd.sock"
       - "--replica-index"
-      - "${NEAT_REPLICA_INDEX:-0}"
+      - "0"
+      - "--pow-difficulty-bits"
+      - "20"
       - "--http-bind"
       - "0.0.0.0:8080"
       - "--wasm-01x02"

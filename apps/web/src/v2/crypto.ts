@@ -139,6 +139,16 @@ export interface RoflJobPayloadWire {
     refund_after: number;
     max_keeper_tip_usdc: number;
   };
+  track_b_exit?: {
+    dest_solana_wallet: string;
+    exit_recovery_eoa: string;
+    max_slippage_bps: number;
+    not_before: number;
+    auction_duration: number;
+    max_keeper_tip_usdc: number;
+    gas_drop_sol: number;
+    salt: string;
+  };
 }
 
 /** Converts a Solana base58 public key into 32-byte `0x...` hex (`bytes32`). */

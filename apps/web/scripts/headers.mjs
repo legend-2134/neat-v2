@@ -48,6 +48,8 @@ const defaultZkRail = [
   "https://eth.drpc.org",
   "https://sapphire.oasis.io",
   "https://testnet.sapphire.oasis.io",
+  "https://nexus.oasis.io",
+  "https://testnet.nexus.oasis.io",
 ].join(",");
 const zkRail = list("CSP_ZK_RAIL", defaultZkRail).map(origin);
 const services = list("CSP_SERVICES", "").map(origin);

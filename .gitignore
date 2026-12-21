@@ -11,4 +11,6 @@ ptlc-solver-sol.json
 ptlc-solver-xmr.json
 solver.env
 .env
+.env.local
+*.orc
 .vercel

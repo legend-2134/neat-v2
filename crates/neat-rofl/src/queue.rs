@@ -2,14 +2,15 @@
 //! (stateless SHA-256 Hashcash PoW + per-IP token-bucket rate limiter, zero-PII logging),
 //! and live `RailgunSmartWallet.nullifiers(treeNumber, nullifier)` multi-replica deduplication check.
 
+use crate::appd::RoflAppdClient;
 use crate::crypto::{MAX_SEALED_PAYLOAD_BYTES, SEALED_ENVELOPE_VERSION, SEALED_OVERHEAD_BYTES};
 use crate::logging::AuditLogger;
 use ark_bn254::Fr as Bn254Fr;
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, options, post},
     Json, Router,
 };
 use neat_coprover::config::{parse_bytes32, RAILGUN_SMART_WALLET_HEX};
@@ -317,6 +318,12 @@ pub struct RelaySealedJobRequest {
 }
 
 #[derive(Clone)]
+pub struct SapphireRelayForwarder {
+    pub appd: RoflAppdClient,
+    pub queue_contract_hex: String,
+}
+
+#[derive(Clone)]
 pub struct RelayApiState {
     pub replica_index: u32,
     pub x25519_pubkey_hex: String,
@@ -324,8 +331,11 @@ pub struct RelayApiState {
     pub pow_difficulty_bits: u32,
     pub rate_limiter: Arc<Mutex<IpRateLimiter>>,
     pub logger: AuditLogger,
-    /// In-memory relay queue (used in tests/dev; production forwards `encode_submit_job_calldata` to Sapphire).
+    /// In-memory relay queue (used for deduplication & tests).
     pub relayed_jobs: Arc<Mutex<Vec<PendingQueueJob>>>,
+    /// When configured in production ROFL daemon mode, forwards `NeatJobQueue.submitJob(...)`
+    /// to Oasis Sapphire via `rofl-appd` BEFORE returning HTTP 201 Created.
+    pub sapphire_relay: Option<SapphireRelayForwarder>,
 }
 
 #[derive(Serialize)]
@@ -348,21 +358,43 @@ struct RelayErrResp {
     error: &'static str,
 }
 
+fn with_cors(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, x-neat-pow"),
+    );
+    resp
+}
+
+async fn relay_preflight() -> Response {
+    with_cors(StatusCode::NO_CONTENT.into_response())
+}
+
 pub fn build_relay_router(state: RelayApiState) -> Router {
     Router::new()
-        .route("/health", get(relay_health))
-        .route("/v1/jobs", post(relay_submit_job))
+        .route("/health", get(relay_health).options(relay_preflight))
+        .route("/v1/jobs", post(relay_submit_job).options(relay_preflight))
+        .route("/v1/jobs/", options(relay_preflight))
         .with_state(state)
 }
 
-async fn relay_health(State(st): State<RelayApiState>) -> Json<RelayHealthResp> {
-    Json(RelayHealthResp {
-        status: "ok",
-        replica_index: st.replica_index,
-        pow_difficulty_bits: st.pow_difficulty_bits,
-        neat_x25519_pubkey: st.x25519_pubkey_hex.clone(),
-        neat_submitter_addr: st.submitter_addr_hex.clone(),
-    })
+async fn relay_health(State(st): State<RelayApiState>) -> Response {
+    with_cors(
+        Json(RelayHealthResp {
+            status: "ok",
+            replica_index: st.replica_index,
+            pow_difficulty_bits: st.pow_difficulty_bits,
+            neat_x25519_pubkey: st.x25519_pubkey_hex.clone(),
+            neat_submitter_addr: st.submitter_addr_hex.clone(),
+        })
+        .into_response(),
+    )
 }
 
 fn extract_client_key(headers: &HeaderMap) -> String {
@@ -386,6 +418,14 @@ async fn relay_submit_job(
     State(st): State<RelayApiState>,
     headers: HeaderMap,
     Json(req): Json<RelaySealedJobRequest>,
+) -> Response {
+    with_cors(relay_submit_job_inner(st, headers, req).await)
+}
+
+async fn relay_submit_job_inner(
+    st: RelayApiState,
+    headers: HeaderMap,
+    req: RelaySealedJobRequest,
 ) -> Response {
     // 1. Per-IP token-bucket rate limit (runs before Sapphire ROSE spend; never logs raw IP!)
     let client_key = extract_client_key(&headers);
@@ -466,22 +506,49 @@ async fn relay_submit_job(
             .into_response();
     }
 
-    // 4. Deduplicate and enqueue for Sapphire `NeatJobQueue.submitJob`
-    let mut q = st.relayed_jobs.lock().expect("relay queue lock");
-    if q.iter().any(|j| j.job_id == job_id) {
-        return (
-            StatusCode::CONFLICT,
-            Json(RelayErrResp {
-                error: "duplicate_job_id",
-            }),
-        )
-            .into_response();
+    // 4. Deduplicate and forward to Oasis Sapphire `NeatJobQueue.submitJob` when configured
+    {
+        let q = st.relayed_jobs.lock().expect("relay queue lock");
+        if q.iter().any(|j| j.job_id == job_id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(RelayErrResp {
+                    error: "duplicate_job_id",
+                }),
+            )
+                .into_response();
+        }
     }
-    q.push(PendingQueueJob {
-        job_id,
-        not_before: req.not_before,
-        encrypted_payload: ct,
-    });
+
+    if let Some(ref fwd) = st.sapphire_relay {
+        let cd = encode_submit_job_calldata(&job_id, req.not_before, &ct);
+        let cd_hex = format!("0x{}", hex::encode(&cd));
+        if let Err(code) = fwd
+            .appd
+            .submit_authenticated_sapphire_tx(&fwd.queue_contract_hex, &cd_hex, 2_500_000)
+            .await
+        {
+            st.logger.log(&req.job_id, 0, "relay_sapphire_submit", &code);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(RelayErrResp {
+                    error: "sapphire_submit_failed",
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    {
+        let mut q = st.relayed_jobs.lock().expect("relay queue lock");
+        if !q.iter().any(|j| j.job_id == job_id) {
+            q.push(PendingQueueJob {
+                job_id,
+                not_before: req.not_before,
+                encrypted_payload: ct,
+            });
+        }
+    }
     st.logger.log(&req.job_id, 0, "relay_submit", "queued");
     (
         StatusCode::CREATED,

@@ -506,8 +506,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         exit_eoa: keys.exitEoa.address,
         unshield_to_origin_addr: keys.unshieldToOriginEoa.address,
         spending_key_scalar_dec: keys.spendingKeyScalarDec,
-        public_key_x_dec: "0",
-        public_key_y_dec: "0",
+        public_key_x_dec: keys.publicKeyXDec,
+        public_key_y_dec: keys.publicKeyYDec,
         nullifying_key_dec: keys.nullifyingKeyDec,
         npk_dec: keys.npkDec,
         random_in_dec: keys.randomInDec,
@@ -541,6 +541,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
           recovery_addr: shieldParams.recoveryAddr,
           refund_after: shieldParams.refundAfter,
           max_keeper_tip_usdc: Number(shieldParams.maxKeeperTipUsdc),
+        },
+        track_b_exit: {
+          dest_solana_wallet: exitParams.destSolanaWallet,
+          exit_recovery_eoa: exitParams.exitRecoveryEoa,
+          max_slippage_bps: exitParams.maxSlippageBps,
+          not_before: exitParams.notBefore,
+          auction_duration: exitParams.auctionDuration,
+          max_keeper_tip_usdc: Number(exitParams.maxKeeperTipUsdc),
+          gas_drop_sol: Number(exitParams.gasDropSol),
+          salt: exitParams.salt,
         },
       };
 

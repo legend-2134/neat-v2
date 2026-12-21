@@ -111,6 +111,7 @@ fn base_valid_payload() -> (RoflJobPayload, [u8; 32]) {
             refund_after,
             max_keeper_tip_usdc: 100_000,
         }),
+        track_b_exit: None,
     };
     (payload, init_hash)
 }
@@ -237,6 +238,7 @@ async fn adversarial_http_relay_abuse_aead_tamper_and_zero_pii_logs() {
         rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(6, 60))),
         logger: logger.clone(),
         relayed_jobs: Arc::new(Mutex::new(Vec::new())),
+        sapphire_relay: None,
     });
 
     let mut all_http_bodies = Vec::new();

@@ -40,6 +40,20 @@ pub struct ShieldForwarderJob {
     pub max_keeper_tip_usdc: u128,
 }
 
+/// On-chain `NeatExitRouter.ExitParams` embedded inside the sealed job payload so `neat-rofl`
+/// reconstructs the exact EIP-712 `ExitIntent` parameters signed by `exit_eoa`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct TrackBExitJob {
+    pub dest_solana_wallet: String,
+    pub exit_recovery_eoa: String,
+    pub max_slippage_bps: u16,
+    pub not_before: u64,
+    pub auction_duration: u64,
+    pub max_keeper_tip_usdc: u128,
+    pub gas_drop_sol: u64,
+    pub salt: String,
+}
+
 /// Plaintext job secret decrypted ONLY inside TDX enclave RAM and zeroized automatically on drop.
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RoflJobPayload {
@@ -79,6 +93,9 @@ pub struct RoflJobPayload {
     /// Autonomous Leg 1 CREATE2 `ShieldForwarderFactory.deployAndShield` parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield_forwarder: Option<ShieldForwarderJob>,
+    /// Live Track B `NeatExitRouter.executeWithAuth` EIP-712 `ExitParams` payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_b_exit: Option<TrackBExitJob>,
 }
 
 fn derive_aead_key(shared_secret: &[u8; 32], eph_pub: &[u8; 32], rx_pub: &[u8; 32]) -> [u8; 32] {

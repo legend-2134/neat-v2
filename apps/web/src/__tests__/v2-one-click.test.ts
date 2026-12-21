@@ -29,9 +29,9 @@ import {
   signUsdcTransferWithAuthorization,
   type RoflJobPayloadWire,
 } from "../v2/crypto";
-import { deriveV2TransferKeysFromSignature } from "../v2/keys";
+import { deriveV2TransferKeysFromSignature, bjjMulBase8 } from "../v2/keys";
 import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
-import { submitSealedJobToRoflRelay } from "../v2/rofl";
+import { discoverRoflEnclaveMetadata, submitSealedJobToRoflRelay } from "../v2/rofl";
 
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const EXIT_INTENT_VECTOR_PATH = resolve(
@@ -433,6 +433,60 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       .map((d) => d.trim())
       .find((d) => d.startsWith("connect-src ")) ?? "";
     expect(connectSrc).toContain("https://sapphire.oasis.io");
+    expect(connectSrc).toContain("https://testnet.nexus.oasis.io");
     expect(connectSrc).not.toMatch(/\s\*(?:\s|$)/);
+  });
+
+  it("derives valid BabyJubJub pubKey and Poseidon npk matching Railgun 01x02 and discovers Nexus ROFL metadata", async () => {
+    // 1. Verify BabyJubJub 1 * BASE8 equals canonical circomlib BASE8
+    const [bx, by] = bjjMulBase8(1n);
+    expect(bx.toString()).toBe(
+      "5299619240641551281634865583518297030282874472190772894086521144482721001553",
+    );
+    expect(by.toString()).toBe(
+      "16950150798460657717958625567821834550301663161624707787222815936182638968203",
+    );
+
+    // 2. Verify deriveV2TransferKeysFromSignature derives non-zero BabyJubJub pubKey + Poseidon npk
+    const fakeSig = new Uint8Array(64).fill(0x42);
+    const keys = deriveV2TransferKeysFromSignature(fakeSig, 0);
+    expect(BigInt(keys.publicKeyXDec)).toBeGreaterThan(0n);
+    expect(BigInt(keys.publicKeyYDec)).toBeGreaterThan(0n);
+    expect(BigInt(keys.npkDec)).toBeGreaterThan(0n);
+    expect(keys.npkHex).toMatch(/^0x[0-9a-f]{64}$/);
+    const [checkX, checkY] = bjjMulBase8(BigInt(keys.spendingKeyScalarDec));
+    expect(checkX.toString()).toBe(keys.publicKeyXDec);
+    expect(checkY.toString()).toBe(keys.publicKeyYDec);
+
+    // 3. Verify Oasis Nexus ROFL instance metadata discovery extracts `net.oasis.app.*`
+    const pubHex = "0x" + "ab".repeat(32);
+    const subHex = "0x" + "cd".repeat(20);
+    const cfg = {
+      ...getV2Config(),
+      sapphireRpcUrl: "https://testnet.sapphire.oasis.io",
+      roflAppId: "rofl1qpc7njqfe3epym6t56856hl7qvrzru6dsvek95vy",
+    };
+    const meta = await discoverRoflEnclaveMetadata(cfg, (async (url: string | URL | Request) => {
+      expect(String(url)).toContain(
+        "https://testnet.nexus.oasis.io/v1/sapphire/rofl_apps/rofl1qpc7njqfe3epym6t56856hl7qvrzru6dsvek95vy/instances",
+      );
+      return new Response(
+        JSON.stringify({
+          instances: [
+            {
+              metadata: {
+                "net.oasis.app.neat_x25519_pubkey": pubHex,
+                "net.oasis.app.neat_submitter_addr": subHex,
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+    expect(meta.source).toBe("sapphire");
+    expect(meta.attested).toBe(true);
+    expect(meta.x25519PubkeyHex).toBe(pubHex);
+    expect(meta.submitterAddrHex).toBe(subHex);
   });
 });

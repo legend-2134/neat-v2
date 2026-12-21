@@ -81,8 +81,41 @@ export async function discoverRoflEnclaveMetadata(
 ): Promise<RoflEnclaveMetadata> {
   const isHex32 = (s: string) => /^0x[0-9a-fA-F]{64}$/.test(s);
 
-  // 1. Try Oasis Sapphire on-chain ROFL app metadata if ROFL App ID is configured
+  // 1. Try Oasis Nexus on-chain ROFL instance metadata (authoritative Sapphire replica metadata)
   if (cfg.roflAppId && cfg.sapphireRpcUrl) {
+    const isTestnet = cfg.sapphireRpcUrl.toLowerCase().includes("testnet");
+    const nexusBase = isTestnet
+      ? "https://testnet.nexus.oasis.io"
+      : "https://nexus.oasis.io";
+    try {
+      const res = await fetchImpl(
+        `${nexusBase}/v1/sapphire/rofl_apps/${encodeURIComponent(cfg.roflAppId)}/instances`,
+        { headers: { Accept: "application/json" } },
+      );
+      if (res.ok) {
+        const j = (await res.json()) as {
+          instances?: Array<{ metadata?: Record<string, string> }>;
+        };
+        for (const inst of j.instances ?? []) {
+          const md = inst.metadata;
+          const pub = md?.["net.oasis.app.neat_x25519_pubkey"] || md?.neat_x25519_pubkey;
+          if (pub && isHex32(pub)) {
+            return {
+              x25519PubkeyHex: pub.toLowerCase(),
+              submitterAddrHex:
+                md?.["net.oasis.app.neat_submitter_addr"] || md?.neat_submitter_addr || "",
+              roflAppId: cfg.roflAppId,
+              powDifficultyBits: V2_DEFAULT_POW_DIFFICULTY_BITS,
+              source: "sapphire",
+              attested: true,
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to Sapphire RPC / relay / env fallback
+    }
+
     try {
       const res = await fetchImpl(cfg.sapphireRpcUrl, {
         method: "POST",
@@ -99,11 +132,12 @@ export async function discoverRoflEnclaveMetadata(
           result?: { metadata?: Record<string, string> };
         };
         const md = j.result?.metadata;
-        const pub = md?.neat_x25519_pubkey;
+        const pub = md?.["net.oasis.app.neat_x25519_pubkey"] || md?.neat_x25519_pubkey;
         if (pub && isHex32(pub)) {
           return {
             x25519PubkeyHex: pub.toLowerCase(),
-            submitterAddrHex: md?.neat_submitter_addr || "",
+            submitterAddrHex:
+              md?.["net.oasis.app.neat_submitter_addr"] || md?.neat_submitter_addr || "",
             roflAppId: cfg.roflAppId,
             powDifficultyBits: V2_DEFAULT_POW_DIFFICULTY_BITS,
             source: "sapphire",

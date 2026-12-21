@@ -99,11 +99,6 @@ struct KeyGenerateResp {
 }
 
 #[derive(Serialize)]
-struct SetMetadataReq {
-    metadata: BTreeMap<String, String>,
-}
-
-#[derive(Serialize)]
 struct SignSubmitTxReq<'a> {
     tx: SapphireCallTx<'a>,
     encrypt: bool,
@@ -201,10 +196,9 @@ impl RoflAppdClient {
         match &self.mode {
             AppdMode::LocalDevMock { .. } => Ok(metadata),
             AppdMode::UnixSocket(sock) => {
-                let body = serde_json::to_vec(&SetMetadataReq {
-                    metadata: metadata.clone(),
-                })
-                .map_err(|_| "appd_metadata_encode_error".to_string())?;
+                // `rofl-appd` POST /rofl/v1/metadata expects a flat JSON object (`BTreeMap<String, String>`).
+                let body = serde_json::to_vec(&metadata)
+                    .map_err(|_| "appd_metadata_encode_error".to_string())?;
                 let _ = http_post_unix(sock, "/rofl/v1/metadata", &body).await?;
                 Ok(metadata)
             }
@@ -247,9 +241,12 @@ impl RoflAppdClient {
 
 /// Minimal HTTP/1.1 POST over Unix Domain Socket (zero extra HTTP/UDS crate bloat).
 async fn http_post_unix(sock: &PathBuf, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut stream = UnixStream::connect(sock)
-        .await
-        .map_err(|_| "appd_socket_connect_failed".to_string())?;
+    let mut stream = UnixStream::connect(sock).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "appd_socket_permission_denied".to_string(),
+        std::io::ErrorKind::NotFound => "appd_socket_not_found".to_string(),
+        std::io::ErrorKind::ConnectionRefused => "appd_socket_conn_refused".to_string(),
+        _ => "appd_socket_connect_failed".to_string(),
+    })?;
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -279,8 +276,102 @@ async fn http_post_unix(sock: &PathBuf, path: &str, body: &[u8]) -> Result<Vec<u
         .ok_or_else(|| "appd_http_malformed".to_string())?;
     let header_str = String::from_utf8_lossy(&resp[..split]);
     let status_line = header_str.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") && !status_line.contains(" 201 ") {
-        return Err("appd_http_non_200".to_string());
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("appd_http_status_{status_code}"));
     }
-    Ok(resp[split + 4..].to_vec())
+    let raw_body = &resp[split + 4..];
+    let is_chunked = header_str.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if is_chunked {
+        decode_http_chunked(raw_body)
+    } else {
+        Ok(raw_body.to_vec())
+    }
+}
+
+fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "appd_http_chunk_malformed".to_string())?;
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .map_err(|_| "appd_http_chunk_malformed".to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| "appd_http_chunk_malformed".to_string())?;
+        data = &data[crlf + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if data.len() < size + 2 {
+            return Err("appd_http_chunk_truncated".to_string());
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn test_unix_socket_keys_and_metadata_roundtrip() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "neat-rofl-mock-appd-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock appd socket");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read req");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("POST /rofl/v1/keys/generate ") {
+                    let body = format!(r#"{{"key":"{}"}}"#, "11".repeat(32));
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("POST /rofl/v1/metadata ") {
+                    // Verify flat JSON map (no outer `{"metadata": ...}` wrapper)
+                    assert!(req.contains("\"neat_x25519_pubkey\""), "missing pubkey");
+                    assert!(!req.contains("\"metadata\":"), "must be flat map");
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                stream.write_all(resp.as_bytes()).await.expect("write resp");
+            }
+        });
+
+        let client = RoflAppdClient::unix(&sock_path);
+        let keys = client.derive_enclave_keys().await.expect("derive keys");
+        let md = client
+            .publish_boot_metadata(&keys, "QmTestVkey")
+            .await
+            .expect("publish metadata");
+        assert!(md.contains_key("neat_x25519_pubkey"));
+        assert!(md.contains_key("neat_submitter_addr"));
+
+        server.await.expect("mock server join");
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

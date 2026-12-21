@@ -253,13 +253,9 @@ pub fn process_sealed_job(
     })?;
     logger.log(&job_id_hex, chain.chain_id(), "policy", "ok");
 
-    // 3. Enforce dwell (anchored strictly to `max(target_dwell, shield_block_timestamp + 3600)` when known)
-    //    + deterministic multi-replica stagger (`replica_index * 15s`).
-    let anchored_dwell = job
-        .shield_forwarder
-        .as_ref()
-        .map(|_| job.target_dwell_unix)
-        .unwrap_or(job.target_dwell_unix);
+    // 3. Enforce dwell (anchored strictly to `max(target_dwell, pending.not_before)` when anchored
+    //    to `shield_block_timestamp + 3600`) + deterministic multi-replica stagger (`replica_index * 15s`).
+    let anchored_dwell = job.target_dwell_unix.max(pending.not_before);
     let effective_due = anchored_dwell.saturating_add(replica_stagger_secs(replica_index));
     if now_unix < effective_due {
         logger.log(&job_id_hex, chain.chain_id(), "dwell", "waiting");
@@ -481,13 +477,78 @@ pub fn process_sealed_job(
 
     let transact_calldata = encode_transact_calldata(&json_proof, &task)?;
     let exit_router_calldata = match exit_mode {
-        ExitMode::CleanModeB => Some(encode_neat_exit_router_execute_with_auth(
-            exit_mode,
-            &job.eip3009_auth,
-            &job.exit_params,
-            &job.exit_intent_sig,
-            b"mayan_swift_mode_b_calldata",
-        )?),
+        ExitMode::CleanModeB => {
+            if let Some(ref tb) = job.track_b_exit {
+                let exit_eoa_bytes =
+                    parse_evm_address(&job.exit_eoa).map_err(|_| "invalid_exit_eoa")?;
+                let router_addr_bytes = parse_evm_address(&job.exit_params.exit_router_contract)
+                    .map_err(|_| "invalid_router_addr")?;
+                let origin_addr_bytes = parse_evm_address(&job.unshield_to_origin_addr)
+                    .map_err(|_| "invalid_origin_addr")?;
+                let tb_params = TrackBExitParams {
+                    dest_solana_wallet: parse_bytes32(&tb.dest_solana_wallet)
+                        .map_err(|_| "invalid_dest_solana_wallet")?,
+                    exit_recovery_eoa: parse_evm_address(&tb.exit_recovery_eoa)
+                        .map_err(|_| "invalid_exit_recovery_eoa")?,
+                    max_slippage_bps: tb.max_slippage_bps,
+                    not_before: tb.not_before,
+                    auction_duration: tb.auction_duration,
+                    max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
+                    gas_drop_sol: tb.gas_drop_sol,
+                    salt: parse_bytes32(&tb.salt).map_err(|_| "invalid_exit_salt")?,
+                };
+                crate::policy::validate_track_b_exit_params(
+                    &tb_params,
+                    router_addr_bytes,
+                    origin_addr_bytes,
+                    job.tranche_usdc,
+                )
+                .map_err(|code| {
+                    logger.log(&job_id_hex, chain.chain_id(), "track_b_policy", code);
+                    code.to_string()
+                })?;
+                if tb_params.exit_recovery_eoa == exit_eoa_bytes {
+                    logger.log(
+                        &job_id_hex,
+                        chain.chain_id(),
+                        "track_b_policy",
+                        "exit_recovery_equals_exit_eoa",
+                    );
+                    return Err("exit_recovery_equals_exit_eoa".to_string());
+                }
+                let tb_auth = TrackBEip3009Auth {
+                    valid_after: job.eip3009_auth.valid_after,
+                    valid_before: job.eip3009_auth.valid_before,
+                    nonce: parse_bytes32(&job.eip3009_auth.nonce)
+                        .map_err(|_| "invalid_eip3009_nonce")?,
+                    v: job.eip3009_auth.v,
+                    r: parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_eip3009_r")?,
+                    s: parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_eip3009_s")?,
+                };
+                let intent_sig_bytes = hex::decode(
+                    job.exit_intent_sig
+                        .strip_prefix("0x")
+                        .unwrap_or(&job.exit_intent_sig),
+                )
+                .map_err(|_| "invalid_exit_intent_sig_hex")?;
+                Some(encode_execute_with_auth_calldata(
+                    exit_mode,
+                    exit_eoa_bytes,
+                    job.tranche_usdc,
+                    &tb_params,
+                    &tb_auth,
+                    &intent_sig_bytes,
+                )?)
+            } else {
+                Some(encode_neat_exit_router_execute_with_auth(
+                    exit_mode,
+                    &job.eip3009_auth,
+                    &job.exit_params,
+                    &job.exit_intent_sig,
+                    b"mayan_swift_mode_b_calldata",
+                )?)
+            }
+        }
         ExitMode::AbortedUnshieldToOrigin => {
             // Hard invariant: NeatExitRouter is NEVER constructed for AbortedUnshieldToOrigin
             None
@@ -689,6 +750,7 @@ pub async fn run_rofl_dry_run_fork(opts: &RoflDryRunForkOpts) -> Result<RoflDryR
                 exit_router_contract: router.to_string(),
             },
             shield_forwarder: None,
+            track_b_exit: None,
         };
         let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;
         Ok(PendingQueueJob {
@@ -1208,6 +1270,16 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
             recovery_addr: origin_addr_hex.to_string(),
             refund_after,
             max_keeper_tip_usdc: shield_max_tip,
+        }),
+        track_b_exit: Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", hex::encode(track_b_exit.dest_solana_wallet)),
+            exit_recovery_eoa: format!("0x{}", hex::encode(track_b_exit.exit_recovery_eoa)),
+            max_slippage_bps: track_b_exit.max_slippage_bps,
+            not_before: track_b_exit.not_before,
+            auction_duration: track_b_exit.auction_duration,
+            max_keeper_tip_usdc: track_b_exit.max_keeper_tip_usdc,
+            gas_drop_sol: track_b_exit.gas_drop_sol,
+            salt: format!("0x{}", hex::encode(track_b_exit.salt)),
         }),
     };
 

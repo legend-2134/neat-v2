@@ -12,6 +12,7 @@
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 import { Wallet, hexlify, toUtf8Bytes } from "ethers";
+import { poseidon2, poseidon3 } from "poseidon-lite";
 import { signMessage, type StdAccount, type StdWallet } from "../wallet";
 
 export const V2_KEY_DERIVATION_MESSAGE =
@@ -24,18 +25,84 @@ const BJJ_SUBGROUP_ORDER =
 /** BN254 scalar field prime `r`. */
 const BN254_FR_ORDER =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+/** BabyJubJub twisted Edwards curve coefficients and subgroup generator BASE8 (circomlib exact). */
+const BJJ_A = 168700n;
+const BJJ_D = 168696n;
+const BJJ_BASE8_X =
+  5299619240641551281634865583518297030282874472190772894086521144482721001553n;
+const BJJ_BASE8_Y =
+  16950150798460657717958625567821834550301663161624707787222815936182638968203n;
+
+function modP(a: bigint): bigint {
+  const r = a % BN254_FR_ORDER;
+  return r >= 0n ? r : r + BN254_FR_ORDER;
+}
+
+function modInv(a: bigint): bigint {
+  let t = 0n;
+  let newT = 1n;
+  let r = BN254_FR_ORDER;
+  let newR = modP(a);
+  if (newR === 0n) throw new Error("Division by zero in BN254 Fr");
+  while (newR !== 0n) {
+    const q = r / newR;
+    [t, newT] = [newT, t - q * newT];
+    [r, newR] = [newR, r - q * newR];
+  }
+  return modP(t);
+}
+
+function bjjAdd(
+  p1: readonly [bigint, bigint],
+  p2: readonly [bigint, bigint],
+): [bigint, bigint] {
+  const [x1, y1] = p1;
+  const [x2, y2] = p2;
+  const x1y2 = modP(x1 * y2);
+  const y1x2 = modP(y1 * x2);
+  const y1y2 = modP(y1 * y2);
+  const x1x2 = modP(x1 * x2);
+  const dx = modP(modP(BJJ_D * x1x2) * y1y2);
+  const x3 = modP(modP(x1y2 + y1x2) * modInv(1n + dx));
+  const y3 = modP(modP(y1y2 - modP(BJJ_A * x1x2)) * modInv(1n - dx));
+  return [x3, y3];
+}
+
+/** Exact BabyJubJub scalar multiplication `scalar * BASE8` matching `crates/neat-coprover/src/bjj.rs`. */
+export function bjjMulBase8(scalar: bigint): [bigint, bigint] {
+  let acc: [bigint, bigint] = [0n, 1n];
+  let cur: [bigint, bigint] = [BJJ_BASE8_X, BJJ_BASE8_Y];
+  let k = scalar;
+  while (k > 0n) {
+    if ((k & 1n) === 1n) {
+      acc = bjjAdd(acc, cur);
+    }
+    cur = bjjAdd(cur, cur);
+    k >>= 1n;
+  }
+  const x2 = modP(acc[0] * acc[0]);
+  const y2 = modP(acc[1] * acc[1]);
+  if (modP(BJJ_A * x2 + y2) !== modP(1n + modP(BJJ_D * modP(x2 * y2)))) {
+    throw new Error("BabyJubJub derived public key is not on curve");
+  }
+  return acc;
+}
 
 export interface DerivedV2TransferKeys {
   transferIndex: number;
   /** BabyJubJub subgroup scalar (decimal string for `neat-rofl` payload). */
   spendingKeyScalarDec: string;
+  /** BabyJubJub public key `Ax = (spendingScalar * BASE8).x` (decimal string). */
+  publicKeyXDec: string;
+  /** BabyJubJub public key `Ay = (spendingScalar * BASE8).y` (decimal string). */
+  publicKeyYDec: string;
   /** Railgun nullifying key (BN254 Fr decimal string). */
   nullifyingKeyDec: string;
   /** Input note randomness (128-bit positive integer decimal string). */
   randomInDec: string;
   /** Change UTXO randomness (128-bit positive integer decimal string). */
   randomChangeDec: string;
-  /** Deterministic Railgun `npk` bytes32 hex (BN254 Fr big-endian). */
+  /** Deterministic Railgun `npk = Poseidon2(Poseidon3(Ax, Ay, nullifyingKey), randomIn)` bytes32 hex. */
   npkHex: string;
   /** Decimal string representation of `npk`. */
   npkDec: string;
@@ -90,13 +157,19 @@ export function deriveV2TransferKeysFromSignature(
   const nullRaw = deriveChild32(masterKey, `neat-v2:railgun:nullifier:${transferIndex}`);
   const randInRaw = deriveChild32(masterKey, `neat-v2:railgun:randomIn:${transferIndex}`);
   const randChgRaw = deriveChild32(masterKey, `neat-v2:railgun:randomChange:${transferIndex}`);
-  const npkRaw = deriveChild32(masterKey, `neat-v2:railgun:npk:${transferIndex}`);
 
   const spendingScalar = (bytesToBigIntBE(spendRaw) % (BJJ_SUBGROUP_ORDER - 1n)) + 1n;
   const nullifyingKey = (bytesToBigIntBE(nullRaw) % (BN254_FR_ORDER - 1n)) + 1n;
   const randomIn = (bytesToBigIntBE(randInRaw.slice(0, 16)) || 1n);
   const randomChange = (bytesToBigIntBE(randChgRaw.slice(0, 16)) || 2n);
-  const npkFr = (bytesToBigIntBE(npkRaw) % (BN254_FR_ORDER - 1n)) + 1n;
+
+  // Derive real Railgun 01x02 circuit public key, master public key, and note public key:
+  //   pubKey = spendingScalar * BASE8 (BabyJubJub)
+  //   mpk    = Poseidon3(pubKey.x, pubKey.y, nullifyingKey)
+  //   npk    = Poseidon2(mpk, randomIn)
+  const [pubKeyX, pubKeyY] = bjjMulBase8(spendingScalar);
+  const mpk = poseidon3([pubKeyX, pubKeyY, nullifyingKey]);
+  const npkFr = poseidon2([mpk, randomIn]);
 
   const b0 = hexlify(deriveChild32(masterKey, `neat-v2:shield:bundle0:${transferIndex}`));
   const b1 = hexlify(deriveChild32(masterKey, `neat-v2:shield:bundle1:${transferIndex}`));
@@ -131,6 +204,8 @@ export function deriveV2TransferKeysFromSignature(
   return {
     transferIndex,
     spendingKeyScalarDec: spendingScalar.toString(10),
+    publicKeyXDec: pubKeyX.toString(10),
+    publicKeyYDec: pubKeyY.toString(10),
     nullifyingKeyDec: nullifyingKey.toString(10),
     randomInDec: randomIn.toString(10),
     randomChangeDec: randomChange.toString(10),
