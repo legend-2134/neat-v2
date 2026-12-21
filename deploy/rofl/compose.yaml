@@ -3,7 +3,7 @@
 
 services:
   neat-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:ceca7c9d7e19367000cc7f84b280d411d7aa292823092a8347a5e3ae24b4ec6d"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:3952e42bb04c038313eebb8586b9a7970b5381f9d4c93acb07338250be5bc6de"
     platform: linux/amd64
     # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
     # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,

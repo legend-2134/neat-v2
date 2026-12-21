@@ -251,6 +251,7 @@ async fn main() -> ExitCode {
     }
     logger.log("0x00000000", 0, "boot", "ready");
     let keys = Arc::new(keys);
+    let relayed_jobs = Arc::new(Mutex::new(Vec::new()));
 
     let sapphire_relay = cli
         .sapphire_job_queue
@@ -280,12 +281,13 @@ async fn main() -> ExitCode {
                         eth_private_rpc_url: cli.eth_private_rpc_url.clone(),
                         ppoi_url: cli.ppoi_url.clone(),
                         replica_index: cli.replica_index,
-                        poll_interval_secs: 30,
+                        poll_interval_secs: 15,
                         ppoi_grace_window_secs: 900,
                     },
                     appd.clone(),
                     keys.clone(),
                     Arc::new(engine),
+                    relayed_jobs.clone(),
                     logger.clone(),
                 );
             }
@@ -306,7 +308,7 @@ async fn main() -> ExitCode {
             DEFAULT_RATE_LIMIT_REFILL_SECS,
         ))),
         logger: logger.clone(),
-        relayed_jobs: Arc::new(Mutex::new(Vec::new())),
+        relayed_jobs,
         sapphire_relay,
     });
 

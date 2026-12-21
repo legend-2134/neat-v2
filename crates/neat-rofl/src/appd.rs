@@ -118,6 +118,92 @@ struct SapphireEthTx<'a> {
     data: &'a str,
 }
 
+#[derive(Serialize)]
+struct RoflQueryReq<'a> {
+    method: &'a str,
+    args: String,
+}
+
+#[derive(Deserialize)]
+struct RoflQueryResp {
+    data: String,
+}
+
+fn cbor_encode_head(major: u8, n: u64, out: &mut Vec<u8>) {
+    let m = major << 5;
+    if n < 24 {
+        out.push(m | (n as u8));
+    } else if n <= 0xff {
+        out.push(m | 24);
+        out.push(n as u8);
+    } else if n <= 0xffff {
+        out.push(m | 25);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= 0xffff_ffff {
+        out.push(m | 26);
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        out.push(m | 27);
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+fn cbor_encode_text(s: &str, out: &mut Vec<u8>) {
+    cbor_encode_head(3, s.len() as u64, out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn cbor_encode_bytes(b: &[u8], out: &mut Vec<u8>) {
+    cbor_encode_head(2, b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+/// Encode `oasis_runtime_sdk_evm::types::SimulateCallQuery` in canonical CBOR (keys ordered by length, then lexicographically).
+pub fn encode_sapphire_simulate_call_cbor(to_addr: [u8; 20], calldata: &[u8], gas_limit: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + calldata.len());
+    // 6-entry CBOR map: "data"(4), "value"(5), "caller"(6), "address"(7), "gas_limit"(9), "gas_price"(9)
+    cbor_encode_head(5, 6, &mut out);
+    cbor_encode_text("data", &mut out);
+    cbor_encode_bytes(calldata, &mut out);
+    cbor_encode_text("value", &mut out);
+    cbor_encode_bytes(&[0u8; 32], &mut out);
+    cbor_encode_text("caller", &mut out);
+    cbor_encode_bytes(&[0u8; 20], &mut out);
+    cbor_encode_text("address", &mut out);
+    cbor_encode_bytes(&to_addr, &mut out);
+    cbor_encode_text("gas_limit", &mut out);
+    cbor_encode_head(0, gas_limit, &mut out);
+    cbor_encode_text("gas_price", &mut out);
+    cbor_encode_bytes(&[0u8; 32], &mut out);
+    out
+}
+
+/// Decode a CBOR byte string returned by `evm.SimulateCall` into raw EVM return bytes.
+pub fn decode_cbor_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Err("cbor_empty".to_string());
+    }
+    let major = raw[0] >> 5;
+    let info = raw[0] & 0x1f;
+    if major != 2 {
+        return Err("cbor_not_bstr".to_string());
+    }
+    let (len, offset) = match info {
+        0..=23 => (info as usize, 1usize),
+        24 if raw.len() >= 2 => (raw[1] as usize, 2),
+        25 if raw.len() >= 3 => (u16::from_be_bytes([raw[1], raw[2]]) as usize, 3),
+        26 if raw.len() >= 5 => (
+            u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize,
+            5,
+        ),
+        _ => return Err("cbor_bstr_header_bad".to_string()),
+    };
+    if raw.len() < offset + len {
+        return Err("cbor_bstr_truncated".to_string());
+    }
+    Ok(raw[offset..offset + len].to_vec())
+}
+
 impl RoflAppdClient {
     pub fn unix(socket_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -234,6 +320,34 @@ impl RoflAppdClient {
                     .map_err(|_| "appd_tx_encode_error".to_string())?;
                 let resp = http_post_unix(sock, "/rofl/v1/tx/sign-submit", &body).await?;
                 Ok(String::from_utf8_lossy(&resp).trim().to_string())
+            }
+        }
+    }
+
+    /// Execute a read-only Sapphire `evm.SimulateCall` directly through the local `rofl-appd` TDX host node
+    /// (zero public Web3 Gateway dependency).
+    pub async fn query_sapphire_evm_call(
+        &self,
+        to_addr: [u8; 20],
+        calldata: &[u8],
+        gas_limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        match &self.mode {
+            AppdMode::LocalDevMock { .. } => Err("appd_query_mock_unavailable".to_string()),
+            AppdMode::UnixSocket(sock) => {
+                let cbor_args = encode_sapphire_simulate_call_cbor(to_addr, calldata, gas_limit);
+                let req = RoflQueryReq {
+                    method: "evm.SimulateCall",
+                    args: hex::encode(&cbor_args),
+                };
+                let body = serde_json::to_vec(&req)
+                    .map_err(|_| "appd_query_encode_error".to_string())?;
+                let resp_bytes = http_post_unix(sock, "/rofl/v1/query", &body).await?;
+                let resp: RoflQueryResp = serde_json::from_slice(&resp_bytes)
+                    .map_err(|_| "appd_query_resp_invalid".to_string())?;
+                let cbor_out = hex::decode(resp.data.strip_prefix("0x").unwrap_or(&resp.data))
+                    .map_err(|_| "appd_query_hex_invalid".to_string())?;
+                decode_cbor_bytes(&cbor_out)
             }
         }
     }

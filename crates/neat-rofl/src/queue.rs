@@ -523,19 +523,29 @@ async fn relay_submit_job_inner(
     if let Some(ref fwd) = st.sapphire_relay {
         let cd = encode_submit_job_calldata(&job_id, req.not_before, &ct);
         let cd_hex = format!("0x{}", hex::encode(&cd));
+        let is_resync = headers
+            .get("x-neat-resync")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
         if let Err(code) = fwd
             .appd
             .submit_authenticated_sapphire_tx(&fwd.queue_contract_hex, &cd_hex, 2_500_000)
             .await
         {
-            st.logger.log(&req.job_id, 0, "relay_sapphire_submit", &code);
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(RelayErrResp {
-                    error: "sapphire_submit_failed",
-                }),
-            )
-                .into_response();
+            if is_resync {
+                // Idempotent resync for a job already persisted on Sapphire NeatJobQueue
+                st.logger.log(&req.job_id, 0, "relay_sapphire_resync", &code);
+            } else {
+                st.logger.log(&req.job_id, 0, "relay_sapphire_submit", &code);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(RelayErrResp {
+                        error: "sapphire_submit_failed",
+                    }),
+                )
+                    .into_response();
+            }
         }
     }
 

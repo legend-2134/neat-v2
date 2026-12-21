@@ -190,6 +190,7 @@ export interface TrancheSelectionError {
 export function selectV2TrancheAndChain(
   usdEstimate: number,
   ethL1GasGwei?: number,
+  ethContractsConfigured = true,
 ): TrancheSelection | TrancheSelectionError {
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
@@ -218,11 +219,16 @@ export function selectV2TrancheAndChain(
   }
 
   const useEth =
-    picked >= V2_ETH_ROUTING_THRESHOLD_USD ||
-    (ethL1GasGwei !== undefined && Number.isFinite(ethL1GasGwei) && ethL1GasGwei > 0 && ethL1GasGwei < V2_ETH_LOW_GWEI_THRESHOLD);
+    ethContractsConfigured &&
+    (picked >= V2_ETH_ROUTING_THRESHOLD_USD ||
+      (ethL1GasGwei !== undefined &&
+        Number.isFinite(ethL1GasGwei) &&
+        ethL1GasGwei > 0 &&
+        ethL1GasGwei < V2_ETH_LOW_GWEI_THRESHOLD));
   const chain: V2ChainKey = useEth ? "ethereum" : "arbitrum";
-  const chainReason =
-    picked >= V2_ETH_ROUTING_THRESHOLD_USD
+  const chainReason = !ethContractsConfigured
+    ? "routed via Arbitrum USDC (Arbitrum One Track B live)"
+    : picked >= V2_ETH_ROUTING_THRESHOLD_USD
       ? "≥ $500 routed via Ethereum USDC"
       : useEth
         ? `Ethereum L1 gas < ${V2_ETH_LOW_GWEI_THRESHOLD} gwei`

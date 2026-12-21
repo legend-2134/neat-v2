@@ -429,9 +429,14 @@ export async function fetchV2AllInQuote(params: {
 
   let best = arbCandidates[0];
   const solUsdPrice = best.inputUsd / solFloat;
+  const ethConfigured = Boolean(
+    params.cfg.chains.ethereum.shieldFactoryAddress &&
+      params.cfg.chains.ethereum.exitRouterAddress,
+  );
   const selection = selectV2TrancheAndChain(
     best.inputUsd,
     ethGwei.status === "fulfilled" ? ethGwei.value : undefined,
+    ethConfigured,
   );
   if (!selection.ok) {
     throw new Error(selection.message);
