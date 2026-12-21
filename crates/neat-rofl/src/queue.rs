@@ -2,7 +2,7 @@
 //! (stateless SHA-256 Hashcash PoW + per-IP token-bucket rate limiter, zero-PII logging),
 //! and live `RailgunSmartWallet.nullifiers(treeNumber, nullifier)` multi-replica deduplication check.
 
-use crate::crypto::MAX_SEALED_PAYLOAD_BYTES;
+use crate::crypto::{MAX_SEALED_PAYLOAD_BYTES, SEALED_ENVELOPE_VERSION, SEALED_OVERHEAD_BYTES};
 use crate::logging::AuditLogger;
 use ark_bn254::Fr as Bn254Fr;
 use axum::{
@@ -423,7 +423,13 @@ async fn relay_submit_job(
             .strip_prefix("0x")
             .unwrap_or(&req.encrypted_payload_hex),
     ) {
-        Ok(b) if !b.is_empty() && b.len() <= MAX_SEALED_PAYLOAD_BYTES => b,
+        Ok(b)
+            if b.len() >= SEALED_OVERHEAD_BYTES
+                && b.len() <= MAX_SEALED_PAYLOAD_BYTES
+                && b[0] == SEALED_ENVELOPE_VERSION =>
+        {
+            b
+        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,

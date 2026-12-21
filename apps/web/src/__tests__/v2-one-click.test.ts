@@ -369,4 +369,70 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       expect(codeOnly).not.toMatch(/\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b|\beval\(/);
     }
   });
+
+  it("hardening: compliance screening leaks zero Wallet B/0zk/amount, relay rejection aborts before Phantom signing, and CSP has zero unsafe-inline/unsafe-eval", async () => {
+    const walletA = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
+    const walletB = "F8ohC8oHcvBHyqC6a46oKxWYX9bfBy8xzercBRnTLd2G";
+    const zeroZkCanary = "0zk1q9canaryaddress0000000000000000000000000";
+    const amountCanary = "100000000";
+
+    // 1. Compliance API receives ONLY Wallet A (zero Wallet B, zero 0zk, zero amount)
+    const capturedRequests: Array<{ url: string; body?: string }> = [];
+    const screen = await screenIngressWalletA(walletA, {
+      complianceApiUrl: "https://risk.example/v1/screen",
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        capturedRequests.push({
+          url: String(url),
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return new Response(JSON.stringify({ allowed: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(screen.allowed).toBe(true);
+    expect(capturedRequests).toHaveLength(1);
+    const reqBlob = `${capturedRequests[0].url} ${capturedRequests[0].body ?? ""}`;
+    expect(reqBlob).toContain(walletA);
+    expect(reqBlob).not.toContain(walletB);
+    expect(reqBlob).not.toContain(zeroZkCanary);
+    expect(reqBlob).not.toContain(amountCanary);
+
+    // 2. ROFL POST /v1/jobs rejection MUST abort BEFORE any Phantom signTransaction/SOL transfer call
+    let phantomSignCalls = 0;
+    const executeWithRelayGate = async () => {
+      await submitSealedJobToRoflRelay({
+        relayUrl: "https://rofl.example",
+        jobIdHex: "0x" + "55".repeat(32),
+        notBefore: 1_800_003_600,
+        sealedBytes: new Uint8Array(80).fill(1),
+        powNonce: "0",
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 })) as typeof fetch,
+      });
+      phantomSignCalls++;
+    };
+    await expect(executeWithRelayGate()).rejects.toThrow(/Solana funds were NOT sent/i);
+    expect(phantomSignCalls).toBe(0);
+
+    // 3. Verify headers.mjs, public/_headers, and vercel.json enforce strict CSP (zero unsafe-inline, zero unsafe-eval, no wildcards)
+    const headersScript = readFileSync(resolve(REPO_ROOT, "apps/web/scripts/headers.mjs"), "utf8");
+    const publicHeaders = readFileSync(resolve(REPO_ROOT, "apps/web/public/_headers"), "utf8");
+    const vercelJson = JSON.parse(
+      readFileSync(resolve(REPO_ROOT, "apps/web/vercel.json"), "utf8"),
+    ) as { headers: Array<{ headers: Array<{ key: string; value: string }> }> };
+    const cspValue =
+      vercelJson.headers[0]?.headers.find((h) => h.key === "Content-Security-Policy")?.value ?? "";
+
+    expect(cspValue.length).toBeGreaterThan(50);
+    for (const target of [headersScript, publicHeaders, cspValue]) {
+      expect(target).not.toContain("unsafe-inline");
+      // Permit 'wasm-unsafe-eval' ONLY; reject plain 'unsafe-eval'
+      expect(target).not.toMatch(/'unsafe-eval'/);
+    }
+    const connectSrc = cspValue
+      .split(";")
+      .map((d) => d.trim())
+      .find((d) => d.startsWith("connect-src ")) ?? "";
+    expect(connectSrc).toContain("https://sapphire.oasis.io");
+    expect(connectSrc).not.toMatch(/\s\*(?:\s|$)/);
+  });
 });

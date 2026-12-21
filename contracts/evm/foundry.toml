@@ -13,3 +13,11 @@ fs_permissions = [
   { access = "write", path = "./test/vectors" },
   { access = "read", path = "./test/vectors" }
 ]
+
+[fuzz]
+runs = 1000
+
+[invariant]
+runs = 256
+depth = 32
+fail_on_revert = false
