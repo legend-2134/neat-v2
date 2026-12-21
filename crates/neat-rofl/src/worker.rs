@@ -69,7 +69,7 @@ pub enum IngressWatchOutcome {
     WaitingForDeposit,
     /// Sufficient USDC arrived, waiting for deterministic multi-replica stagger (`replica_index * 15s`).
     WaitingReplicaStagger { ready_at_unix: u64 },
-    /// Ready to broadcast `ShieldForwarderFactory.deployAndShield(p, neat_submitter_addr)`.
+    /// Ready to broadcast `ShieldForwarderFactory.deployAndShield(p, neat_ingress_submitter_addr)`.
     ReadyDeployAndShield {
         factory_addr: [u8; 20],
         predicted_forwarder: [u8; 20],
@@ -157,7 +157,8 @@ pub fn evaluate_ingress_shield_watcher(
     let shield_fee = (pre_shield * live_shield_fee_bps as u128) / 10_000u128;
     let expected_shielded_usdc = pre_shield - shield_fee;
 
-    let calldata = encode_deploy_and_shield_calldata(&abi_params, keys.submitter_evm_address);
+    let calldata =
+        encode_deploy_and_shield_calldata(&abi_params, keys.ingress_submitter_evm_address);
     logger.log(&job_id_hex, job.chain_id, "ingress_watch", "ready_shield");
     Ok(IngressWatchOutcome::ReadyDeployAndShield {
         factory_addr,
@@ -596,7 +597,9 @@ pub struct RoflDryRunForkOpts {
 pub struct RoflDryRunReport {
     pub live_unshield_fee_bps: u64,
     pub x25519_pubkey_hex: String,
-    pub submitter_addr_hex: String,
+    pub ingress_submitter_addr_hex: String,
+    pub egress_submitter_addr_hex: String,
+    pub sapphire_submitter_addr_hex: String,
     pub clean_witness_ms: f64,
     pub clean_prove_ms: f64,
     pub clean_local_verify_ms: f64,
@@ -892,7 +895,9 @@ pub async fn run_rofl_dry_run_fork(opts: &RoflDryRunForkOpts) -> Result<RoflDryR
     Ok(RoflDryRunReport {
         live_unshield_fee_bps: live_fee_bps,
         x25519_pubkey_hex: keys.x25519_pubkey_hex(),
-        submitter_addr_hex: keys.submitter_address_hex(),
+        ingress_submitter_addr_hex: keys.ingress_submitter_address_hex(),
+        egress_submitter_addr_hex: keys.egress_submitter_address_hex(),
+        sapphire_submitter_addr_hex: keys.sapphire_submitter_address_hex(),
         clean_witness_ms: clean_proved.witness_ms,
         clean_prove_ms: clean_proved.prove_ms,
         clean_local_verify_ms: clean_proved.local_verify_ms,
@@ -915,6 +920,12 @@ pub struct FullArbitrumPipelineReport {
     pub factory_addr: String,
     pub router_addr: String,
     pub predicted_forwarder: String,
+    pub ingress_submitter_addr: String,
+    pub egress_submitter_addr: String,
+    pub sapphire_submitter_addr: String,
+    pub shield_tx_from: String,
+    pub transact_tx_from: String,
+    pub exit_tx_from: String,
     pub shield_tree_number: u16,
     pub shield_leaf_index: u32,
     pub shielded_value_usdc: u128,
@@ -973,7 +984,7 @@ fn send_anvil_tx(
         .ok_or("missing_tx_hash")?
         .to_string();
     let mut rcpt = serde_json::Value::Null;
-    for _ in 0..80 {
+    for _ in 0..120 {
         rcpt = rpc_post_json(
             rpc_url,
             "eth_getTransactionReceipt",
@@ -982,7 +993,7 @@ fn send_anvil_tx(
         if !rcpt.is_null() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let status = rcpt["status"].as_str().unwrap_or("0x0");
     if status != "0x1" {
@@ -1294,8 +1305,32 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
     let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;
     let opened = open_job_payload(&keys.x25519_secret(), &job_id, &sealed)?;
 
-    // 3. Deal 102.50 Native Arbitrum USDC (100 tranche + ~1.5% buffer + fees) to counterfactual `predicted_forwarder`
-    let deposit_usdc: u128 = 102_500_000;
+    // Fund split ingress & egress KMS submitter EOAs independently on the Arbitrum One Anvil fork
+    let ingress_submitter_hex = keys.ingress_submitter_address_hex();
+    let egress_submitter_hex = keys.egress_submitter_address_hex();
+    let sapphire_submitter_hex = keys.sapphire_submitter_address_hex();
+    if ingress_submitter_hex.eq_ignore_ascii_case(&egress_submitter_hex)
+        || ingress_submitter_hex.eq_ignore_ascii_case(&sapphire_submitter_hex)
+        || egress_submitter_hex.eq_ignore_ascii_case(&sapphire_submitter_hex)
+    {
+        return Err("submitter_key_separation_violated".to_string());
+    }
+    let one_eth_hex = "0xde0b6b3a7640000";
+    rpc_post_json(
+        fork_rpc_url,
+        "anvil_setBalance",
+        serde_json::json!([&ingress_submitter_hex, one_eth_hex]),
+    )?;
+    rpc_post_json(
+        fork_rpc_url,
+        "anvil_setBalance",
+        serde_json::json!([&egress_submitter_hex, one_eth_hex]),
+    )?;
+
+    // 3. Deal canonical standardized $100-tier Native Arbitrum USDC ($102.00) to counterfactual `predicted_forwarder`
+    let tier_sizing = crate::policy::compute_standardized_tier_sizing(100, CHAIN_ID_ARBITRUM)
+        .ok_or("missing_100_tier_sizing")?;
+    let deposit_usdc: u128 = tier_sizing.standardized_leg1_target_usdc;
     let mut bal_slot_pre = Vec::with_capacity(64);
     push_address(&mut bal_slot_pre, &predicted_fwd);
     push_u256_u64(&mut bal_slot_pre, 9); // FiatTokenV2_2 balances slot 9
@@ -1313,6 +1348,7 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
     )?;
 
     // 4. Ingress watcher detects arrival -> deploys & shields via `ShieldForwarderFactory.deployAndShield`
+    //    strictly signed by `neat-ingress-submitter-v2`.
     let obs_bal = query_erc20_balance(fork_rpc_url, ARBITRUM_NATIVE_USDC_HEX, predicted_fwd)?;
     let live_fee_bps = fetch_live_unshield_fee_bps(fork_rpc_url)?;
     let watch = evaluate_ingress_shield_watcher(
@@ -1334,13 +1370,24 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
         other => return Err(format!("expected ReadyDeployAndShield, got {other:?}")),
     };
 
-    let shield_rcpt = send_anvil_tx(
+    let ingress_sk = keys.ingress_submitter_signing_key()?;
+    let factory_addr_bytes = parse_evm_address(&factory_addr_hex)?;
+    let shield_rcpt = crate::evm_tx::send_signed_eip1559_tx(
         fork_rpc_url,
-        "deploy_and_shield",
-        anvil_deployer,
-        Some(&factory_addr_hex),
-        &format!("0x{}", hex::encode(&deploy_shield_cd)),
+        CHAIN_ID_ARBITRUM,
+        &ingress_sk,
+        keys.ingress_submitter_evm_address,
+        factory_addr_bytes,
+        deploy_shield_cd,
+        800_000,
     )?;
+    let shield_tx_from = shield_rcpt["from"]
+        .as_str()
+        .ok_or("missing_shield_tx_from")?
+        .to_string();
+    if !shield_tx_from.eq_ignore_ascii_case(&ingress_submitter_hex) {
+        return Err("shield_tx_from_not_ingress_submitter".to_string());
+    }
     let shield_blk = rpc_post_json(
         fork_rpc_url,
         "eth_getBlockByHash",
@@ -1483,18 +1530,29 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
         return Err("expected_nonzero_surplus_change_utxo".to_string());
     }
 
-    // Execute REAL `RailgunSmartWallet.transact(txs)` on live forked `0xFA7093...FA4b9`!
-    let transact_rcpt = send_anvil_tx(
+    // Execute REAL `RailgunSmartWallet.transact(txs)` on live forked `0xFA7093...FA4b9`
+    // strictly signed by independent `neat-egress-submitter-v2`!
+    let egress_sk = keys.egress_submitter_signing_key()?;
+    let transact_rcpt = crate::evm_tx::send_signed_eip1559_tx(
         fork_rpc_url,
-        "railgun_transact",
-        anvil_deployer,
-        Some(RAILGUN_SMART_WALLET_HEX),
-        &format!("0x{}", hex::encode(&proved.transact_calldata)),
+        CHAIN_ID_ARBITRUM,
+        &egress_sk,
+        keys.egress_submitter_evm_address,
+        railgun_addr,
+        proved.transact_calldata,
+        1_500_000,
     )?;
     let transact_tx_hash = transact_rcpt["transactionHash"]
         .as_str()
         .unwrap_or("")
         .to_string();
+    let transact_tx_from = transact_rcpt["from"]
+        .as_str()
+        .ok_or("missing_transact_tx_from")?
+        .to_string();
+    if !transact_tx_from.eq_ignore_ascii_case(&egress_submitter_hex) {
+        return Err("transact_tx_from_not_egress_submitter".to_string());
+    }
 
     let exit_eoa_usdc_after_unshield =
         query_erc20_balance(fork_rpc_url, ARBITRUM_NATIVE_USDC_HEX, exit_eoa)?;
@@ -1505,6 +1563,7 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
     }
 
     // 6. Advance fork clock by `exit_jitter_secs` and execute `NeatExitRouter.executeWithAuth` -> MayanForwarder2 -> MayanSwift V2
+    //    strictly signed by `neat-egress-submitter-v2`!
     rpc_post_json(
         fork_rpc_url,
         "evm_increaseTime",
@@ -1529,17 +1588,31 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
         &intent_sig,
     )?;
 
-    let exit_rcpt = send_anvil_tx(
+    let exit_rcpt = crate::evm_tx::send_signed_eip1559_tx(
         fork_rpc_url,
-        "neat_exit_router",
-        anvil_deployer,
-        Some(&router_addr_hex),
-        &format!("0x{}", hex::encode(&router_cd)),
+        CHAIN_ID_ARBITRUM,
+        &egress_sk,
+        keys.egress_submitter_evm_address,
+        router_addr,
+        router_cd,
+        500_000,
     )?;
     let exit_tx_hash = exit_rcpt["transactionHash"]
         .as_str()
         .unwrap_or("")
         .to_string();
+    let exit_tx_from = exit_rcpt["from"]
+        .as_str()
+        .ok_or("missing_exit_tx_from")?
+        .to_string();
+    if !exit_tx_from.eq_ignore_ascii_case(&egress_submitter_hex) {
+        return Err("exit_tx_from_not_egress_submitter".to_string());
+    }
+    if shield_tx_from.eq_ignore_ascii_case(&transact_tx_from)
+        || shield_tx_from.eq_ignore_ascii_case(&exit_tx_from)
+    {
+        return Err("ingress_egress_tx_from_not_separated".to_string());
+    }
 
     let forwarded_topic0 = format!(
         "0x{}",
@@ -1606,6 +1679,12 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
         factory_addr: factory_addr_hex,
         router_addr: router_addr_hex,
         predicted_forwarder: predicted_fwd_hex,
+        ingress_submitter_addr: ingress_submitter_hex,
+        egress_submitter_addr: egress_submitter_hex,
+        sapphire_submitter_addr: sapphire_submitter_hex,
+        shield_tx_from,
+        transact_tx_from,
+        exit_tx_from,
         shield_tree_number,
         shield_leaf_index,
         shielded_value_usdc,

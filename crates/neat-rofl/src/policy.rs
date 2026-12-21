@@ -16,6 +16,75 @@ pub const MAX_SHIELD_KEEPER_TIP_USDC: u128 = 5_000_000;
 /// Minimum 24-hour escape hatch delay (`refund_after >= created_at_unix + 86400`).
 pub const MIN_SHIELD_REFUND_DELAY_SECS: u64 = 86_400;
 
+/// Standardized per-tier pre-shield buffer (`1.25%` = `125 bps`) over tranche + Railgun fees + fixed keeper tip,
+/// rounded up to clean `$0.25` increments so every concurrent user in a tier lands inside the same tight
+/// post-shield anonymity band instead of leaking arbitrary Leg 1 SOL inputs.
+pub const STANDARDIZED_PRE_SHIELD_BUFFER_BPS: u128 = 125;
+pub const STANDARDIZED_ARB_KEEPER_TIP_USDC: u128 = 100_000; // $0.10
+pub const STANDARDIZED_ETH_KEEPER_TIP_USDC: u128 = 1_500_000; // $1.50
+pub const STANDARDIZED_TRANCHE_TIERS_USD: [u64; 8] = [25, 50, 100, 250, 500, 1_000, 2_500, 5_000];
+
+/// Canonical per-tier Leg 1 pre-shield & post-shield anonymity band specification (6-decimal USDC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandardizedTierSizing {
+    pub tranche_usd: u64,
+    pub tranche_usdc: u128,
+    pub keeper_tip_usdc: u128,
+    pub standardized_leg1_target_usdc: u128,
+    pub expected_post_shield_usdc: u128,
+    pub gross_unshield_usdc: u128,
+    pub band_min_post_shield_usdc: u128,
+    pub band_max_post_shield_usdc: u128,
+}
+
+/// Compute the canonical standardized Leg 1 arrival target and tight post-shield anonymity band
+/// for a rounded tier (`$25..$5,000`) on Arbitrum (`42161`) or Ethereum (`1`).
+/// Mirrors `getStandardizedTierSizing()` in `apps/web/src/v2/config.ts` bit-for-bit.
+pub fn compute_standardized_tier_sizing(
+    tranche_usd: u64,
+    chain_id: u64,
+) -> Option<StandardizedTierSizing> {
+    if !STANDARDIZED_TRANCHE_TIERS_USD.contains(&tranche_usd) {
+        return None;
+    }
+    let tranche_usdc = (tranche_usd as u128) * 1_000_000u128;
+    let keeper_tip_usdc = if chain_id == neat_coprover::config::CHAIN_ID_ETHEREUM {
+        STANDARDIZED_ETH_KEEPER_TIP_USDC
+    } else {
+        STANDARDIZED_ARB_KEEPER_TIP_USDC
+    };
+    let gross_unshield_usdc = (tranche_usdc * 10_000u128).div_ceil(9_975u128);
+    let min_pre_shield = (gross_unshield_usdc * 10_000u128).div_ceil(9_975u128);
+    let buffer = (tranche_usdc * STANDARDIZED_PRE_SHIELD_BUFFER_BPS) / 10_000u128;
+    let raw_target = min_pre_shield + keeper_tip_usdc + buffer;
+    // Round cleanly UP to nearest $0.25 (250,000 micro-USDC) so every user in the tier shares one canonical target
+    let quantum = 250_000u128;
+    let standardized_leg1_target_usdc = raw_target.div_ceil(quantum) * quantum;
+
+    let effective_tip = keeper_tip_usdc.min(standardized_leg1_target_usdc / 20);
+    let pre_shield = standardized_leg1_target_usdc - effective_tip;
+    let shield_fee = (pre_shield * 25u128) / 10_000u128;
+    let expected_post_shield_usdc = pre_shield - shield_fee;
+
+    // Tight ±0.75% anonymity band around expected_post_shield_usdc (lower bound clamped >= gross_unshield_usdc)
+    let half_band = (expected_post_shield_usdc * 75u128) / 10_000u128;
+    let band_min_post_shield_usdc = expected_post_shield_usdc
+        .saturating_sub(half_band)
+        .max(gross_unshield_usdc);
+    let band_max_post_shield_usdc = expected_post_shield_usdc + half_band;
+
+    Some(StandardizedTierSizing {
+        tranche_usd,
+        tranche_usdc,
+        keeper_tip_usdc,
+        standardized_leg1_target_usdc,
+        expected_post_shield_usdc,
+        gross_unshield_usdc,
+        band_min_post_shield_usdc,
+        band_max_post_shield_usdc,
+    })
+}
+
 /// Enclave-enforced policy parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct EnclavePolicy {

@@ -218,14 +218,23 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
 
     const totalPct = (q.totalEstimatedFeeBps / 100).toFixed(2);
-    if (trancheEl) trancheEl.textContent = `$${q.selection.trancheUsd.toLocaleString()} USDC tranche`;
-    if (chainEl) chainEl.textContent = `${cfg.chains[q.selection.chain].label} · ${q.selection.chainReason}`;
+    const targetUsd = (Number(q.selection.tierSizing.standardizedLeg1TargetUsdc) / 1e6).toFixed(2);
+    const bandMinUsd = (Number(q.selection.tierSizing.bandMinPostShieldUsdc) / 1e6).toFixed(2);
+    const bandMaxUsd = (Number(q.selection.tierSizing.bandMaxPostShieldUsdc) / 1e6).toFixed(2);
+    if (trancheEl) {
+      trancheEl.textContent = `$${q.selection.trancheUsd.toLocaleString()} USDC bucket`;
+    }
+    if (chainEl) {
+      chainEl.textContent = `${cfg.chains[q.selection.chain].label} · Target $${targetUsd} pre-shield`;
+    }
     if (feeEl) {
-      feeEl.textContent = `Est. ~${q.estimatedNetSolOut.toFixed(4)} SOL delivered · All-in ~${totalPct}% (${V2_PRIVACY_PRESETS[privacyLevel].label})`;
+      const calSol = (Number(q.calibratedSolLamports) / 1e9).toFixed(4);
+      feeEl.textContent = `Send ${calSol} SOL → Est. ~${q.estimatedNetSolOut.toFixed(4)} SOL delivered · All-in ~${totalPct}% (${V2_PRIVACY_PRESETS[privacyLevel].label})`;
     }
     if (detailEl) {
       detailEl.append(
         makeInfoRow("Leg 1 Bridge", q.leg1BridgeLabel),
+        makeInfoRow("Standardized Pre-Shield Target", `$${targetUsd} USDC (band $${bandMinUsd}–$${bandMaxUsd})`),
         makeInfoRow("Leg 1 Neat Fee (transparent)", `${(q.leg1FeeBps / 100).toFixed(2)}% (${q.leg1FeeBps} bps)`),
         makeInfoRow("Railgun Shield + Unshield", `${(q.railgunFeeBps / 100).toFixed(2)}% (0.25% × 2)`),
         makeInfoRow("Mayan SWIFT V2 Exit", `~${(q.mayanSpreadBps / 100).toFixed(2)}% · Referrer 0x0`),
@@ -436,10 +445,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       setStatus(`Computing counterfactual ${chainCfg.label} ShieldForwarder address…`);
       const predictedForwarder = await queryPredictedShieldForwarder(chainCfg, shieldParams);
 
-      // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder`
-      setStatus("Locking Leg 1 SOL → Native USDC bridge route…");
+      // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder` at the tier's calibrated SOL input
+      setStatus("Locking standardized Leg 1 SOL → Native USDC bridge route…");
       const liveQuote = await fetchV2AllInQuote({
-        solLamports: lamports,
+        solLamports: initialQuote.calibratedSolLamports,
         cfg,
         walletA: account.address,
         predictedForwarder,

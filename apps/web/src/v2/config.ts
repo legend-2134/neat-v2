@@ -24,8 +24,10 @@ export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
 export const DEFAULT_LEG1_APP_FEE_BPS = 15;
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;
-/** Leg 1 bridge slippage + keeper tip buffer (~1.5%) routed into private 0zk change UTXO. */
-export const V2_LEG1_BUFFER_BPS = 150;
+/** Standardized per-tier pre-shield buffer (1.25% = 125 bps) routed into private 0zk change UTXO. */
+export const V2_LEG1_BUFFER_BPS = 125;
+/** Post-shield anonymity band half-width (±0.75% = 75 bps) around each tier's standardized target. */
+export const V2_POST_SHIELD_BAND_HALF_WIDTH_BPS = 75;
 export const V2_DEFAULT_POW_DIFFICULTY_BITS = 20;
 export const V2_MAX_KEEPER_TIP_USDC = 100_000n; // $0.10 default on Arbitrum (cap <= $5.00 in enclave)
 export const V2_ETH_MAX_KEEPER_TIP_USDC = 1_500_000n; // $1.50 default on Ethereum L1
@@ -33,11 +35,90 @@ export const V2_REFUND_DELAY_SECS = 86_400; // 24h escape hatch
 
 /** Rounded Native USDC tranche denominations in whole USD. */
 export const V2_TRANCHE_TIERS_USD = [25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
+export type V2TrancheTierUsd = (typeof V2_TRANCHE_TIERS_USD)[number];
 export const V2_MIN_TRANCHE_USD = 25;
 export const V2_MAX_BETA_TRANCHE_USD = 5000;
 export const V2_MAX_BETA_TRANCHE_USDC = 5_000_000_000n; // 5,000.000000 USDC (6 decimals)
 export const V2_ETH_ROUTING_THRESHOLD_USD = 500;
 export const V2_ETH_LOW_GWEI_THRESHOLD = 0.5;
+
+export interface V2StandardizedTierSizing {
+  trancheUsd: V2TrancheTierUsd;
+  trancheUsdc: bigint;
+  keeperTipUsdc: bigint;
+  grossUnshieldUsdc: bigint;
+  /** Exact rounded Leg 1 USDC arrival target at `predictedForwarder` ($0.25 ceiling quantum). */
+  standardizedLeg1TargetUsdc: bigint;
+  /** Exact expected post-tip, post-0.25%-shield-fee USDC note value inside Railgun. */
+  expectedPostShieldUsdc: bigint;
+  /** Lower bound of tight ±0.75% post-shield anonymity band (strictly >= grossUnshieldUsdc). */
+  bandMinPostShieldUsdc: bigint;
+  /** Upper bound of tight ±0.75% post-shield anonymity band. */
+  bandMaxPostShieldUsdc: bigint;
+}
+
+/**
+ * Computes the canonical standardized pre-shield USDC target and tight post-shield anonymity band
+ * for a rounded tier (`$25..$5,000`) so all concurrent users in the same tier land inside the
+ * exact same post-shield band instead of drifting with arbitrary SOL inputs.
+ * Mirrors `compute_standardized_tier_sizing()` in `crates/neat-rofl/src/policy.rs` bit-for-bit.
+ */
+export function getStandardizedTierSizing(
+  trancheUsd: V2TrancheTierUsd,
+  chain: V2ChainKey,
+): V2StandardizedTierSizing {
+  const trancheUsdc = BigInt(trancheUsd) * 1_000_000n;
+  const keeperTipUsdc = chain === "ethereum" ? V2_ETH_MAX_KEEPER_TIP_USDC : V2_MAX_KEEPER_TIP_USDC;
+  // Gross unshield needed so (gross - floor(gross * 25 / 10000)) >= trancheUsdc (Lean 4 RailgunSolvency)
+  const grossUnshieldUsdc = (trancheUsdc * 10_000n + 9_974n) / 9_975n;
+  const minPreShieldUsdc = (grossUnshieldUsdc * 10_000n + 9_974n) / 9_975n;
+  const bufferUsdc = (trancheUsdc * BigInt(V2_LEG1_BUFFER_BPS)) / 10_000n;
+  const rawTarget = minPreShieldUsdc + keeperTipUsdc + bufferUsdc;
+  // Round cleanly UP to nearest $0.25 (250,000 micro-USDC)
+  const quantum = 250_000n;
+  const standardizedLeg1TargetUsdc = ((rawTarget + quantum - 1n) / quantum) * quantum;
+
+  const effectiveTip =
+    keeperTipUsdc < standardizedLeg1TargetUsdc / 20n
+      ? keeperTipUsdc
+      : standardizedLeg1TargetUsdc / 20n;
+  const preShield = standardizedLeg1TargetUsdc - effectiveTip;
+  const shieldFee = (preShield * BigInt(V2_RAILGUN_SHIELD_FEE_BPS)) / 10_000n;
+  const expectedPostShieldUsdc = preShield - shieldFee;
+
+  const halfBand = (expectedPostShieldUsdc * BigInt(V2_POST_SHIELD_BAND_HALF_WIDTH_BPS)) / 10_000n;
+  const rawMin = expectedPostShieldUsdc - halfBand;
+  const bandMinPostShieldUsdc = rawMin > grossUnshieldUsdc ? rawMin : grossUnshieldUsdc;
+  const bandMaxPostShieldUsdc = expectedPostShieldUsdc + halfBand;
+
+  return {
+    trancheUsd,
+    trancheUsdc,
+    keeperTipUsdc,
+    grossUnshieldUsdc,
+    standardizedLeg1TargetUsdc,
+    expectedPostShieldUsdc,
+    bandMinPostShieldUsdc,
+    bandMaxPostShieldUsdc,
+  };
+}
+
+function buildTierTable(chain: V2ChainKey): Record<V2TrancheTierUsd, V2StandardizedTierSizing> {
+  const out = {} as Record<V2TrancheTierUsd, V2StandardizedTierSizing>;
+  for (const tier of V2_TRANCHE_TIERS_USD) {
+    out[tier] = getStandardizedTierSizing(tier, chain);
+  }
+  return out;
+}
+
+/** Precomputed canonical per-tier Leg 1 pre-shield & post-shield band table for Arbitrum and Ethereum. */
+export const V2_STANDARDIZED_TIERS: Record<
+  V2ChainKey,
+  Record<V2TrancheTierUsd, V2StandardizedTierSizing>
+> = {
+  arbitrum: buildTierTable("arbitrum"),
+  ethereum: buildTierTable("ethereum"),
+};
 
 export interface V2ChainConfig {
   key: V2ChainKey;
@@ -166,11 +247,13 @@ export function getV2Config(): V2RuntimeConfig {
 
 export interface TrancheSelection {
   ok: true;
-  trancheUsd: number;
+  trancheUsd: V2TrancheTierUsd;
   trancheUsdc: bigint;
   chain: V2ChainKey;
   chainReason: string;
-  /** Minimum Native USDC needed at `predictedForwarder` before shield tip + 0.25% shield fee + 0.25% unshield fee + ~1.5% buffer. */
+  /** Canonical standardized pre-shield & post-shield anonymity band for this tier and chain. */
+  tierSizing: V2StandardizedTierSizing;
+  /** Standardized Native USDC target at `predictedForwarder` (tranche + fixed tier tip + 1.25% buffer, rounded to $0.25). */
   recommendedLeg1Usdc: bigint;
   /** Estimated private 0zk change UTXO left in user's deterministic keyset (USDC 6 dec). */
   estimatedChangeUsdc: bigint;
@@ -185,7 +268,7 @@ export interface TrancheSelectionError {
 /**
  * Selects the exact rounded Native USDC tranche (`$25..$5,000`) and target chain
  * (`Arbitrum USDC` < $500; `Ethereum USDC` >= $500 or when Ethereum L1 gas < 0.5 gwei).
- * Enforces the `$5,000` beta tranche cap cleanly.
+ * Enforces the `$5,000` beta tranche cap cleanly and binds to the tier's standardized pre-shield target.
  */
 export function selectV2TrancheAndChain(
   usdEstimate: number,
@@ -202,54 +285,61 @@ export function selectV2TrancheAndChain(
       message: `Beta tranche cap is $${V2_MAX_BETA_TRANCHE_USD.toLocaleString()} USDC per transfer.`,
     };
   }
-  // Reserve ~2% for Leg 1 spread/buffer + Railgun 0.50% total shield/unshield fees so tranche clears cleanly.
-  const netDeliverableUsd = usdEstimate * 0.98;
-  let picked = 0;
+
+  const lowGasEth =
+    ethContractsConfigured &&
+    ethL1GasGwei !== undefined &&
+    Number.isFinite(ethL1GasGwei) &&
+    ethL1GasGwei > 0 &&
+    ethL1GasGwei < V2_ETH_LOW_GWEI_THRESHOLD;
+
+  let picked: V2TrancheTierUsd | 0 = 0;
+  let pickedChain: V2ChainKey = "arbitrum";
   for (const tier of V2_TRANCHE_TIERS_USD) {
-    if (netDeliverableUsd >= tier) {
+    const candidateChain: V2ChainKey =
+      ethContractsConfigured && (tier >= V2_ETH_ROUTING_THRESHOLD_USD || lowGasEth)
+        ? "ethereum"
+        : "arbitrum";
+    const sizing = V2_STANDARDIZED_TIERS[candidateChain][tier];
+    const minRequiredUsd = (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
+    if (usdEstimate >= minRequiredUsd) {
       picked = tier;
+      pickedChain = candidateChain;
     }
   }
+
   if (picked === 0) {
+    const minTarget = Number(V2_STANDARDIZED_TIERS.arbitrum[25].standardizedLeg1TargetUsdc) / 1e6;
     return {
       ok: false,
       code: "below_min",
-      message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${(V2_MIN_TRANCHE_USD / 0.98).toFixed(0)} in SOL).`,
+      message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget * 1.005)} in SOL).`,
     };
   }
 
-  const useEth =
-    ethContractsConfigured &&
-    (picked >= V2_ETH_ROUTING_THRESHOLD_USD ||
-      (ethL1GasGwei !== undefined &&
-        Number.isFinite(ethL1GasGwei) &&
-        ethL1GasGwei > 0 &&
-        ethL1GasGwei < V2_ETH_LOW_GWEI_THRESHOLD));
-  const chain: V2ChainKey = useEth ? "ethereum" : "arbitrum";
+  const chain: V2ChainKey = pickedChain;
   const chainReason = !ethContractsConfigured
     ? "routed via Arbitrum USDC (Arbitrum One Track B live)"
     : picked >= V2_ETH_ROUTING_THRESHOLD_USD
       ? "≥ $500 routed via Ethereum USDC"
-      : useEth
+      : chain === "ethereum"
         ? `Ethereum L1 gas < ${V2_ETH_LOW_GWEI_THRESHOLD} gwei`
         : "< $500 routed via Arbitrum USDC";
 
-  const trancheUsdc = BigInt(picked) * 1_000_000n;
-  // Gross unshield needed so (gross - floor(gross*25/10000)) >= trancheUsdc
-  const grossUnshield = (trancheUsdc * 10_000n + 9_974n) / 9_975n;
-  // Pre-shield needed so (preShield - floor(preShield*25/10000)) >= grossUnshield
-  const preShield = (grossUnshield * 10_000n + 9_974n) / 9_975n;
-  const keeperTip = chain === "ethereum" ? V2_ETH_MAX_KEEPER_TIP_USDC : V2_MAX_KEEPER_TIP_USDC;
-  const buffer = (trancheUsdc * BigInt(V2_LEG1_BUFFER_BPS)) / 10_000n;
-  const recommendedLeg1Usdc = preShield + keeperTip + buffer;
-  const estimatedChangeUsdc = buffer;
+  const tierSizing = V2_STANDARDIZED_TIERS[chain][picked];
+  const recommendedLeg1Usdc = tierSizing.standardizedLeg1TargetUsdc;
+  const estimatedChangeUsdc =
+    tierSizing.expectedPostShieldUsdc > tierSizing.grossUnshieldUsdc
+      ? tierSizing.expectedPostShieldUsdc - tierSizing.grossUnshieldUsdc
+      : 0n;
 
   return {
     ok: true,
     trancheUsd: picked,
-    trancheUsdc,
+    trancheUsdc: tierSizing.trancheUsdc,
     chain,
     chainReason,
+    tierSizing,
     recommendedLeg1Usdc,
     estimatedChangeUsdc,
   };

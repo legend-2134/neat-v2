@@ -1,14 +1,17 @@
 //! Live multi-replica Oasis ROFL background daemon loop:
 //! 1. Polls Oasis Sapphire `NeatJobQueue.getPendingJobs(0, 50)` (and crash-recovers across restarts).
 //! 2. Watches counterfactual `predicted_forwarder` Native USDC balance and autonomously signs &
-//!    broadcasts `ShieldForwarderFactory.deployAndShield(p, neat_submitter_addr)`.
+//!    broadcasts `ShieldForwarderFactory.deployAndShield(p, neat_ingress_submitter_addr)` strictly
+//!    using the dedicated ingress submitter EOA (`neat-ingress-submitter-v2`).
 //! 3. Syncs live Railgun `V2_PoseidonMerkle` commitments via QuickSync Subsquid, verifies on-chain
 //!    `rootHistory(treeNumber, root)`, and enforces the fail-closed live Railgun PPOI clean-set gate
 //!    (`ppoi_pois_per_list` against `POI_REQUIRED_LISTS`).
 //! 4. Runs sub-second `01x02.wasm` + `01x02.zkey` Groth16 proving in a blocking threadpool, signs &
 //!    broadcasts Arbitrum `RailgunSmartWallet.transact(...)` -> waits `exit_jitter_secs` -> broadcasts
-//!    `NeatExitRouter.executeWithAuth(...)` (strictly for `CleanModeB`), and finalizes on Sapphire
-//!    via `rofl-appd` `NeatJobQueue.claimAndComplete(jobId, status)`.
+//!    `NeatExitRouter.executeWithAuth(...)` (strictly for `CleanModeB`) using the independent egress
+//!    submitter EOA (`neat-egress-submitter-v2`), and finalizes on Sapphire via `rofl-appd`
+//!    `NeatJobQueue.claimAndComplete(jobId, status)` (`gas_limit: 2_500_000`) with strict receipt &
+//!    on-chain `getJobStatus` transition verification.
 //!
 //! Zero-PII invariant: every log line passes through `AuditLogger` (8-hex-char job prefix + static code).
 
@@ -18,9 +21,10 @@ use crate::evm_tx::{evm_rpc_call, send_signed_eip1559_tx};
 use crate::logging::AuditLogger;
 use crate::policy::{validate_enclave_job_policy, EnclavePolicy};
 use crate::queue::{
-    decode_pending_jobs_return, encode_claim_and_complete_calldata,
-    encode_get_pending_jobs_calldata, poll_sapphire_pending_jobs, PendingQueueJob,
-    QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED,
+    decode_job_status_return, decode_pending_jobs_return, encode_claim_and_complete_calldata,
+    encode_get_job_status_calldata, encode_get_pending_jobs_calldata, poll_sapphire_pending_jobs,
+    query_sapphire_job_status_rpc, PendingQueueJob, QUEUE_STATUS_ABORTED_TO_ORIGIN,
+    QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
 };
 use crate::router::query_erc20_balance;
 use crate::worker::{
@@ -73,11 +77,15 @@ struct LiveShieldInfo {
 
 #[derive(Debug, Clone)]
 struct PendingExitState {
+    chain_id: u64,
+    rpc_url: String,
     transact_confirmed_unix: u64,
     exit_jitter_secs: u64,
     exit_router_addr: [u8; 20],
     exit_router_calldata: Vec<u8>,
+    exit_confirmed: bool,
     sapphire_claim_calldata: Vec<u8>,
+    sapphire_final_status: u8,
 }
 
 #[derive(Debug, Default)]
@@ -485,6 +493,113 @@ pub fn spawn_worker_loop(
     })
 }
 
+/// Query on-chain `NeatJobQueue.getJobStatus(jobId)` via local `rofl-appd` `evm.SimulateCall`
+/// first, falling back to public Sapphire JSON-RPC endpoints.
+async fn fetch_sapphire_job_status_resilient(
+    sapphire_rpc_url: &str,
+    queue_contract_hex: &str,
+    appd: &RoflAppdClient,
+    job_id: &[u8; 32],
+) -> Result<u8, String> {
+    if let Ok(q_addr) = parse_evm_address(queue_contract_hex) {
+        let cd = encode_get_job_status_calldata(job_id);
+        match appd.query_sapphire_evm_call(q_addr, &cd, 1_000_000).await {
+            Ok(raw) => {
+                let (st, _) = decode_job_status_return(&raw)?;
+                return Ok(st);
+            }
+            Err(e) if e == "appd_query_mock_unavailable" => {}
+            Err(_) => {}
+        }
+    }
+
+    if sapphire_rpc_url.trim().is_empty() {
+        return Err("sapphire_status_query_failed".to_string());
+    }
+
+    let mut rpcs = vec![sapphire_rpc_url.to_string()];
+    if sapphire_rpc_url.contains("testnet.sapphire.oasis.io") {
+        rpcs.push("https://testnet.sapphire.oasis.dev".to_string());
+    }
+    let qaddr = queue_contract_hex.to_string();
+    let id = *job_id;
+    for rpc in rpcs {
+        let q = qaddr.clone();
+        let res =
+            tokio::task::spawn_blocking(move || query_sapphire_job_status_rpc(&rpc, &q, &id))
+                .await;
+        if let Ok(Ok((st, _))) = res {
+            return Ok(st);
+        }
+    }
+    Err("sapphire_status_query_failed".to_string())
+}
+
+/// Submit `NeatJobQueue.claimAndComplete` with `SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT` (`2_500_000`),
+/// inspect `SignAndSubmitResponse` for revert/failure, AND verify on-chain `getJobStatus(jobId)`
+/// transitioned to `expected_status` (`COMPLETED` or `ABORTED_TO_ORIGIN`).
+///
+/// Never emits a success log unless BOTH receipt check and on-chain status transition confirm.
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_sapphire_job_verified(
+    sapphire_rpc_url: &str,
+    queue_contract_hex: &str,
+    appd: &RoflAppdClient,
+    job_id: &[u8; 32],
+    chain_id: u64,
+    claim_calldata: &[u8],
+    expected_status: u8,
+    success_code: &str,
+    logger: &AuditLogger,
+) -> Result<(), String> {
+    let job_id_hex = format!("0x{}", hex::encode(job_id));
+    let claim_hex = format!("0x{}", hex::encode(claim_calldata));
+
+    if let Err(code) = appd
+        .submit_authenticated_sapphire_tx(
+            queue_contract_hex,
+            &claim_hex,
+            SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
+        )
+        .await
+    {
+        logger.log(&job_id_hex, chain_id, "sapphire_finalize_error", &code);
+        return Err(code);
+    }
+
+    // In pure unit-test `--local-dev-mock` mode without an external Sapphire RPC, skip chain read-back.
+    if appd.is_local_dev_mock() && sapphire_rpc_url.trim().is_empty() {
+        logger.log(&job_id_hex, chain_id, "sapphire_finalize", success_code);
+        return Ok(());
+    }
+
+    // Verify on-chain `getJobStatus(jobId)` actually transitioned out of PENDING (1) to `expected_status`
+    let mut last_status: Option<u8> = None;
+    for attempt in 0..3u8 {
+        if let Ok(st) =
+            fetch_sapphire_job_status_resilient(sapphire_rpc_url, queue_contract_hex, appd, job_id)
+                .await
+        {
+            last_status = Some(st);
+            if st == expected_status {
+                logger.log(&job_id_hex, chain_id, "sapphire_finalize", success_code);
+                return Ok(());
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    let err_code = match last_status {
+        Some(1) => "sapphire_status_still_pending",
+        Some(_) => "sapphire_status_mismatch",
+        None => "sapphire_status_verify_failed",
+    };
+    logger.log(&job_id_hex, chain_id, "sapphire_finalize_error", err_code);
+    Err(err_code.to_string())
+}
+
 async fn tick_single_job(
     cfg: &DaemonConfig,
     appd: &RoflAppdClient,
@@ -497,31 +612,44 @@ async fn tick_single_job(
     let job_id_hex = pending.job_id_hex();
     let now = now_unix();
 
-    // Phase 3: If `RailgunSmartWallet.transact` already settled, finish exit jitter + `NeatExitRouter` + Sapphire finalize
-    if let Some(ref exit_st) = st.pending_exit {
+    // Phase 3: If `RailgunSmartWallet.transact` already settled, finish exit jitter + `NeatExitRouter`
+    // (strictly using `egress_submitter`) + verified Sapphire `claimAndComplete`.
+    if let Some(ref mut exit_st) = st.pending_exit {
         let ready_at = exit_st
             .transact_confirmed_unix
             .saturating_add(exit_st.exit_jitter_secs);
         if now < ready_at {
             return Ok(false);
         }
-        let rpc = cfg.arb_rpc_url.clone();
-        let sk = keys.submitter_signing_key()?;
-        let sender = keys.submitter_evm_address;
-        let to = exit_st.exit_router_addr;
-        let cd = exit_st.exit_router_calldata.clone();
-        logger.log(&job_id_hex, CHAIN_ID_ARBITRUM, "exit_router", "broadcast");
-        tokio::task::spawn_blocking(move || {
-            send_signed_eip1559_tx(&rpc, CHAIN_ID_ARBITRUM, &sk, sender, to, cd, 500_000)
-        })
-        .await
-        .map_err(|_| "exit_join_err".to_string())??;
-        logger.log(&job_id_hex, CHAIN_ID_ARBITRUM, "exit_router", "confirmed");
+        let cid = exit_st.chain_id;
+        if !exit_st.exit_confirmed {
+            let rpc = exit_st.rpc_url.clone();
+            let sk = keys.egress_submitter_signing_key()?;
+            let sender = keys.egress_submitter_evm_address;
+            let to = exit_st.exit_router_addr;
+            let cd = exit_st.exit_router_calldata.clone();
+            logger.log(&job_id_hex, cid, "exit_router", "broadcast");
+            tokio::task::spawn_blocking(move || {
+                send_signed_eip1559_tx(&rpc, cid, &sk, sender, to, cd, 500_000)
+            })
+            .await
+            .map_err(|_| "exit_join_err".to_string())??;
+            logger.log(&job_id_hex, cid, "exit_router", "confirmed");
+            exit_st.exit_confirmed = true;
+        }
 
-        let claim_hex = format!("0x{}", hex::encode(&exit_st.sapphire_claim_calldata));
-        appd.submit_authenticated_sapphire_tx(&cfg.sapphire_job_queue, &claim_hex, 500_000)
-            .await?;
-        logger.log(&job_id_hex, CHAIN_ID_ARBITRUM, "sapphire_finalize", "completed");
+        finalize_sapphire_job_verified(
+            &cfg.sapphire_rpc_url,
+            &cfg.sapphire_job_queue,
+            appd,
+            &pending.job_id,
+            cid,
+            &exit_st.sapphire_claim_calldata,
+            exit_st.sapphire_final_status,
+            "completed",
+            logger,
+        )
+        .await?;
         st.pending_exit = None;
         return Ok(true);
     }
@@ -602,10 +730,18 @@ async fn tick_single_job(
                 IngressWatchOutcome::ExpiredRefundable {
                     sapphire_claim_calldata,
                 } => {
-                    let cd_hex = format!("0x{}", hex::encode(&sapphire_claim_calldata));
-                    appd.submit_authenticated_sapphire_tx(&cfg.sapphire_job_queue, &cd_hex, 500_000)
-                        .await?;
-                    logger.log(&job_id_hex, cid, "ingress_shield", "expired_finalized");
+                    finalize_sapphire_job_verified(
+                        &cfg.sapphire_rpc_url,
+                        &cfg.sapphire_job_queue,
+                        appd,
+                        &pending.job_id,
+                        cid,
+                        &sapphire_claim_calldata,
+                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                        "expired_finalized",
+                        logger,
+                    )
+                    .await?;
                     return Ok(true);
                 }
                 IngressWatchOutcome::ReadyDeployAndShield {
@@ -614,8 +750,8 @@ async fn tick_single_job(
                     ..
                 } => {
                     let rpc_tx = rpc_url.clone();
-                    let sk = keys.submitter_signing_key()?;
-                    let sender = keys.submitter_evm_address;
+                    let sk = keys.ingress_submitter_signing_key()?;
+                    let sender = keys.ingress_submitter_evm_address;
                     let token_addr = parse_evm_address(&job.token).map_err(|_| "bad_token")?;
                     logger.log(&job_id_hex, cid, "ingress_shield", "broadcast");
                     let info = tokio::task::spawn_blocking(move || {
@@ -643,7 +779,7 @@ async fn tick_single_job(
     }
 
     // Phase 2: Dwell + Live Tree Sync + Fail-Closed PPOI + Groth16 Prove + `RailgunSmartWallet.transact`
-    let shield_info = st.shield.clone().ok_or_else(|| "missing_shield_state")?;
+    let shield_info = st.shield.clone().ok_or("missing_shield_state")?;
     let effective_dwell =
         compute_effective_dwell_unix(job.target_dwell_unix, shield_info.block_timestamp);
     let due_unix = effective_dwell.saturating_add(crate::worker::replica_stagger_secs(cfg.replica_index));
@@ -705,16 +841,24 @@ async fn tick_single_job(
         RoflJobOutcome::NotDueYet | RoflJobOutcome::PendingPpoiGrace => Ok(false),
         RoflJobOutcome::AlreadyNullifiedByPeerReplica => {
             let cd = encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
-            let cd_hex = format!("0x{}", hex::encode(&cd));
-            appd.submit_authenticated_sapphire_tx(&cfg.sapphire_job_queue, &cd_hex, 500_000)
-                .await?;
-            logger.log(&job_id_hex, cid, "sapphire_finalize", "dedup_completed");
+            finalize_sapphire_job_verified(
+                &cfg.sapphire_rpc_url,
+                &cfg.sapphire_job_queue,
+                appd,
+                &pending.job_id,
+                cid,
+                &cd,
+                QUEUE_STATUS_COMPLETED,
+                "dedup_completed",
+                logger,
+            )
+            .await?;
             Ok(true)
         }
         RoflJobOutcome::Proved(proved) => {
             let rpc_tx = proved.private_rpc_url.clone();
-            let sk = keys.submitter_signing_key()?;
-            let sender = keys.submitter_evm_address;
+            let sk = keys.egress_submitter_signing_key()?;
+            let sender = keys.egress_submitter_evm_address;
             let railgun_addr = parse_evm_address(RAILGUN_SMART_WALLET_HEX)
                 .map_err(|_| "bad_railgun_addr")?;
             let transact_cd = proved.transact_calldata;
@@ -730,15 +874,19 @@ async fn tick_single_job(
                 ExitMode::CleanModeB => {
                     let exit_cd = proved
                         .exit_router_calldata
-                        .ok_or_else(|| "missing_exit_router_calldata")?;
+                        .ok_or("missing_exit_router_calldata")?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
                     st.pending_exit = Some(PendingExitState {
+                        chain_id: cid,
+                        rpc_url: proved.private_rpc_url.clone(),
                         transact_confirmed_unix: now_unix(),
                         exit_jitter_secs: job.exit_jitter_secs,
                         exit_router_addr: router_addr,
                         exit_router_calldata: exit_cd,
+                        exit_confirmed: false,
                         sapphire_claim_calldata: proved.sapphire_claim_calldata,
+                        sapphire_final_status: proved.sapphire_final_status,
                     });
                     logger.log(&job_id_hex, cid, "exit_jitter", "armed");
                     Ok(false)
@@ -748,10 +896,18 @@ async fn tick_single_job(
                         &pending.job_id,
                         QUEUE_STATUS_ABORTED_TO_ORIGIN,
                     );
-                    let cd_hex = format!("0x{}", hex::encode(&cd));
-                    appd.submit_authenticated_sapphire_tx(&cfg.sapphire_job_queue, &cd_hex, 500_000)
-                        .await?;
-                    logger.log(&job_id_hex, cid, "sapphire_finalize", "aborted_to_origin");
+                    finalize_sapphire_job_verified(
+                        &cfg.sapphire_rpc_url,
+                        &cfg.sapphire_job_queue,
+                        appd,
+                        &pending.job_id,
+                        cid,
+                        &cd,
+                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                        "aborted_to_origin",
+                        logger,
+                    )
+                    .await?;
                     Ok(true)
                 }
             }
@@ -810,5 +966,193 @@ mod tests {
         .expect("live PPOI query");
         assert!(ppoi.clean_leaf_indices.contains(&11343));
         assert!(ppoi.flagged_leaf_indices.is_empty());
+    }
+
+    fn encode_cbor_bstr(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 3);
+        if data.len() < 24 {
+            out.push(0x40 | (data.len() as u8));
+        } else {
+            out.push(0x58);
+            out.push(data.len() as u8);
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn encode_job_status_abi(status: u8, not_before: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        push_u256_u64(&mut out, status as u64);
+        push_u256_u64(&mut out, not_before);
+        out
+    }
+
+    #[tokio::test]
+    async fn test_claim_and_complete_reverted_receipt_and_stuck_pending_zero_pii() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let job_id = [0xAAu8; 32];
+        let claim_cd = encode_claim_and_complete_calldata(&job_id, QUEUE_STATUS_COMPLETED);
+        let queue_addr = "0xd404f436Ca5Fc25B3B30AaEDDfc3813aa5Fc1ce0";
+        let canary_secret = "0xdeadbeef11112222333344445555666677778888";
+
+        // Case 1: `SignAndSubmitResponse` reports receipt status=0 (reverted/OOG) -> MUST fail & NEVER log `completed`
+        let sock1 = std::env::temp_dir().join(format!(
+            "neat-rofl-claim-revert-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock1);
+        let listener1 = UnixListener::bind(&sock1).unwrap();
+        let srv1 = tokio::spawn(async move {
+            let (mut stream, _) = listener1.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.contains(&format!("\"gas_limit\":{SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT}")),
+                "claimAndComplete must use 2_500_000 gas_limit"
+            );
+            let body = format!(r#"{{"status":0,"error":"out of gas for {canary_secret}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let logger1 = AuditLogger::capturing();
+        let appd1 = RoflAppdClient::unix(&sock1);
+        let err1 = finalize_sapphire_job_verified(
+            "",
+            queue_addr,
+            &appd1,
+            &job_id,
+            CHAIN_ID_ARBITRUM,
+            &claim_cd,
+            QUEUE_STATUS_COMPLETED,
+            "completed",
+            &logger1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err1, "sapphire_tx_reverted");
+        srv1.await.unwrap();
+        let _ = std::fs::remove_file(&sock1);
+
+        let log1 = logger1.captured_output();
+        assert!(log1.contains("sapphire_finalize_error"));
+        assert!(log1.contains("sapphire_tx_reverted"));
+        assert!(!log1.contains("\"code\":\"completed\""));
+        assert!(!log1.contains(canary_secret));
+
+        // Case 2: `sign-submit` returns OK, but on-chain `getJobStatus` remains `1 (PENDING)` -> MUST fail & retry
+        let sock2 = std::env::temp_dir().join(format!(
+            "neat-rofl-claim-pending-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock2);
+        let listener2 = UnixListener::bind(&sock2).unwrap();
+        let srv2 = tokio::spawn(async move {
+            // 1 sign-submit + 3 getJobStatus polls
+            for _ in 0..4 {
+                let (mut stream, _) = listener2.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
+                    assert!(req.contains("\"gas_limit\":2500000"));
+                    r#"{"data":"a1626f6b40"}"#.to_string()
+                } else {
+                    let abi = encode_job_status_abi(1, 1_800_003_600);
+                    let cbor = encode_cbor_bstr(&abi);
+                    format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger2 = AuditLogger::capturing();
+        let appd2 = RoflAppdClient::unix(&sock2);
+        let err2 = finalize_sapphire_job_verified(
+            "",
+            queue_addr,
+            &appd2,
+            &job_id,
+            CHAIN_ID_ARBITRUM,
+            &claim_cd,
+            QUEUE_STATUS_COMPLETED,
+            "completed",
+            &logger2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2, "sapphire_status_still_pending");
+        srv2.await.unwrap();
+        let _ = std::fs::remove_file(&sock2);
+
+        let log2 = logger2.captured_output();
+        assert!(log2.contains("sapphire_finalize_error"));
+        assert!(log2.contains("sapphire_status_still_pending"));
+        assert!(!log2.contains("\"code\":\"completed\""));
+        assert!(!log2.contains(canary_secret));
+
+        // Case 3: `sign-submit` OK + `getJobStatus` transitions to `2 (COMPLETED)` -> succeeds
+        let sock3 = std::env::temp_dir().join(format!(
+            "neat-rofl-claim-ok-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock3);
+        let listener3 = UnixListener::bind(&sock3).unwrap();
+        let srv3 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener3.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
+                    assert!(req.contains("\"gas_limit\":2500000"));
+                    r#"{"data":"a1626f6b40"}"#.to_string()
+                } else {
+                    let abi = encode_job_status_abi(QUEUE_STATUS_COMPLETED, 1_800_003_600);
+                    let cbor = encode_cbor_bstr(&abi);
+                    format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger3 = AuditLogger::capturing();
+        let appd3 = RoflAppdClient::unix(&sock3);
+        finalize_sapphire_job_verified(
+            "",
+            queue_addr,
+            &appd3,
+            &job_id,
+            CHAIN_ID_ARBITRUM,
+            &claim_cd,
+            QUEUE_STATUS_COMPLETED,
+            "completed",
+            &logger3,
+        )
+        .await
+        .expect("verified claimAndComplete must succeed");
+        srv3.await.unwrap();
+        let _ = std::fs::remove_file(&sock3);
+
+        let log3 = logger3.captured_output();
+        assert!(log3.contains("\"stage\":\"sapphire_finalize\""));
+        assert!(log3.contains("\"code\":\"completed\""));
     }
 }

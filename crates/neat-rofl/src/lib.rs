@@ -114,14 +114,48 @@ mod tests {
         let keys1 = appd.derive_enclave_keys().await.unwrap();
         let keys2 = appd.derive_enclave_keys().await.unwrap();
         assert_eq!(keys1.x25519_pubkey_bytes, keys2.x25519_pubkey_bytes);
-        assert_eq!(keys1.submitter_evm_address, keys2.submitter_evm_address);
+        assert_eq!(
+            keys1.ingress_submitter_evm_address,
+            keys2.ingress_submitter_evm_address
+        );
+        assert_eq!(
+            keys1.egress_submitter_evm_address,
+            keys2.egress_submitter_evm_address
+        );
+        assert_eq!(
+            keys1.sapphire_submitter_evm_address,
+            keys2.sapphire_submitter_evm_address
+        );
+        assert_ne!(
+            keys1.ingress_submitter_evm_address,
+            keys1.egress_submitter_evm_address
+        );
+        assert_ne!(
+            keys1.ingress_submitter_evm_address,
+            keys1.sapphire_submitter_evm_address
+        );
+        assert_ne!(
+            keys1.egress_submitter_evm_address,
+            keys1.sapphire_submitter_evm_address
+        );
 
         let meta = appd
             .publish_boot_metadata(&keys1, RAILGUN_01X02_VKEY_IPFS)
             .await
             .unwrap();
         assert_eq!(meta["neat_x25519_pubkey"], keys1.x25519_pubkey_hex());
-        assert_eq!(meta["neat_submitter_addr"], keys1.submitter_address_hex());
+        assert_eq!(
+            meta["neat_ingress_submitter_addr"],
+            keys1.ingress_submitter_address_hex()
+        );
+        assert_eq!(
+            meta["neat_egress_submitter_addr"],
+            keys1.egress_submitter_address_hex()
+        );
+        assert_eq!(
+            meta["neat_sapphire_submitter_addr"],
+            keys1.sapphire_submitter_address_hex()
+        );
 
         let (payload, job_id) = sample_payload();
         let sealed = seal_job_payload(&keys1.x25519_pubkey_bytes, &job_id, &payload).unwrap();
@@ -229,7 +263,9 @@ mod tests {
         let app = build_relay_router(RelayApiState {
             replica_index: 0,
             x25519_pubkey_hex: format!("0x{}", "11".repeat(32)),
-            submitter_addr_hex: format!("0x{}", "22".repeat(20)),
+            ingress_submitter_addr_hex: format!("0x{}", "22".repeat(20)),
+            egress_submitter_addr_hex: format!("0x{}", "33".repeat(20)),
+            sapphire_submitter_addr_hex: format!("0x{}", "44".repeat(20)),
             pow_difficulty_bits: test_difficulty,
             rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(4, 60))),
             logger: logger.clone(),
@@ -688,6 +724,30 @@ mod tests {
             ARBITRUM_NEAT_EXIT_ROUTER_HEX,
             "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4"
         );
+    }
+
+    #[test]
+    fn test_standardized_tier_sizing_satisfies_railgun_solvency_on_all_tiers() {
+        use crate::policy::{compute_standardized_tier_sizing, STANDARDIZED_TRANCHE_TIERS_USD};
+        use neat_coprover::config::CHAIN_ID_ETHEREUM;
+
+        for chain_id in [CHAIN_ID_ARBITRUM, CHAIN_ID_ETHEREUM] {
+            for &tier in &STANDARDIZED_TRANCHE_TIERS_USD {
+                let s = compute_standardized_tier_sizing(tier, chain_id)
+                    .expect("valid standardized tier");
+                assert!(
+                    s.expected_post_shield_usdc >= s.gross_unshield_usdc,
+                    "tier ${tier} on chain {chain_id} violates RailgunSolvency"
+                );
+                assert!(
+                    s.band_min_post_shield_usdc >= s.gross_unshield_usdc,
+                    "tier ${tier} band_min violates RailgunSolvency"
+                );
+                assert!(s.band_min_post_shield_usdc <= s.expected_post_shield_usdc);
+                assert!(s.expected_post_shield_usdc <= s.band_max_post_shield_usdc);
+                assert_eq!(s.standardized_leg1_target_usdc % 250_000, 0);
+            }
+        }
     }
 
     #[test]

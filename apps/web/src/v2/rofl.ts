@@ -25,6 +25,9 @@ const STORAGE_KEY_V2_COUNTER = "neat_v2_transfer_counter_v1";
 export interface RoflEnclaveMetadata {
   x25519PubkeyHex: string;
   submitterAddrHex: string;
+  ingressSubmitterAddrHex: string;
+  egressSubmitterAddrHex: string;
+  sapphireSubmitterAddrHex: string;
   roflAppId: string;
   powDifficultyBits: number;
   source: "sapphire" | "relay" | "env";
@@ -34,7 +37,10 @@ export interface RoflEnclaveMetadata {
 export type SapphireQueueStatus = "unknown" | "pending" | "completed" | "aborted_to_origin";
 
 export interface V2AllInQuote {
+  /** User's requested SOL input lamports. */
   solLamports: bigint;
+  /** Calibrated SOL input lamports targeting the selected tier's standardized pre-shield USDC band (<= solLamports). */
+  calibratedSolLamports: bigint;
   solUsdPrice: number;
   inputUsd: number;
   selection: TrancheSelection;
@@ -47,6 +53,28 @@ export interface V2AllInQuote {
   estimatedNetSolOut: number;
   /** Ready-to-sign Solana transaction bytes if a live bridge returned calldata. */
   leg1SolanaTxBytes?: Uint8Array;
+}
+
+/**
+ * Calibrates exact-in SOL lamports so Leg 1 delivers tightly at the selected tier's standardized
+ * pre-shield USDC target (`targetLeg1Usdc`) rather than drifting with arbitrary SOL inputs.
+ * Never exceeds `requestedSolLamports` (any excess SOL remains untouched in Wallet A).
+ */
+export function calibrateLeg1SolLamports(
+  requestedSolLamports: bigint,
+  quotedUsdcOut: bigint,
+  targetLeg1Usdc: bigint,
+): bigint {
+  if (requestedSolLamports <= 0n || quotedUsdcOut <= 0n || targetLeg1Usdc <= 0n) {
+    return requestedSolLamports;
+  }
+  if (quotedUsdcOut <= targetLeg1Usdc) {
+    return requestedSolLamports;
+  }
+  const calibrated =
+    (requestedSolLamports * targetLeg1Usdc + quotedUsdcOut - 1n) / quotedUsdcOut;
+  if (calibrated <= 0n) return 1n;
+  return calibrated < requestedSolLamports ? calibrated : requestedSolLamports;
 }
 
 async function evmRpcCall(rpcUrls: readonly string[], method: string, params: unknown[]): Promise<unknown> {
@@ -100,10 +128,26 @@ export async function discoverRoflEnclaveMetadata(
           const md = inst.metadata;
           const pub = md?.["net.oasis.app.neat_x25519_pubkey"] || md?.neat_x25519_pubkey;
           if (pub && isHex32(pub)) {
+            const ingress =
+              md?.["net.oasis.app.neat_ingress_submitter_addr"] ||
+              md?.neat_ingress_submitter_addr ||
+              md?.["net.oasis.app.neat_submitter_addr"] ||
+              md?.neat_submitter_addr ||
+              "";
+            const egress =
+              md?.["net.oasis.app.neat_egress_submitter_addr"] ||
+              md?.neat_egress_submitter_addr ||
+              "";
+            const sapphire =
+              md?.["net.oasis.app.neat_sapphire_submitter_addr"] ||
+              md?.neat_sapphire_submitter_addr ||
+              "";
             return {
               x25519PubkeyHex: pub.toLowerCase(),
-              submitterAddrHex:
-                md?.["net.oasis.app.neat_submitter_addr"] || md?.neat_submitter_addr || "",
+              submitterAddrHex: ingress,
+              ingressSubmitterAddrHex: ingress,
+              egressSubmitterAddrHex: egress,
+              sapphireSubmitterAddrHex: sapphire,
               roflAppId: cfg.roflAppId,
               powDifficultyBits: V2_DEFAULT_POW_DIFFICULTY_BITS,
               source: "sapphire",
@@ -134,10 +178,26 @@ export async function discoverRoflEnclaveMetadata(
         const md = j.result?.metadata;
         const pub = md?.["net.oasis.app.neat_x25519_pubkey"] || md?.neat_x25519_pubkey;
         if (pub && isHex32(pub)) {
+          const ingress =
+            md?.["net.oasis.app.neat_ingress_submitter_addr"] ||
+            md?.neat_ingress_submitter_addr ||
+            md?.["net.oasis.app.neat_submitter_addr"] ||
+            md?.neat_submitter_addr ||
+            "";
+          const egress =
+            md?.["net.oasis.app.neat_egress_submitter_addr"] ||
+            md?.neat_egress_submitter_addr ||
+            "";
+          const sapphire =
+            md?.["net.oasis.app.neat_sapphire_submitter_addr"] ||
+            md?.neat_sapphire_submitter_addr ||
+            "";
           return {
             x25519PubkeyHex: pub.toLowerCase(),
-            submitterAddrHex:
-              md?.["net.oasis.app.neat_submitter_addr"] || md?.neat_submitter_addr || "",
+            submitterAddrHex: ingress,
+            ingressSubmitterAddrHex: ingress,
+            egressSubmitterAddrHex: egress,
+            sapphireSubmitterAddrHex: sapphire,
             roflAppId: cfg.roflAppId,
             powDifficultyBits: V2_DEFAULT_POW_DIFFICULTY_BITS,
             source: "sapphire",
@@ -150,7 +210,7 @@ export async function discoverRoflEnclaveMetadata(
     }
   }
 
-  // 2. Try ROFL relay `/health` (returns published enclave pubkey & active PoW difficulty)
+  // 2. Try ROFL relay `/health` (returns published enclave pubkey, split submitters & active PoW difficulty)
   if (cfg.roflRelayUrl) {
     try {
       const base = cfg.roflRelayUrl.replace(/\/+$/, "");
@@ -159,12 +219,19 @@ export async function discoverRoflEnclaveMetadata(
         const j = (await res.json()) as {
           neat_x25519_pubkey?: string;
           neat_submitter_addr?: string;
+          neat_ingress_submitter_addr?: string;
+          neat_egress_submitter_addr?: string;
+          neat_sapphire_submitter_addr?: string;
           pow_difficulty_bits?: number;
         };
         if (j.neat_x25519_pubkey && isHex32(j.neat_x25519_pubkey)) {
+          const ingress = j.neat_ingress_submitter_addr || j.neat_submitter_addr || "";
           return {
             x25519PubkeyHex: j.neat_x25519_pubkey.toLowerCase(),
-            submitterAddrHex: j.neat_submitter_addr || "",
+            submitterAddrHex: ingress,
+            ingressSubmitterAddrHex: ingress,
+            egressSubmitterAddrHex: j.neat_egress_submitter_addr || "",
+            sapphireSubmitterAddrHex: j.neat_sapphire_submitter_addr || "",
             roflAppId: cfg.roflAppId || "rofl-relay-discovered",
             powDifficultyBits:
               typeof j.pow_difficulty_bits === "number"
@@ -185,6 +252,9 @@ export async function discoverRoflEnclaveMetadata(
     return {
       x25519PubkeyHex: cfg.roflX25519PubkeyFallback.toLowerCase(),
       submitterAddrHex: "",
+      ingressSubmitterAddrHex: "",
+      egressSubmitterAddrHex: "",
+      sapphireSubmitterAddrHex: "",
       roflAppId: cfg.roflAppId || "env-fallback",
       powDifficultyBits: V2_DEFAULT_POW_DIFFICULTY_BITS,
       source: "env",
@@ -319,7 +389,10 @@ export async function fetchV2AllInQuote(params: {
   const fromAddr = params.walletA || "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
   const toAddr = params.predictedForwarder || "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
 
-  async function quoteLifiSolToUsdc(chain: V2ChainKey): Promise<{
+  async function quoteLifiSolToUsdc(
+    chain: V2ChainKey,
+    amountLamports: bigint,
+  ): Promise<{
     bridgeLabel: string;
     usdcOut: bigint;
     inputUsd: number;
@@ -331,7 +404,7 @@ export async function fetchV2AllInQuote(params: {
     url.searchParams.set("toChain", String(c.chainId));
     url.searchParams.set("fromToken", "11111111111111111111111111111111");
     url.searchParams.set("toToken", c.usdcAddress);
-    url.searchParams.set("fromAmount", params.solLamports.toString());
+    url.searchParams.set("fromAmount", amountLamports.toString());
     url.searchParams.set("fromAddress", fromAddr);
     url.searchParams.set("toAddress", toAddr);
     url.searchParams.set("denyBridges", "mayan");
@@ -359,7 +432,10 @@ export async function fetchV2AllInQuote(params: {
     };
   }
 
-  async function quoteDebridgeSolToUsdc(chain: V2ChainKey): Promise<{
+  async function quoteDebridgeSolToUsdc(
+    chain: V2ChainKey,
+    amountLamports: bigint,
+  ): Promise<{
     bridgeLabel: string;
     usdcOut: bigint;
     inputUsd: number;
@@ -369,7 +445,7 @@ export async function fetchV2AllInQuote(params: {
     const url = new URL("https://dln.debridge.finance/v1.0/dln/order/create-tx");
     url.searchParams.set("srcChainId", "7565164");
     url.searchParams.set("srcChainTokenIn", "11111111111111111111111111111111");
-    url.searchParams.set("srcChainTokenInAmount", params.solLamports.toString());
+    url.searchParams.set("srcChainTokenInAmount", amountLamports.toString());
     url.searchParams.set("dstChainId", String(c.chainId));
     url.searchParams.set("dstChainTokenOut", c.usdcAddress);
     url.searchParams.set("dstChainTokenOutRecipient", toAddr);
@@ -410,8 +486,8 @@ export async function fetchV2AllInQuote(params: {
 
   // First race Arbitrum USDC quotes + check Eth L1 gas in parallel to determine USD size & target chain
   const [arbLifi, arbDln, ethGwei] = await Promise.allSettled([
-    quoteLifiSolToUsdc("arbitrum"),
-    quoteDebridgeSolToUsdc("arbitrum"),
+    quoteLifiSolToUsdc("arbitrum", params.solLamports),
+    quoteDebridgeSolToUsdc("arbitrum", params.solLamports),
     fetchEthGasGwei(params.cfg.chains.ethereum.rpcUrls),
   ]);
 
@@ -442,21 +518,32 @@ export async function fetchV2AllInQuote(params: {
     throw new Error(selection.message);
   }
 
-  // If auto-routing selected Ethereum USDC (>= $500 or < 0.5 gwei), race Ethereum USDC bridges too
-  if (selection.chain === "ethereum") {
-    const [ethLifi, ethDln] = await Promise.allSettled([
-      quoteLifiSolToUsdc("ethereum"),
-      quoteDebridgeSolToUsdc("ethereum"),
+  // Calibrate exact-in SOL lamports tightly to this tier's standardized pre-shield USDC target
+  // so all concurrent users in the same bucket land inside the exact same post-shield band.
+  const calibratedSolLamports = calibrateLeg1SolLamports(
+    params.solLamports,
+    best.usdcOut,
+    selection.recommendedLeg1Usdc,
+  );
+  const deltaBps =
+    params.solLamports > 0n
+      ? Number(((params.solLamports - calibratedSolLamports) * 10_000n) / params.solLamports)
+      : 0;
+
+  if (selection.chain === "ethereum" || deltaBps > 50) {
+    const [calLifi, calDln] = await Promise.allSettled([
+      quoteLifiSolToUsdc(selection.chain, calibratedSolLamports),
+      quoteDebridgeSolToUsdc(selection.chain, calibratedSolLamports),
     ]);
-    const ethCandidates = [ethLifi, ethDln]
+    const calCandidates = [calLifi, calDln]
       .filter(
         (r): r is PromiseFulfilledResult<{ bridgeLabel: string; usdcOut: bigint; inputUsd: number; txBytes?: Uint8Array }> =>
           r.status === "fulfilled",
       )
       .map((r) => r.value)
       .sort((a, b) => (b.usdcOut > a.usdcOut ? 1 : -1));
-    if (ethCandidates.length) {
-      best = ethCandidates[0];
+    if (calCandidates.length) {
+      best = calCandidates[0];
     }
   }
 
@@ -469,6 +556,7 @@ export async function fetchV2AllInQuote(params: {
 
   return {
     solLamports: params.solLamports,
+    calibratedSolLamports,
     solUsdPrice,
     inputUsd: best.inputUsd,
     selection,

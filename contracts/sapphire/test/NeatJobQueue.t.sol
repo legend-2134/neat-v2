@@ -42,6 +42,8 @@ contract NeatJobQueueTest {
 
     NeatJobQueue private queue;
 
+    event LogGas(string label, uint256 gasUsed);
+
     function setUp() public {
         queue = new NeatJobQueue(APP_ID);
         MockRoflSubcallPrecompile mock = new MockRoflSubcallPrecompile();
@@ -148,5 +150,42 @@ contract NeatJobQueueTest {
         (uint8 stFlagged,) = queue.getJobStatus(jFlagged);
         require(stFlagged == 3, "expected ABORTED_TO_ORIGIN");
         require(queue.pendingCount() == 0, "expected 0 pending");
+    }
+
+    /// @notice Measures exact gas cost of `claimAndComplete` when deleting a realistic 3,200-byte
+    ///         non-zero confidential ciphertext and executing `pendingIds` swap-and-pop.
+    function testClaimAndCompleteGas3200BytePayloadSwapAndPop() public {
+        bytes32 j1 = keccak256("realistic-3200b-job-1");
+        bytes32 j2 = keccak256("realistic-3200b-job-2");
+        bytes memory ct1 = new bytes(3200);
+        bytes memory ct2 = new bytes(3200);
+        for (uint256 i = 0; i < 3200; ++i) {
+            ct1[i] = bytes1(uint8((i * 31 + 7) | 1));
+            ct2[i] = bytes1(uint8((i * 17 + 13) | 1));
+        }
+
+        uint256 submitGasBefore = gasleft();
+        queue.submitJob(j1, 1_800_003_600, ct1);
+        uint256 submitGasUsed = submitGasBefore - gasleft();
+        emit LogGas("submitJob_3200B", submitGasUsed);
+
+        // Enqueue a second job so completing j1 exercises pendingIds swap-and-pop (idx 0 != lastIdx 1)
+        queue.submitJob(j2, 1_800_007_200, ct2);
+        require(queue.pendingCount() == 2, "expected 2 pending");
+
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
+
+        uint256 claimGasBefore = gasleft();
+        queue.claimAndComplete(j1, 2);
+        uint256 claimGasUsed = claimGasBefore - gasleft();
+        emit LogGas("claimAndComplete_3200B_swapAndPop", claimGasUsed);
+
+        (uint8 st1,) = queue.getJobStatus(j1);
+        require(st1 == 2, "expected COMPLETED");
+        require(queue.pendingCount() == 1, "expected 1 pending after swap-and-pop");
+
+        NeatJobQueue.PendingJob[] memory remaining = queue.getPendingJobs(0, 10);
+        require(remaining.length == 1 && remaining[0].jobId == j2, "swap-and-pop left wrong job");
+        require(claimGasUsed < 2_500_000, "claimAndComplete exceeded 2.5M gas budget");
     }
 }

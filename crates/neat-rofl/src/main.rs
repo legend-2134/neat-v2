@@ -115,6 +115,12 @@ async fn main() -> ExitCode {
                 println!("  factory_addr               : {}", rep.factory_addr);
                 println!("  router_addr                : {}", rep.router_addr);
                 println!("  predicted_forwarder        : {}", rep.predicted_forwarder);
+                println!("  ingress_submitter_addr     : {}", rep.ingress_submitter_addr);
+                println!("  egress_submitter_addr      : {}", rep.egress_submitter_addr);
+                println!("  sapphire_submitter_addr    : {}", rep.sapphire_submitter_addr);
+                println!("  shield_tx_from             : {}", rep.shield_tx_from);
+                println!("  transact_tx_from           : {}", rep.transact_tx_from);
+                println!("  exit_tx_from               : {}", rep.exit_tx_from);
                 println!(
                     "  railgun_shield             : tree={} leaf={} value={} change_utxo={}",
                     rep.shield_tree_number,
@@ -160,7 +166,9 @@ async fn main() -> ExitCode {
                 println!("NEAT-ROFL --dry-run-fork PASSED");
                 println!("  live_unshield_fee_bps      : {}", rep.live_unshield_fee_bps);
                 println!("  x25519_pubkey              : {}", rep.x25519_pubkey_hex);
-                println!("  submitter_evm_addr         : {}", rep.submitter_addr_hex);
+                println!("  ingress_submitter_addr     : {}", rep.ingress_submitter_addr_hex);
+                println!("  egress_submitter_addr      : {}", rep.egress_submitter_addr_hex);
+                println!("  sapphire_submitter_addr    : {}", rep.sapphire_submitter_addr_hex);
                 println!("  clean_witness_ms           : {:.2} ms", rep.clean_witness_ms);
                 println!("  clean_groth16_prove_ms     : {:.2} ms", rep.clean_prove_ms);
                 println!(
@@ -301,7 +309,9 @@ async fn main() -> ExitCode {
     let app = build_relay_router(RelayApiState {
         replica_index: cli.replica_index,
         x25519_pubkey_hex: keys.x25519_pubkey_hex(),
-        submitter_addr_hex: keys.submitter_address_hex(),
+        ingress_submitter_addr_hex: keys.ingress_submitter_address_hex(),
+        egress_submitter_addr_hex: keys.egress_submitter_address_hex(),
+        sapphire_submitter_addr_hex: keys.sapphire_submitter_address_hex(),
         pow_difficulty_bits: cli.pow_difficulty_bits,
         rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(
             DEFAULT_RATE_LIMIT_BURST,

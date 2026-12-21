@@ -233,7 +233,9 @@ async fn adversarial_http_relay_abuse_aead_tamper_and_zero_pii_logs() {
     let app = build_relay_router(RelayApiState {
         replica_index: 0,
         x25519_pubkey_hex: keys.x25519_pubkey_hex(),
-        submitter_addr_hex: format!("0x{}", hex::encode(keys.submitter_evm_address)),
+        ingress_submitter_addr_hex: keys.ingress_submitter_address_hex(),
+        egress_submitter_addr_hex: keys.egress_submitter_address_hex(),
+        sapphire_submitter_addr_hex: keys.sapphire_submitter_address_hex(),
         pow_difficulty_bits: 20,
         rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(6, 60))),
         logger: logger.clone(),

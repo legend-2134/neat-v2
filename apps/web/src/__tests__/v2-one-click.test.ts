@@ -6,6 +6,8 @@ import {
   DEFAULT_ARB_EXIT_ROUTER,
   DEFAULT_ARB_SHIELD_FACTORY,
   V2_MAX_BETA_TRANCHE_USD,
+  V2_STANDARDIZED_TIERS,
+  V2_TRANCHE_TIERS_USD,
   ZERO_MAYAN_REFERRER,
   getV2Config,
   selectV2TrancheAndChain,
@@ -31,7 +33,11 @@ import {
 } from "../v2/crypto";
 import { deriveV2TransferKeysFromSignature, bjjMulBase8 } from "../v2/keys";
 import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
-import { discoverRoflEnclaveMetadata, submitSealedJobToRoflRelay } from "../v2/rofl";
+import {
+  calibrateLeg1SolLamports,
+  discoverRoflEnclaveMetadata,
+  submitSealedJobToRoflRelay,
+} from "../v2/rofl";
 
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const EXIT_INTENT_VECTOR_PATH = resolve(
@@ -458,9 +464,11 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(checkX.toString()).toBe(keys.publicKeyXDec);
     expect(checkY.toString()).toBe(keys.publicKeyYDec);
 
-    // 3. Verify Oasis Nexus ROFL instance metadata discovery extracts `net.oasis.app.*`
+    // 3. Verify Oasis Nexus ROFL instance metadata discovery extracts `net.oasis.app.*` split submitters
     const pubHex = "0x" + "ab".repeat(32);
-    const subHex = "0x" + "cd".repeat(20);
+    const ingressHex = "0x" + "cd".repeat(20);
+    const egressHex = "0x" + "ef".repeat(20);
+    const sapphireHex = "0x" + "12".repeat(20);
     const cfg = {
       ...getV2Config(),
       sapphireRpcUrl: "https://testnet.sapphire.oasis.io",
@@ -476,7 +484,9 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
             {
               metadata: {
                 "net.oasis.app.neat_x25519_pubkey": pubHex,
-                "net.oasis.app.neat_submitter_addr": subHex,
+                "net.oasis.app.neat_ingress_submitter_addr": ingressHex,
+                "net.oasis.app.neat_egress_submitter_addr": egressHex,
+                "net.oasis.app.neat_sapphire_submitter_addr": sapphireHex,
               },
             },
           ],
@@ -487,6 +497,71 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(meta.source).toBe("sapphire");
     expect(meta.attested).toBe(true);
     expect(meta.x25519PubkeyHex).toBe(pubHex);
-    expect(meta.submitterAddrHex).toBe(subHex);
+    expect(meta.ingressSubmitterAddrHex).toBe(ingressHex);
+    expect(meta.egressSubmitterAddrHex).toBe(egressHex);
+    expect(meta.sapphireSubmitterAddrHex).toBe(sapphireHex);
+    expect(meta.submitterAddrHex).toBe(ingressHex);
+  });
+
+  it("enforces standardized per-tier pre-shield USDC targets satisfying Lean 4 RailgunSolvency and tight bucket bands", () => {
+    for (const chain of ["arbitrum", "ethereum"] as const) {
+      for (const tier of V2_TRANCHE_TIERS_USD) {
+        const s = V2_STANDARDIZED_TIERS[chain][tier];
+        // Lean 4 RailgunSolvency invariant: postShieldValue >= grossUnshield
+        expect(s.expectedPostShieldUsdc >= s.grossUnshieldUsdc).toBe(true);
+        expect(s.bandMinPostShieldUsdc >= s.grossUnshieldUsdc).toBe(true);
+        expect(s.bandMinPostShieldUsdc <= s.expectedPostShieldUsdc).toBe(true);
+        expect(s.expectedPostShieldUsdc <= s.bandMaxPostShieldUsdc).toBe(true);
+        // Clean $0.25 rounding quantum so every concurrent user shares the exact same Leg 1 target
+        expect(s.standardizedLeg1TargetUsdc % 250_000n).toBe(0n);
+
+        // Verify exact contract fee math on standardizedLeg1TargetUsdc
+        const effectiveTip =
+          s.keeperTipUsdc < s.standardizedLeg1TargetUsdc / 20n
+            ? s.keeperTipUsdc
+            : s.standardizedLeg1TargetUsdc / 20n;
+        const preShield = s.standardizedLeg1TargetUsdc - effectiveTip;
+        const shieldFee = (preShield * 25n) / 10_000n;
+        const postShield = preShield - shieldFee;
+        expect(postShield).toBe(s.expectedPostShieldUsdc);
+        expect(postShield >= s.grossUnshieldUsdc).toBe(true);
+      }
+    }
+
+    // Verify arbitrary user SOL inputs within the $25 and $100 buckets calibrate into the exact same tight post-shield band
+    const solPriceUsd = 60;
+    const arbitraryInputs = [
+      { usd: 26.5, expectedTier: 25 },
+      { usd: 33.2, expectedTier: 25 },
+      { usd: 46.9, expectedTier: 25 },
+      { usd: 105.0, expectedTier: 100 },
+      { usd: 147.8, expectedTier: 100 },
+      { usd: 229.4, expectedTier: 100 },
+    ] as const;
+
+    for (const sample of arbitraryInputs) {
+      const sel = selectV2TrancheAndChain(sample.usd, 1.5, false);
+      expect(sel.ok).toBe(true);
+      if (!sel.ok) continue;
+      expect(sel.trancheUsd).toBe(sample.expectedTier);
+
+      const requestedLamports = BigInt(Math.round((sample.usd / solPriceUsd) * 1e9));
+      const rawQuotedUsdc = BigInt(Math.round(sample.usd * 0.996 * 1e6));
+      const calLamports = calibrateLeg1SolLamports(
+        requestedLamports,
+        rawQuotedUsdc,
+        sel.tierSizing.standardizedLeg1TargetUsdc,
+      );
+      expect(calLamports <= requestedLamports).toBe(true);
+
+      // Simulate Leg 1 arrival at calibrated lamports (with up to ±0.25% bridge jitter)
+      const deliveredUsdc = (rawQuotedUsdc * calLamports) / requestedLamports;
+      const tip = sel.tierSizing.keeperTipUsdc;
+      const preShield = deliveredUsdc - tip;
+      const postShield = preShield - (preShield * 25n) / 10_000n;
+      expect(postShield >= sel.tierSizing.bandMinPostShieldUsdc).toBe(true);
+      expect(postShield <= sel.tierSizing.bandMaxPostShieldUsdc).toBe(true);
+      expect(postShield >= sel.tierSizing.grossUnshieldUsdc).toBe(true);
+    }
   });
 });

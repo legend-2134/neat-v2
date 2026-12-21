@@ -1,11 +1,14 @@
 //! Oasis ROFL `appd` Unix Domain Socket client (`/run/rofl-appd.sock`) with `--local-dev-mock` fallback.
 //!
-//! Derives deterministic enclave keys:
+//! Derives domain-separated deterministic enclave keys:
 //! - `("neat-x25519-v2", "raw-256")` -> X25519 static decryption keypair
-//! - `("neat-submitter-evm-v2", "secp256k1")` -> Arbitrum/Ethereum gas submitter EOA
+//! - `("neat-ingress-submitter-v2", "secp256k1")` -> EVM ingress submitter EOA (`deployAndShield` ONLY)
+//! - `("neat-egress-submitter-v2", "secp256k1")` -> EVM egress submitter EOA (`transact` + `executeWithAuth` ONLY)
+//! - `("neat-sapphire-submitter-v2", "secp256k1")` -> Oasis Sapphire submitter EOA (isolated from EVM)
 //!
-//! Publishes `neat_x25519_pubkey` & `neat_submitter_addr` to Sapphire on-chain app metadata on boot,
-//! and dispatches ROFL-authenticated `NeatJobQueue.claimAndComplete(...)` subcalls.
+//! Publishes `neat_x25519_pubkey`, `neat_ingress_submitter_addr`, `neat_egress_submitter_addr`, and
+//! `neat_sapphire_submitter_addr` to Sapphire on-chain app metadata on boot, and dispatches
+//! ROFL-authenticated `NeatJobQueue.claimAndComplete(...)` subcalls with response verification.
 
 use k256::ecdsa::SigningKey;
 use neat_coprover::merkle::keccak256;
@@ -21,38 +24,74 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const DEFAULT_APPD_SOCKET: &str = "/run/rofl-appd.sock";
 pub const KEY_ID_X25519: &str = "neat-x25519-v2";
 pub const KEY_KIND_RAW_256: &str = "raw-256";
-pub const KEY_ID_SUBMITTER_EVM: &str = "neat-submitter-evm-v2";
+pub const KEY_ID_INGRESS_SUBMITTER: &str = "neat-ingress-submitter-v2";
+pub const KEY_ID_EGRESS_SUBMITTER: &str = "neat-egress-submitter-v2";
+pub const KEY_ID_SAPPHIRE_SUBMITTER: &str = "neat-sapphire-submitter-v2";
 pub const KEY_KIND_SECP256K1: &str = "secp256k1";
 
+fn derive_evm_address_from_sk(secp256k1_raw: &[u8; 32]) -> Result<[u8; 20], String> {
+    let signing = SigningKey::from_bytes(secp256k1_raw.into())
+        .map_err(|_| "invalid_secp256k1_key".to_string())?;
+    let verifying = signing.verifying_key();
+    let uncompressed = verifying.to_encoded_point(false);
+    let pub_bytes = uncompressed.as_bytes(); // 65 bytes: 0x04 || X || Y
+    let hash = keccak256(&pub_bytes[1..65]);
+    let mut evm_addr = [0u8; 20];
+    evm_addr.copy_from_slice(&hash[12..32]);
+    Ok(evm_addr)
+}
+
 /// Deterministic enclave key material held strictly in TDX RAM (`ZeroizeOnDrop`).
+///
+/// Hard privacy invariant: `ingress_submitter_evm_address` (used strictly for `deployAndShield`)
+/// and `egress_submitter_evm_address` (used strictly for `RailgunSmartWallet.transact` and
+/// `NeatExitRouter.executeWithAuth`) are independent KMS-derived secp256k1 keys so ingress and
+/// egress transactions NEVER share `tx.from`.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct EnclaveKeys {
     x25519_secret_bytes: [u8; 32],
-    submitter_sk_bytes: [u8; 32],
+    ingress_submitter_sk_bytes: [u8; 32],
+    egress_submitter_sk_bytes: [u8; 32],
+    sapphire_submitter_sk_bytes: [u8; 32],
     #[zeroize(skip)]
     pub x25519_pubkey_bytes: [u8; 32],
     #[zeroize(skip)]
-    pub submitter_evm_address: [u8; 20],
+    pub ingress_submitter_evm_address: [u8; 20],
+    #[zeroize(skip)]
+    pub egress_submitter_evm_address: [u8; 20],
+    #[zeroize(skip)]
+    pub sapphire_submitter_evm_address: [u8; 20],
 }
 
 impl EnclaveKeys {
-    pub fn from_raw(x25519_raw: [u8; 32], secp256k1_raw: [u8; 32]) -> Result<Self, String> {
+    pub fn from_raw(
+        x25519_raw: [u8; 32],
+        ingress_raw: [u8; 32],
+        egress_raw: [u8; 32],
+        sapphire_raw: [u8; 32],
+    ) -> Result<Self, String> {
         let x_sec = X25519StaticSecret::from(x25519_raw);
         let x_pub = X25519PublicKey::from(&x_sec);
-        let signing = SigningKey::from_bytes((&secp256k1_raw).into())
-            .map_err(|_| "invalid_secp256k1_key".to_string())?;
-        let verifying = signing.verifying_key();
-        let uncompressed = verifying.to_encoded_point(false);
-        let pub_bytes = uncompressed.as_bytes(); // 65 bytes: 0x04 || X || Y
-        let hash = keccak256(&pub_bytes[1..65]);
-        let mut evm_addr = [0u8; 20];
-        evm_addr.copy_from_slice(&hash[12..32]);
+        let ingress_addr = derive_evm_address_from_sk(&ingress_raw)?;
+        let egress_addr = derive_evm_address_from_sk(&egress_raw)?;
+        let sapphire_addr = derive_evm_address_from_sk(&sapphire_raw)?;
+
+        if ingress_addr == egress_addr
+            || ingress_addr == sapphire_addr
+            || egress_addr == sapphire_addr
+        {
+            return Err("submitter_key_separation_violated".to_string());
+        }
 
         Ok(Self {
             x25519_secret_bytes: x25519_raw,
-            submitter_sk_bytes: secp256k1_raw,
+            ingress_submitter_sk_bytes: ingress_raw,
+            egress_submitter_sk_bytes: egress_raw,
+            sapphire_submitter_sk_bytes: sapphire_raw,
             x25519_pubkey_bytes: *x_pub.as_bytes(),
-            submitter_evm_address: evm_addr,
+            ingress_submitter_evm_address: ingress_addr,
+            egress_submitter_evm_address: egress_addr,
+            sapphire_submitter_evm_address: sapphire_addr,
         })
     }
 
@@ -60,8 +99,18 @@ impl EnclaveKeys {
         X25519StaticSecret::from(self.x25519_secret_bytes)
     }
 
-    pub fn submitter_signing_key(&self) -> Result<SigningKey, String> {
-        SigningKey::from_bytes((&self.submitter_sk_bytes).into())
+    pub fn ingress_submitter_signing_key(&self) -> Result<SigningKey, String> {
+        SigningKey::from_bytes((&self.ingress_submitter_sk_bytes).into())
+            .map_err(|_| "invalid_secp256k1_key".to_string())
+    }
+
+    pub fn egress_submitter_signing_key(&self) -> Result<SigningKey, String> {
+        SigningKey::from_bytes((&self.egress_submitter_sk_bytes).into())
+            .map_err(|_| "invalid_secp256k1_key".to_string())
+    }
+
+    pub fn sapphire_submitter_signing_key(&self) -> Result<SigningKey, String> {
+        SigningKey::from_bytes((&self.sapphire_submitter_sk_bytes).into())
             .map_err(|_| "invalid_secp256k1_key".to_string())
     }
 
@@ -69,8 +118,16 @@ impl EnclaveKeys {
         format!("0x{}", hex::encode(self.x25519_pubkey_bytes))
     }
 
-    pub fn submitter_address_hex(&self) -> String {
-        format!("0x{}", hex::encode(self.submitter_evm_address))
+    pub fn ingress_submitter_address_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.ingress_submitter_evm_address))
+    }
+
+    pub fn egress_submitter_address_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.egress_submitter_evm_address))
+    }
+
+    pub fn sapphire_submitter_address_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.sapphire_submitter_evm_address))
     }
 }
 
@@ -204,6 +261,62 @@ pub fn decode_cbor_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(raw[offset..offset + len].to_vec())
 }
 
+/// Inspect the raw HTTP response body returned by `rofl-appd` `POST /rofl/v1/tx/sign-submit`
+/// and fail closed if the Sapphire execution receipt or Oasis CBOR `CallResult` indicates a revert/failure.
+pub fn parse_sign_and_submit_response(raw_body: &str) -> Result<String, String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = val.as_object() {
+            if let Some(err) = obj.get("error") {
+                if !err.is_null() {
+                    return Err("sapphire_tx_reverted".to_string());
+                }
+            }
+            if let Some(fail) = obj.get("fail") {
+                if !fail.is_null() {
+                    return Err("sapphire_tx_reverted".to_string());
+                }
+            }
+            if let Some(status) = obj.get("status") {
+                let reverted = match status {
+                    serde_json::Value::Number(n) => n.as_u64() == Some(0),
+                    serde_json::Value::Bool(b) => !*b,
+                    serde_json::Value::String(s) => {
+                        let low = s.trim().to_ascii_lowercase();
+                        low == "0" || low == "0x0" || low == "failed" || low == "reverted"
+                    }
+                    _ => false,
+                };
+                if reverted {
+                    return Err("sapphire_tx_reverted".to_string());
+                }
+            }
+            if let Some(data_hex) = obj.get("data").and_then(|v| v.as_str()) {
+                let clean = data_hex.strip_prefix("0x").unwrap_or(data_hex);
+                if !clean.is_empty() {
+                    if let Ok(cbor) = hex::decode(clean) {
+                        // Oasis Runtime SDK `CallResult` CBOR map:
+                        // - `{"fail": {...}}` -> 0xa1 0x64 "fail" ...
+                        // - `{"unknown": ...}` -> 0xa1 0x67 "unknown" ...
+                        // - `{"ok": <bstr>}` -> 0xa1 0x62 "ok" ...
+                        if cbor.starts_with(&[0xa1, 0x64, b'f', b'a', b'i', b'l'])
+                            || cbor.starts_with(&[0xa1, 0x67, b'u', b'n', b'k', b'n', b'o', b'w', b'n'])
+                        {
+                            return Err("sapphire_tx_reverted".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
 impl RoflAppdClient {
     pub fn unix(socket_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -219,15 +332,28 @@ impl RoflAppdClient {
         }
     }
 
-    /// Derive both enclave keys (`neat-x25519-v2` + `neat-submitter-evm-v2`) via `POST /rofl/v1/keys/generate`.
+    pub fn is_local_dev_mock(&self) -> bool {
+        matches!(self.mode, AppdMode::LocalDevMock { .. })
+    }
+
+    /// Derive domain-separated enclave keys (`neat-x25519-v2`, `neat-ingress-submitter-v2`,
+    /// `neat-egress-submitter-v2`, and `neat-sapphire-submitter-v2`) via `POST /rofl/v1/keys/generate`.
     pub async fn derive_enclave_keys(&self) -> Result<EnclaveKeys, String> {
         let mut x25519_raw = self.generate_key(KEY_ID_X25519, KEY_KIND_RAW_256).await?;
-        let mut evm_raw = self
-            .generate_key(KEY_ID_SUBMITTER_EVM, KEY_KIND_SECP256K1)
+        let mut ingress_raw = self
+            .generate_key(KEY_ID_INGRESS_SUBMITTER, KEY_KIND_SECP256K1)
             .await?;
-        let keys = EnclaveKeys::from_raw(x25519_raw, evm_raw);
+        let mut egress_raw = self
+            .generate_key(KEY_ID_EGRESS_SUBMITTER, KEY_KIND_SECP256K1)
+            .await?;
+        let mut sapphire_raw = self
+            .generate_key(KEY_ID_SAPPHIRE_SUBMITTER, KEY_KIND_SECP256K1)
+            .await?;
+        let keys = EnclaveKeys::from_raw(x25519_raw, ingress_raw, egress_raw, sapphire_raw);
         x25519_raw.zeroize();
-        evm_raw.zeroize();
+        ingress_raw.zeroize();
+        egress_raw.zeroize();
+        sapphire_raw.zeroize();
         keys
     }
 
@@ -265,7 +391,8 @@ impl RoflAppdClient {
         }
     }
 
-    /// Publish `neat_x25519_pubkey` & `neat_submitter_addr` directly to Sapphire on-chain ROFL app metadata.
+    /// Publish `neat_x25519_pubkey` & split submitter addresses (`neat_ingress_submitter_addr`,
+    /// `neat_egress_submitter_addr`, `neat_sapphire_submitter_addr`) to Sapphire on-chain ROFL metadata.
     pub async fn publish_boot_metadata(
         &self,
         keys: &EnclaveKeys,
@@ -274,8 +401,16 @@ impl RoflAppdClient {
         let mut metadata = BTreeMap::new();
         metadata.insert("neat_x25519_pubkey".to_string(), keys.x25519_pubkey_hex());
         metadata.insert(
-            "neat_submitter_addr".to_string(),
-            keys.submitter_address_hex(),
+            "neat_ingress_submitter_addr".to_string(),
+            keys.ingress_submitter_address_hex(),
+        );
+        metadata.insert(
+            "neat_egress_submitter_addr".to_string(),
+            keys.egress_submitter_address_hex(),
+        );
+        metadata.insert(
+            "neat_sapphire_submitter_addr".to_string(),
+            keys.sapphire_submitter_address_hex(),
         );
         metadata.insert("neat_01x02_vkey_ipfs".to_string(), vkey_ipfs_hash.to_string());
 
@@ -291,7 +426,8 @@ impl RoflAppdClient {
         }
     }
 
-    /// Submit a ROFL-authenticated Sapphire EVM transaction (e.g., `NeatJobQueue.claimAndComplete`).
+    /// Submit a ROFL-authenticated Sapphire EVM transaction (e.g., `NeatJobQueue.claimAndComplete`)
+    /// and verify that the returned `SignAndSubmitResponse` did not revert.
     pub async fn submit_authenticated_sapphire_tx(
         &self,
         contract_hex: &str,
@@ -319,7 +455,8 @@ impl RoflAppdClient {
                 let body = serde_json::to_vec(&req)
                     .map_err(|_| "appd_tx_encode_error".to_string())?;
                 let resp = http_post_unix(sock, "/rofl/v1/tx/sign-submit", &body).await?;
-                Ok(String::from_utf8_lossy(&resp).trim().to_string())
+                let resp_str = String::from_utf8_lossy(&resp);
+                parse_sign_and_submit_response(&resp_str)
             }
         }
     }
@@ -452,21 +589,42 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).expect("bind mock appd socket");
 
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().await.expect("accept");
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.expect("read req");
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let resp = if req.starts_with("POST /rofl/v1/keys/generate ") {
-                    let body = format!(r#"{{"key":"{}"}}"#, "11".repeat(32));
+                    let byte = if req.contains(KEY_ID_INGRESS_SUBMITTER) {
+                        "11"
+                    } else if req.contains(KEY_ID_EGRESS_SUBMITTER) {
+                        "22"
+                    } else if req.contains(KEY_ID_SAPPHIRE_SUBMITTER) {
+                        "33"
+                    } else {
+                        "44"
+                    };
+                    let body = format!(r#"{{"key":"{}"}}"#, byte.repeat(32));
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     )
                 } else if req.starts_with("POST /rofl/v1/metadata ") {
-                    // Verify flat JSON map (no outer `{"metadata": ...}` wrapper)
+                    // Verify flat JSON map (no outer `{"metadata": ...}` wrapper) with split submitters
                     assert!(req.contains("\"neat_x25519_pubkey\""), "missing pubkey");
+                    assert!(
+                        req.contains("\"neat_ingress_submitter_addr\""),
+                        "missing ingress submitter"
+                    );
+                    assert!(
+                        req.contains("\"neat_egress_submitter_addr\""),
+                        "missing egress submitter"
+                    );
+                    assert!(
+                        req.contains("\"neat_sapphire_submitter_addr\""),
+                        "missing sapphire submitter"
+                    );
                     assert!(!req.contains("\"metadata\":"), "must be flat map");
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 } else {
@@ -478,14 +636,53 @@ mod tests {
 
         let client = RoflAppdClient::unix(&sock_path);
         let keys = client.derive_enclave_keys().await.expect("derive keys");
+        assert_ne!(
+            keys.ingress_submitter_evm_address,
+            keys.egress_submitter_evm_address
+        );
+        assert_ne!(
+            keys.ingress_submitter_evm_address,
+            keys.sapphire_submitter_evm_address
+        );
+        assert_ne!(
+            keys.egress_submitter_evm_address,
+            keys.sapphire_submitter_evm_address
+        );
         let md = client
             .publish_boot_metadata(&keys, "QmTestVkey")
             .await
             .expect("publish metadata");
         assert!(md.contains_key("neat_x25519_pubkey"));
-        assert!(md.contains_key("neat_submitter_addr"));
+        assert!(md.contains_key("neat_ingress_submitter_addr"));
+        assert!(md.contains_key("neat_egress_submitter_addr"));
+        assert!(md.contains_key("neat_sapphire_submitter_addr"));
 
         server.await.expect("mock server join");
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn test_parse_sign_and_submit_response_rejects_reverts_and_cbor_fail() {
+        // CBOR {"ok": h''} -> a1 62 6f 6b 40
+        assert!(parse_sign_and_submit_response(r#"{"data":"a1626f6b40"}"#).is_ok());
+        assert!(parse_sign_and_submit_response(r#"{"status":"0x1"}"#).is_ok());
+        // CBOR {"fail": {"code": 8}} -> a1 64 66 61 69 6c a1 64 63 6f 64 65 08
+        assert_eq!(
+            parse_sign_and_submit_response(r#"{"data":"a1646661696ca164636f646508"}"#),
+            Err("sapphire_tx_reverted".to_string())
+        );
+        // Receipt status 0 or JSON error -> rejected
+        assert_eq!(
+            parse_sign_and_submit_response(r#"{"status":0}"#),
+            Err("sapphire_tx_reverted".to_string())
+        );
+        assert_eq!(
+            parse_sign_and_submit_response(r#"{"status":"0x0"}"#),
+            Err("sapphire_tx_reverted".to_string())
+        );
+        assert_eq!(
+            parse_sign_and_submit_response(r#"{"error":"out of gas"}"#),
+            Err("sapphire_tx_reverted".to_string())
+        );
     }
 }

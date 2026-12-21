@@ -21,8 +21,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub const QUEUE_STATUS_PENDING: u8 = 1;
 pub const QUEUE_STATUS_COMPLETED: u8 = 2;
 pub const QUEUE_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
+
+/// Gas limit for Oasis Sapphire `NeatJobQueue.claimAndComplete` (ample headroom over `submitJob`'s
+/// ~2.28M Sapphire confidential storage gas when deleting a 3.2 KB ciphertext + swap-and-pop).
+pub const SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT: u64 = 2_500_000;
 
 /// Default stateless Hashcash PoW difficulty (`20` leading zero bits ≈ 50–150 ms in browser WebCrypto/WASM).
 pub const DEFAULT_POW_DIFFICULTY_BITS: u32 = 20;
@@ -221,6 +226,43 @@ pub fn encode_get_pending_jobs_calldata(offset: u64, limit: u64) -> Vec<u8> {
     out
 }
 
+/// Encode `NeatJobQueue.getJobStatus(bytes32 jobId)`.
+pub fn encode_get_job_status_calldata(job_id: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"getJobStatus(bytes32)")[..4];
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(job_id);
+    out
+}
+
+/// Decode ABI-encoded `(uint8 status, uint64 notBefore)` returned by `NeatJobQueue.getJobStatus(jobId)`.
+pub fn decode_job_status_return(raw: &[u8]) -> Result<(u8, u64), String> {
+    if raw.len() < 64 {
+        return Err("job_status_abi_short".to_string());
+    }
+    let status = raw[31];
+    let mut nb = [0u8; 8];
+    nb.copy_from_slice(&raw[56..64]);
+    Ok((status, u64::from_be_bytes(nb)))
+}
+
+/// Query `NeatJobQueue.getJobStatus(jobId)` via a Sapphire JSON-RPC endpoint.
+pub fn query_sapphire_job_status_rpc(
+    sapphire_rpc_url: &str,
+    queue_contract_hex: &str,
+    job_id: &[u8; 32],
+) -> Result<(u8, u64), String> {
+    let cd = encode_get_job_status_calldata(job_id);
+    let res_hex = eth_call_raw(
+        sapphire_rpc_url,
+        queue_contract_hex,
+        &format!("0x{}", hex::encode(&cd)),
+    )?;
+    let raw = hex::decode(res_hex.strip_prefix("0x").unwrap_or(&res_hex))
+        .map_err(|_| "sapphire_status_hex_invalid".to_string())?;
+    decode_job_status_return(&raw)
+}
+
 /// Decode ABI-encoded `PendingJob[]` returned by `NeatJobQueue.getPendingJobs(offset, limit)`.
 pub fn decode_pending_jobs_return(raw: &[u8]) -> Result<Vec<PendingQueueJob>, String> {
     if raw.len() < 64 {
@@ -327,7 +369,9 @@ pub struct SapphireRelayForwarder {
 pub struct RelayApiState {
     pub replica_index: u32,
     pub x25519_pubkey_hex: String,
-    pub submitter_addr_hex: String,
+    pub ingress_submitter_addr_hex: String,
+    pub egress_submitter_addr_hex: String,
+    pub sapphire_submitter_addr_hex: String,
     pub pow_difficulty_bits: u32,
     pub rate_limiter: Arc<Mutex<IpRateLimiter>>,
     pub logger: AuditLogger,
@@ -344,7 +388,9 @@ struct RelayHealthResp {
     replica_index: u32,
     pow_difficulty_bits: u32,
     neat_x25519_pubkey: String,
-    neat_submitter_addr: String,
+    neat_ingress_submitter_addr: String,
+    neat_egress_submitter_addr: String,
+    neat_sapphire_submitter_addr: String,
 }
 
 #[derive(Serialize)]
@@ -391,7 +437,9 @@ async fn relay_health(State(st): State<RelayApiState>) -> Response {
             replica_index: st.replica_index,
             pow_difficulty_bits: st.pow_difficulty_bits,
             neat_x25519_pubkey: st.x25519_pubkey_hex.clone(),
-            neat_submitter_addr: st.submitter_addr_hex.clone(),
+            neat_ingress_submitter_addr: st.ingress_submitter_addr_hex.clone(),
+            neat_egress_submitter_addr: st.egress_submitter_addr_hex.clone(),
+            neat_sapphire_submitter_addr: st.sapphire_submitter_addr_hex.clone(),
         })
         .into_response(),
     )
