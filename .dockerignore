@@ -1,0 +1,13 @@
+# Minimal reproducible build context for deploy/rofl/Dockerfile
+.git
+target
+apps/web
+apps/memoless-relay
+contracts
+formal
+programs/*/target
+spikes
+docs
+scripts
+*.log
+.env*

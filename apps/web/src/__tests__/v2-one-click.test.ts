@@ -4,6 +4,7 @@ import { Wallet, getBytes, hexlify, toUtf8Bytes, toUtf8String, verifyMessage } f
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ARB_EXIT_ROUTER,
+  DEFAULT_ARB_SHIELD_FACTORY,
   V2_MAX_BETA_TRANCHE_USD,
   ZERO_MAYAN_REFERRER,
   getV2Config,
@@ -246,6 +247,7 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
   it("selects rounded Native USDC tranches, auto-routes Arb/Eth, and enforces $5,000 beta cap", () => {
     const cfg = getV2Config();
     expect(cfg.chains.arbitrum.exitRouterAddress).toBe(DEFAULT_ARB_EXIT_ROUTER);
+    expect(cfg.chains.arbitrum.shieldFactoryAddress).toBe(DEFAULT_ARB_SHIELD_FACTORY);
 
     const small = selectV2TrancheAndChain(120, 1.5);
     expect(small.ok).toBe(true);

@@ -28,6 +28,13 @@ Neat v2 standardizes the shielded pool asset on **Circle Native USDC** (EIP-3009
 | **Arbitrum One** | `42161` | `0xaf88d065e77c8cC2239327C5EDb3A432268e5831` | `0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9` | **Default for `< $500`** (when Ethereum L1 base fee `>= 0.5 gwei`) |
 | **Ethereum Mainnet** | `1` | `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48` | `0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9` | **Default for `>= $500`**, OR **`< $500` whenever L1 base fee `< 0.5 gwei`** (deepest USDC TVL & anonymity set) |
 
+### Verified Live Mainnet Track B Contracts (Ownerless, Immutable, Zero TVL at Rest)
+
+| Chain | Contract | Live Address | Sourcify Verification (`exact_match`) |
+| :--- | :--- | :--- | :--- |
+| **Arbitrum One (`42161`)** | `ShieldForwarderFactory` | `0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF` | `https://repo.sourcify.dev/42161/0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF` |
+| **Arbitrum One (`42161`)** | `NeatExitRouter` (via `MayanForwarder2`) | `0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4` | `https://repo.sourcify.dev/42161/0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4` |
+
 ### Fee & Circuit Structure (Zero Exit Fingerprint)
 - **Leg 1 Ingress (`SOL/USDC → EVM Native USDC`):** Transparent protocol fee collected via Leg 1 bridge **`appFees = 15 bps`** (`0.15%`) — blends identically with ordinary 1-way cross-chain USDC buyers.
 - **Leg 2 Egress (`Mayan SWIFT`):** **`Mayan referrer = 0x0`** (`0 bps`) — zero Neat affiliate/referrer tag anywhere on the exit transaction so chain indexers cannot link egress back to Neat.

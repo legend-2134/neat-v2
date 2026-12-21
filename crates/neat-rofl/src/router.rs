@@ -6,8 +6,14 @@
 use neat_coprover::merkle::{eth_call_raw, keccak256, push_address, push_u256_u128, push_u256_u64};
 use neat_coprover::mpc::ExitMode;
 
-/// Verified live Arbitrum One `NeatExitRouter` (routed via `MayanForwarder2` `0x337685...`).
+/// Verified live Arbitrum One `NeatExitRouter` (routed via `MayanForwarder2` `0x337685...`, Sourcify exact_match).
 pub const ARBITRUM_NEAT_EXIT_ROUTER_HEX: &str = "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
+/// Verified live Arbitrum One `ShieldForwarderFactory` (CREATE2 Native USDC, Sourcify exact_match).
+pub const ARBITRUM_SHIELD_FORWARDER_FACTORY_HEX: &str =
+    "0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF";
+/// Verified live Arbitrum One `ShieldForwarderFactory.FORWARDER_INIT_CODE_HASH()`.
+pub const ARBITRUM_FORWARDER_INIT_CODE_HASH_HEX: &str =
+    "0xb4ef3687274eac120ae8c3f722e91c235d3ec291500f84cff8b1b316ab6a48aa";
 /// Verified live `MayanForwarder2` on BOTH Arbitrum One and Ethereum Mainnet.
 pub const MAYAN_FORWARDER_HEX: &str = "0x337685fdaB40D39bd02028545a4FfA7D287cC3E2";
 /// Verified live `MayanSwift V2` on BOTH Arbitrum One and Ethereum Mainnet.
