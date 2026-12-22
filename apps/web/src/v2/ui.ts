@@ -49,6 +49,7 @@ import {
   nextV2TransferIndex,
   pollSapphireJobStatus,
   queryPredictedShieldForwarder,
+  queryRailgunTreeNumber,
   submitSealedJobToRoflRelay,
   upsertV2Transfer,
   type RoflEnclaveMetadata,
@@ -443,7 +444,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         maxKeeperTipUsdc: chainCfg.defaultKeeperTipUsdc,
       };
       setStatus(`Computing counterfactual ${chainCfg.label} ShieldForwarder address…`);
-      const predictedForwarder = await queryPredictedShieldForwarder(chainCfg, shieldParams);
+      const [predictedForwarder, liveTreeNumber] = await Promise.all([
+        queryPredictedShieldForwarder(chainCfg, shieldParams),
+        queryRailgunTreeNumber(chainCfg),
+      ]);
 
       // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder` at the tier's calibrated SOL input
       setStatus("Locking standardized Leg 1 SOL → Native USDC bridge route…");
@@ -505,7 +509,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         job_id: jobIdHex,
         chain_id: chainCfg.chainId,
         token: chainCfg.usdcAddress,
-        tree_number: chainCfg.key === "arbitrum" ? 2 : 0,
+        tree_number: liveTreeNumber,
         scan_window_start: 0,
         scan_window_end: 65_535,
         created_at_unix: nowUnix,

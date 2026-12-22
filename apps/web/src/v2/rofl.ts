@@ -4,6 +4,7 @@
 import { AbiCoder, getAddress, hexlify, keccak256, toUtf8Bytes } from "ethers";
 import { base64ToBytes } from "../base58";
 import {
+  RAILGUN_PROXY_V2,
   V2_DEFAULT_POW_DIFFICULTY_BITS,
   V2_RAILGUN_SHIELD_FEE_BPS,
   V2_RAILGUN_UNSHIELD_FEE_BPS,
@@ -19,6 +20,7 @@ import { POW_HEADER_NAME } from "./pow";
 
 const abi = AbiCoder.defaultAbiCoder();
 const GET_JOB_STATUS_SELECTOR = keccak256(toUtf8Bytes("getJobStatus(bytes32)")).slice(0, 10);
+const RAILGUN_TREE_NUMBER_SELECTOR = keccak256(toUtf8Bytes("treeNumber()")).slice(0, 10);
 const STORAGE_KEY_V2_TRANSFERS = "neat_v2_transfers_v1";
 const STORAGE_KEY_V2_COUNTER = "neat_v2_transfer_counter_v1";
 
@@ -387,6 +389,23 @@ export async function queryPredictedShieldForwarder(
   ])) as string;
   const [addr] = abi.decode(["address"], res);
   return getAddress(addr as string);
+}
+
+/** Queries live `RailgunSmartWallet.treeNumber()` on Arbitrum/Ethereum (fallback: arb=2, eth=5). */
+export async function queryRailgunTreeNumber(chainCfg: V2ChainConfig): Promise<number> {
+  const fallback = chainCfg.key === "arbitrum" ? 2 : 5;
+  try {
+    const res = (await evmRpcCall(chainCfg.rpcUrls, "eth_call", [
+      { to: getAddress(RAILGUN_PROXY_V2), data: RAILGUN_TREE_NUMBER_SELECTOR },
+      "latest",
+    ])) as string;
+    if (!res || res === "0x") return fallback;
+    const [tn] = abi.decode(["uint256"], res);
+    const num = Number(tn);
+    return Number.isInteger(num) && num >= 0 && num < 65_536 ? num : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 /** Fetches live Arbitrum/Ethereum L1 gas price (gwei) — returns `undefined` on transient RPC failure. */
