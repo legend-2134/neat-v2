@@ -34,6 +34,8 @@ Neat v2 standardizes the shielded pool asset on **Circle Native USDC** (EIP-3009
 | :--- | :--- | :--- | :--- |
 | **Arbitrum One (`42161`)** | `ShieldForwarderFactory` | `0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF` | `https://repo.sourcify.dev/42161/0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF` |
 | **Arbitrum One (`42161`)** | `NeatExitRouter` (via `MayanForwarder2`) | `0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4` | `https://repo.sourcify.dev/42161/0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4` |
+| **Ethereum Mainnet (`1`)** | `ShieldForwarderFactory` | `0x9a233b1b15f0457D05838d232aD84208874175B1` | `https://repo.sourcify.dev/1/0x9a233b1b15f0457D05838d232aD84208874175B1` |
+| **Ethereum Mainnet (`1`)** | `NeatExitRouter` (via `MayanForwarder2`) | `0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e` | `https://repo.sourcify.dev/1/0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e` |
 
 ### Fee & Circuit Structure (Zero Exit Fingerprint)
 - **Leg 1 Ingress (`SOL/USDC → EVM Native USDC`):** Transparent protocol fee collected via Leg 1 bridge **`appFees = 15 bps`** (`0.15%`) — blends identically with ordinary 1-way cross-chain USDC buyers.

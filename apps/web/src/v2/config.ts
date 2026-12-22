@@ -11,6 +11,13 @@ export const DEFAULT_ARB_SHIELD_FACTORY = "0x33b1d51c2B961fE1Cb51e20cF68BB1b505A
 /** Verified live Arbitrum One `ShieldForwarderFactory.FORWARDER_INIT_CODE_HASH()`. */
 export const DEFAULT_ARB_FORWARDER_INIT_CODE_HASH =
   "0xb4ef3687274eac120ae8c3f722e91c235d3ec291500f84cff8b1b316ab6a48aa";
+/** Verified live Ethereum Mainnet `NeatExitRouter` (routed via `MayanForwarder2`, Sourcify exact_match). */
+export const DEFAULT_ETH_EXIT_ROUTER = "0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e";
+/** Verified live Ethereum Mainnet `ShieldForwarderFactory` (CREATE2 Native USDC, Sourcify exact_match). */
+export const DEFAULT_ETH_SHIELD_FACTORY = "0x9a233b1b15f0457D05838d232aD84208874175B1";
+/** Verified live Ethereum Mainnet `ShieldForwarderFactory.FORWARDER_INIT_CODE_HASH()`. */
+export const DEFAULT_ETH_FORWARDER_INIT_CODE_HASH =
+  "0xd615f561e946d2f00d4310682341ec6edcaf27ff196cb89e7451924ffd6b366f";
 /** Verified live `MayanForwarder2` on BOTH Arbitrum One and Ethereum Mainnet. */
 export const MAYAN_FORWARDER_V2 = "0x337685fdaB40D39bd02028545a4FfA7D287cC3E2";
 /** Verified live `MayanSwift V2` on BOTH Arbitrum One and Ethereum Mainnet. */
@@ -209,8 +216,8 @@ function readEnv(key: string): string {
 export function getV2Config(): V2RuntimeConfig {
   const arbExit = readEnv("VITE_ARB_EXIT_ROUTER") || DEFAULT_ARB_EXIT_ROUTER;
   const arbFactory = readEnv("VITE_ARB_SHIELD_FACTORY") || DEFAULT_ARB_SHIELD_FACTORY;
-  const ethExit = readEnv("VITE_ETH_EXIT_ROUTER");
-  const ethFactory = readEnv("VITE_ETH_SHIELD_FACTORY");
+  const ethExit = readEnv("VITE_ETH_EXIT_ROUTER") || DEFAULT_ETH_EXIT_ROUTER;
+  const ethFactory = readEnv("VITE_ETH_SHIELD_FACTORY") || DEFAULT_ETH_SHIELD_FACTORY;
   const feeBpsRaw = Number(readEnv("VITE_LEG1_APP_FEE_BPS") || String(DEFAULT_LEG1_APP_FEE_BPS));
   const leg1AppFeeBps =
     Number.isInteger(feeBpsRaw) && feeBpsRaw >= 0 && feeBpsRaw <= 50 ? feeBpsRaw : DEFAULT_LEG1_APP_FEE_BPS;
