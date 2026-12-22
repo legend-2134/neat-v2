@@ -227,6 +227,13 @@ mod tests {
         assert_eq!(replica_stagger_secs(0), 0);
         assert_eq!(replica_stagger_secs(1), 15);
         assert_eq!(replica_stagger_secs(2), 30);
+
+        // Per-job CSPRNG stagger for identical REPLICA_INDEX=0 containers stays in [0, 25]s and varies across jobs
+        let samples: std::collections::HashSet<u64> = (0..32)
+            .map(|_| crate::worker::sample_per_job_replica_stagger_secs(0))
+            .collect();
+        assert!(samples.iter().all(|&s| s <= crate::worker::MULTI_REPLICA_CSPRNG_JITTER_MAX_SECS));
+        assert!(samples.len() > 1, "CSPRNG stagger must decorrelate identical replicas");
     }
 
     #[tokio::test]

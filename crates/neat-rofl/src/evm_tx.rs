@@ -163,9 +163,13 @@ fn parse_hex_u128(v: &serde_json::Value) -> Result<u128, String> {
     u128::from_str_radix(clean, 16).map_err(|_| "hex_u128_invalid".to_string())
 }
 
-/// Sign and broadcast an EIP-1559 transaction and wait for its confirmed receipt (`status == 0x1`).
-pub fn send_signed_eip1559_tx(
-    rpc_url: &str,
+/// Sign and broadcast an EIP-1559 transaction using separate read & broadcast RPC URLs
+/// (e.g., public Ethereum L1 RPC for nonce/gas/estimate/receipt + Flashbots Protect for `eth_sendRawTransaction`)
+/// and wait for its confirmed receipt (`status == 0x1`).
+#[allow(clippy::too_many_arguments)]
+pub fn send_signed_eip1559_tx_split_rpc(
+    read_rpc_url: &str,
+    submit_rpc_url: &str,
     chain_id: u64,
     sk: &SigningKey,
     sender: [u8; 20],
@@ -178,14 +182,14 @@ pub fn send_signed_eip1559_tx(
     let data_hex = format!("0x{}", hex::encode(&data));
 
     let nonce_val = evm_rpc_call(
-        rpc_url,
+        read_rpc_url,
         "eth_getTransactionCount",
         serde_json::json!([sender_hex, "pending"]),
     )?;
     let nonce = parse_hex_u128(&nonce_val)? as u64;
 
-    let gas_price = parse_hex_u128(&evm_rpc_call(rpc_url, "eth_gasPrice", serde_json::json!([]))?)?;
-    let priority_fee = evm_rpc_call(rpc_url, "eth_maxPriorityFeePerGas", serde_json::json!([]))
+    let gas_price = parse_hex_u128(&evm_rpc_call(read_rpc_url, "eth_gasPrice", serde_json::json!([]))?)?;
+    let priority_fee = evm_rpc_call(read_rpc_url, "eth_maxPriorityFeePerGas", serde_json::json!([]))
         .ok()
         .and_then(|v| parse_hex_u128(&v).ok())
         .unwrap_or(10_000_000); // 0.01 gwei fallback (Arbitrum floor)
@@ -193,7 +197,7 @@ pub fn send_signed_eip1559_tx(
     let max_fee_per_gas = (gas_price.saturating_mul(2)).max(max_priority_fee_per_gas.saturating_mul(2));
 
     let est_gas = evm_rpc_call(
-        rpc_url,
+        read_rpc_url,
         "eth_estimateGas",
         serde_json::json!([{
             "from": sender_hex,
@@ -220,14 +224,18 @@ pub fn send_signed_eip1559_tx(
     let raw_bytes = tx.sign_raw(sk)?;
     let raw_hex = format!("0x{}", hex::encode(&raw_bytes));
 
-    let tx_hash = evm_rpc_call(rpc_url, "eth_sendRawTransaction", serde_json::json!([raw_hex]))?
-        .as_str()
-        .ok_or_else(|| "missing_tx_hash".to_string())?
-        .to_string();
+    let tx_hash = evm_rpc_call(
+        submit_rpc_url,
+        "eth_sendRawTransaction",
+        serde_json::json!([raw_hex]),
+    )?
+    .as_str()
+    .ok_or_else(|| "missing_tx_hash".to_string())?
+    .to_string();
 
     for _ in 0..90 {
         let rcpt = evm_rpc_call(
-            rpc_url,
+            read_rpc_url,
             "eth_getTransactionReceipt",
             serde_json::json!([tx_hash]),
         )?;
@@ -241,6 +249,28 @@ pub fn send_signed_eip1559_tx(
         std::thread::sleep(Duration::from_secs(1));
     }
     Err("evm_tx_receipt_timeout".to_string())
+}
+
+/// Sign and broadcast an EIP-1559 transaction on a single RPC URL and wait for its confirmed receipt (`status == 0x1`).
+pub fn send_signed_eip1559_tx(
+    rpc_url: &str,
+    chain_id: u64,
+    sk: &SigningKey,
+    sender: [u8; 20],
+    to: [u8; 20],
+    data: Vec<u8>,
+    gas_limit_floor: u64,
+) -> Result<serde_json::Value, String> {
+    send_signed_eip1559_tx_split_rpc(
+        rpc_url,
+        rpc_url,
+        chain_id,
+        sk,
+        sender,
+        to,
+        data,
+        gas_limit_floor,
+    )
 }
 
 #[cfg(test)]

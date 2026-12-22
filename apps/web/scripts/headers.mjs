@@ -13,7 +13,7 @@
 //                    in dev set OTC_BOARD_PROXY so vite proxies /api/otc, see vite.config.ts)
 import { writeFileSync, mkdirSync } from "node:fs";
 
-const list = (v, d) => (process.env[v] ?? d).split(",").map((s) => s.trim()).filter(Boolean);
+const list = (v, d) => (process.env[v] ?? d).split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 const origin = (u) => {
   const x = new URL(u);
   if (x.protocol !== "https:" && x.hostname !== "localhost" && x.hostname !== "127.0.0.1") throw new Error(`${u}: https required`);

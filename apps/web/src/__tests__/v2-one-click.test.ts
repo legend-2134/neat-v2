@@ -10,6 +10,7 @@ import {
   V2_TRANCHE_TIERS_USD,
   ZERO_MAYAN_REFERRER,
   getV2Config,
+  parseRoflRelayUrls,
   selectV2TrancheAndChain,
 } from "../v2/config";
 import {
@@ -563,5 +564,73 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       expect(postShield <= sel.tierSizing.bandMaxPostShieldUsdc).toBe(true);
       expect(postShield >= sel.tierSizing.grossUnshieldUsdc).toBe(true);
     }
+  });
+
+  it("supports comma-separated VITE_ROFL_RELAY_URLS with automatic Replica 0 -> Replica 1 failover", async () => {
+    const urls = parseRoflRelayUrls(
+      "https://r0.rofl.app/, https://r1.rofl.app , https://r0.rofl.app",
+    );
+    expect(urls).toEqual(["https://r0.rofl.app", "https://r1.rofl.app"]);
+
+    // 1. /health discovery fails over from unreachable Replica 0 to healthy Replica 1
+    const pubHex = "0x" + "99".repeat(32);
+    const ingressHex = "0x" + "11".repeat(20);
+    const egressHex = "0x" + "22".repeat(20);
+    const sapphireHex = "0x" + "33".repeat(20);
+    const healthCalls: string[] = [];
+    const cfg = {
+      ...getV2Config(),
+      roflAppId: "",
+      roflRelayUrl: urls[0],
+      roflRelayUrls: urls,
+    };
+    const meta = await discoverRoflEnclaveMetadata(cfg, (async (url: string | URL | Request) => {
+      const s = String(url);
+      healthCalls.push(s);
+      if (s.startsWith("https://r0.rofl.app")) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          pow_difficulty_bits: 20,
+          neat_x25519_pubkey: pubHex,
+          neat_ingress_submitter_addr: ingressHex,
+          neat_egress_submitter_addr: egressHex,
+          neat_sapphire_submitter_addr: sapphireHex,
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+    expect(healthCalls).toEqual(["https://r0.rofl.app/health", "https://r1.rofl.app/health"]);
+    expect(meta.source).toBe("relay");
+    expect(meta.x25519PubkeyHex).toBe(pubHex);
+    expect(meta.ingressSubmitterAddrHex).toBe(ingressHex);
+    expect(meta.egressSubmitterAddrHex).toBe(egressHex);
+    expect(meta.sapphireSubmitterAddrHex).toBe(sapphireHex);
+
+    // 2. POST /v1/jobs fails over from 502 Replica 0 to 201 Replica 1
+    const submitCalls: string[] = [];
+    const subRes = await submitSealedJobToRoflRelay({
+      relayUrls: urls,
+      jobIdHex: "0x" + "44".repeat(32),
+      notBefore: 1_800_003_600,
+      sealedBytes: new Uint8Array(80).fill(1),
+      powNonce: "abc",
+      fetchImpl: (async (url: string | URL | Request) => {
+        const s = String(url);
+        submitCalls.push(s);
+        if (s.startsWith("https://r0.rofl.app")) {
+          return new Response(JSON.stringify({ error: "sapphire_submit_failed" }), { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({ status: "queued", job_id: "0x" + "44".repeat(32) }),
+          { status: 201 },
+        );
+      }) as typeof fetch,
+    });
+    expect(submitCalls).toEqual(["https://r0.rofl.app/v1/jobs", "https://r1.rofl.app/v1/jobs"]);
+    expect(subRes.status).toBe("queued");
+    expect(subRes.relayUrl).toBe("https://r1.rofl.app");
   });
 });

@@ -416,8 +416,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
           `ShieldForwarderFactory is not configured for ${chainCfg.label} (set VITE_${chainCfg.key === "arbitrum" ? "ARB" : "ETH"}_SHIELD_FACTORY).`,
         );
       }
-      if (!cfg.roflRelayUrl) {
-        throw new Error("ROFL relay URL is not configured (set VITE_ROFL_RELAY_URL).");
+      if (!cfg.roflRelayUrls.length) {
+        throw new Error("ROFL relay URL is not configured (set VITE_ROFL_RELAY_URLS or VITE_ROFL_RELAY_URL).");
       }
 
       // 5. Discover attested enclave X25519 pubkey from Oasis Sapphire
@@ -573,10 +573,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         enclave.powDifficultyBits,
       );
 
-      // 11. Submit to ROFL relay & WAIT for HTTP 200/201 BEFORE prompting Solana SOL transfer!
+      // 11. Submit to ROFL relay (with automatic multi-replica failover) & WAIT for HTTP 200/201 BEFORE prompting Solana SOL transfer!
       setStatus("Registering encrypted job with attested Oasis ROFL enclave…");
       await submitSealedJobToRoflRelay({
-        relayUrl: cfg.roflRelayUrl,
+        relayUrls: cfg.roflRelayUrls,
         jobIdHex,
         notBefore: timings.targetDwellUnix,
         sealedBytes,

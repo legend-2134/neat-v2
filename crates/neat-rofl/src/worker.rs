@@ -43,7 +43,7 @@ use neat_coprover::submitter::{
     encode_transact_calldata, select_private_rpc_url,
 };
 use neat_coprover::types::{Eip3009Authorization, ExitParams};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -51,9 +51,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Per-replica deterministic stagger interval (`15s` per replica index) to prevent gas collisions.
 pub const REPLICA_STAGGER_SECS: u64 = 15;
+/// Randomized per-job CSPRNG stagger ceiling (`0..=25s`) so multiple replicas running an identical
+/// container image digest (`REPLICA_INDEX=0` on all replicas) decorrelate broadcasts and never race nonces.
+pub const MULTI_REPLICA_CSPRNG_JITTER_MAX_SECS: u64 = 25;
 
 pub fn replica_stagger_secs(replica_index: u32) -> u64 {
     (replica_index as u64).saturating_mul(REPLICA_STAGGER_SECS)
+}
+
+/// Sample a per-job CSPRNG broadcast stagger (`replica_index * 15s + uniform(0..=25s)`) using `OsRng`.
+pub fn sample_per_job_replica_stagger_secs(replica_index: u32) -> u64 {
+    let jitter = OsRng.next_u64() % (MULTI_REPLICA_CSPRNG_JITTER_MAX_SECS + 1);
+    replica_stagger_secs(replica_index).saturating_add(jitter)
 }
 
 /// Strictly anchor dwell to the confirmed Railgun `Shield` block timestamp so Railgun's

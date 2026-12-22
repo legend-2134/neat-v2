@@ -170,12 +170,30 @@ export interface V2RuntimeConfig {
   sapphireRpcUrl: string;
   sapphireJobQueueAddress: string;
   roflAppId: string;
+  /** Primary ROFL relay URL (first entry of `roflRelayUrls`). */
   roflRelayUrl: string;
+  /** Ordered list of independent ROFL replica HTTPS relay URLs for automatic failover. */
+  roflRelayUrls: readonly string[];
   roflX25519PubkeyFallback: string;
   complianceApiUrl: string;
   leg1AppFeeBps: number;
   feeSolAddress: string;
   feeEvmAddress: string;
+}
+
+/** Parse comma- or whitespace-separated ROFL replica relay URLs into a deduplicated ordered list. */
+export function parseRoflRelayUrls(rawList: string, singleFallback = ""): string[] {
+  const combined = rawList.trim() ? rawList : singleFallback;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of combined.split(/[\s,]+/)) {
+    const clean = part.trim().replace(/\/+$/, "");
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 function readEnv(key: string): string {
@@ -196,6 +214,11 @@ export function getV2Config(): V2RuntimeConfig {
   const feeBpsRaw = Number(readEnv("VITE_LEG1_APP_FEE_BPS") || String(DEFAULT_LEG1_APP_FEE_BPS));
   const leg1AppFeeBps =
     Number.isInteger(feeBpsRaw) && feeBpsRaw >= 0 && feeBpsRaw <= 50 ? feeBpsRaw : DEFAULT_LEG1_APP_FEE_BPS;
+
+  const roflRelayUrls = parseRoflRelayUrls(
+    readEnv("VITE_ROFL_RELAY_URLS"),
+    readEnv("VITE_ROFL_RELAY_URL"),
+  );
 
   return {
     chains: {
@@ -236,7 +259,8 @@ export function getV2Config(): V2RuntimeConfig {
     sapphireRpcUrl: readEnv("VITE_SAPPHIRE_RPC_URL") || DEFAULT_SAPPHIRE_RPC_URL,
     sapphireJobQueueAddress: readEnv("VITE_SAPPHIRE_JOB_QUEUE"),
     roflAppId: readEnv("VITE_ROFL_APP_ID"),
-    roflRelayUrl: readEnv("VITE_ROFL_RELAY_URL"),
+    roflRelayUrl: roflRelayUrls[0] ?? "",
+    roflRelayUrls,
     roflX25519PubkeyFallback: readEnv("VITE_ROFL_X25519_PUBKEY_FALLBACK"),
     complianceApiUrl: readEnv("VITE_COMPLIANCE_API_URL"),
     leg1AppFeeBps,

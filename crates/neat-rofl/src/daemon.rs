@@ -17,19 +17,19 @@
 
 use crate::appd::{EnclaveKeys, RoflAppdClient};
 use crate::crypto::{open_job_payload, RoflJobPayload};
-use crate::evm_tx::{evm_rpc_call, send_signed_eip1559_tx};
+use crate::evm_tx::{evm_rpc_call, send_signed_eip1559_tx_split_rpc};
 use crate::logging::AuditLogger;
 use crate::policy::{validate_enclave_job_policy, EnclavePolicy};
 use crate::queue::{
     decode_job_status_return, decode_pending_jobs_return, encode_claim_and_complete_calldata,
-    encode_get_job_status_calldata, encode_get_pending_jobs_calldata, poll_sapphire_pending_jobs,
-    query_sapphire_job_status_rpc, PendingQueueJob, QUEUE_STATUS_ABORTED_TO_ORIGIN,
-    QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
+    encode_get_job_status_calldata, encode_get_pending_jobs_calldata, is_nullifier_spent_on_chain,
+    poll_sapphire_pending_jobs, query_sapphire_job_status_rpc, PendingQueueJob,
+    QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
 };
 use crate::router::query_erc20_balance;
 use crate::worker::{
     compute_effective_dwell_unix, evaluate_ingress_shield_watcher, process_sealed_job,
-    IngressWatchOutcome, RoflJobOutcome, RoflProverEngine,
+    sample_per_job_replica_stagger_secs, IngressWatchOutcome, RoflJobOutcome, RoflProverEngine,
 };
 use ark_bn254::Fr as Bn254Fr;
 use neat_coprover::config::{
@@ -62,6 +62,7 @@ pub struct DaemonConfig {
     pub sapphire_rpc_url: String,
     pub sapphire_job_queue: String,
     pub arb_rpc_url: String,
+    pub eth_rpc_url: String,
     pub eth_private_rpc_url: String,
     pub ppoi_url: String,
     pub replica_index: u32,
@@ -78,7 +79,10 @@ struct LiveShieldInfo {
 #[derive(Debug, Clone)]
 struct PendingExitState {
     chain_id: u64,
-    rpc_url: String,
+    read_rpc_url: String,
+    submit_rpc_url: String,
+    token_hex: String,
+    exit_eoa: [u8; 20],
     transact_confirmed_unix: u64,
     exit_jitter_secs: u64,
     exit_router_addr: [u8; 20],
@@ -90,9 +94,19 @@ struct PendingExitState {
 
 #[derive(Debug, Default)]
 struct JobRuntimeState {
+    per_job_stagger_secs: Option<u64>,
     first_seen_funded_unix: Option<u64>,
     shield: Option<LiveShieldInfo>,
     pending_exit: Option<PendingExitState>,
+}
+
+/// Returns `true` if `addr` already has deployed bytecode on-chain (e.g., a peer replica already
+/// deployed this counterfactual `ShieldForwarder`).
+fn contract_has_code(rpc_url: &str, addr: [u8; 20]) -> Result<bool, String> {
+    let addr_hex = format!("0x{}", hex::encode(addr));
+    let code = evm_rpc_call(rpc_url, "eth_getCode", serde_json::json!([addr_hex, "latest"]))?;
+    let hex_str = code.as_str().unwrap_or("0x");
+    Ok(hex_str.len() > 2 && hex_str != "0x0")
 }
 
 fn now_unix() -> u64 {
@@ -555,6 +569,19 @@ pub async fn finalize_sapphire_job_verified(
     let job_id_hex = format!("0x{}", hex::encode(job_id));
     let claim_hex = format!("0x{}", hex::encode(claim_calldata));
 
+    // Multi-replica dedup: if a peer replica already finalized this job on Sapphire, skip duplicate tx.
+    if !appd.is_local_dev_mock() || !sapphire_rpc_url.trim().is_empty() {
+        if let Ok(st) =
+            fetch_sapphire_job_status_resilient(sapphire_rpc_url, queue_contract_hex, appd, job_id)
+                .await
+        {
+            if st == QUEUE_STATUS_COMPLETED || st == QUEUE_STATUS_ABORTED_TO_ORIGIN {
+                logger.log(&job_id_hex, chain_id, "sapphire_finalize", success_code);
+                return Ok(());
+            }
+        }
+    }
+
     if let Err(code) = appd
         .submit_authenticated_sapphire_tx(
             queue_contract_hex,
@@ -611,31 +638,67 @@ async fn tick_single_job(
 ) -> Result<bool, String> {
     let job_id_hex = pending.job_id_hex();
     let now = now_unix();
+    let job_stagger = *st
+        .per_job_stagger_secs
+        .get_or_insert_with(|| sample_per_job_replica_stagger_secs(cfg.replica_index));
 
     // Phase 3: If `RailgunSmartWallet.transact` already settled, finish exit jitter + `NeatExitRouter`
     // (strictly using `egress_submitter`) + verified Sapphire `claimAndComplete`.
     if let Some(ref mut exit_st) = st.pending_exit {
         let ready_at = exit_st
             .transact_confirmed_unix
-            .saturating_add(exit_st.exit_jitter_secs);
+            .saturating_add(exit_st.exit_jitter_secs)
+            .saturating_add(job_stagger);
         if now < ready_at {
             return Ok(false);
         }
         let cid = exit_st.chain_id;
+        // Multi-replica pre-broadcast state re-check: if a peer already finalized on Sapphire or drained exitEOA, skip duplicate broadcast
+        if let Ok(sap_st) = fetch_sapphire_job_status_resilient(
+            &cfg.sapphire_rpc_url,
+            &cfg.sapphire_job_queue,
+            appd,
+            &pending.job_id,
+        )
+        .await
+        {
+            if sap_st == QUEUE_STATUS_COMPLETED || sap_st == QUEUE_STATUS_ABORTED_TO_ORIGIN {
+                logger.log(&job_id_hex, cid, "sapphire_finalize", "peer_completed");
+                st.pending_exit = None;
+                return Ok(true);
+            }
+        }
+
         if !exit_st.exit_confirmed {
-            let rpc = exit_st.rpc_url.clone();
-            let sk = keys.egress_submitter_signing_key()?;
-            let sender = keys.egress_submitter_evm_address;
-            let to = exit_st.exit_router_addr;
-            let cd = exit_st.exit_router_calldata.clone();
-            logger.log(&job_id_hex, cid, "exit_router", "broadcast");
-            tokio::task::spawn_blocking(move || {
-                send_signed_eip1559_tx(&rpc, cid, &sk, sender, to, cd, 500_000)
+            let read_rpc_chk = exit_st.read_rpc_url.clone();
+            let tok_chk = exit_st.token_hex.clone();
+            let exit_eoa_chk = exit_st.exit_eoa;
+            let remaining_bal = tokio::task::spawn_blocking(move || {
+                query_erc20_balance(&read_rpc_chk, &tok_chk, exit_eoa_chk)
             })
             .await
-            .map_err(|_| "exit_join_err".to_string())??;
-            logger.log(&job_id_hex, cid, "exit_router", "confirmed");
-            exit_st.exit_confirmed = true;
+            .map_err(|_| "exit_bal_join_err".to_string())??;
+            if remaining_bal == 0 {
+                logger.log(&job_id_hex, cid, "exit_router", "peer_already_exited");
+                exit_st.exit_confirmed = true;
+            } else {
+                let read_rpc = exit_st.read_rpc_url.clone();
+                let submit_rpc = exit_st.submit_rpc_url.clone();
+                let sk = keys.egress_submitter_signing_key()?;
+                let sender = keys.egress_submitter_evm_address;
+                let to = exit_st.exit_router_addr;
+                let cd = exit_st.exit_router_calldata.clone();
+                logger.log(&job_id_hex, cid, "exit_router", "broadcast");
+                tokio::task::spawn_blocking(move || {
+                    send_signed_eip1559_tx_split_rpc(
+                        &read_rpc, &submit_rpc, cid, &sk, sender, to, cd, 500_000,
+                    )
+                })
+                .await
+                .map_err(|_| "exit_join_err".to_string())??;
+                logger.log(&job_id_hex, cid, "exit_router", "confirmed");
+                exit_st.exit_confirmed = true;
+            }
         }
 
         finalize_sapphire_job_verified(
@@ -662,9 +725,9 @@ async fn tick_single_job(
     )?;
     let chain = validate_enclave_job_policy(&job, EnclavePolicy::default())
         .map_err(|code| code.to_string())?;
-    let rpc_url = match chain.chain_id() {
-        CHAIN_ID_ARBITRUM => cfg.arb_rpc_url.clone(),
-        CHAIN_ID_ETHEREUM => cfg.eth_private_rpc_url.clone(),
+    let (read_rpc_url, submit_rpc_url) = match chain.chain_id() {
+        CHAIN_ID_ARBITRUM => (cfg.arb_rpc_url.clone(), cfg.arb_rpc_url.clone()),
+        CHAIN_ID_ETHEREUM => (cfg.eth_rpc_url.clone(), cfg.eth_private_rpc_url.clone()),
         _ => return Err("unsupported_chain".to_string()),
     };
 
@@ -685,20 +748,34 @@ async fn tick_single_job(
             let fwd_addr =
                 parse_evm_address(&sf.predicted_forwarder).map_err(|_| "bad_fwd_addr".to_string())?;
             let token_hex = job.token.clone();
-            let rpc_bal = rpc_url.clone();
-            let (obs_bal, live_fee_bps) = tokio::task::spawn_blocking(move || {
+            let rpc_bal = read_rpc_url.clone();
+            let (obs_bal, live_fee_bps, fwd_deployed) = tokio::task::spawn_blocking(move || {
                 let bal = query_erc20_balance(&rpc_bal, &token_hex, fwd_addr)?;
                 let fee = fetch_live_unshield_fee_bps(&rpc_bal)?;
-                Ok::<_, String>((bal, fee))
+                let deployed = contract_has_code(&rpc_bal, fwd_addr)?;
+                Ok::<_, String>((bal, fee, deployed))
             })
             .await
             .map_err(|_| "bal_join_err".to_string())??;
+
+            // Multi-replica dedup: if a peer replica already deployed this CREATE2 forwarder, wait for QuickSync indexing
+            if fwd_deployed {
+                logger.log(&job_id_hex, cid, "ingress_shield", "peer_already_deployed");
+                return Ok(false);
+            }
 
             if obs_bal > sf.max_keeper_tip_usdc && st.first_seen_funded_unix.is_none() {
                 st.first_seen_funded_unix = Some(now);
             }
 
-            let rpc_chk = rpc_url.clone();
+            // Enforce per-job CSPRNG multi-replica stagger even when REPLICA_INDEX is identical across replicas
+            if let Some(first_seen) = st.first_seen_funded_unix {
+                if now < first_seen.saturating_add(job_stagger) {
+                    return Ok(false);
+                }
+            }
+
+            let rpc_chk = read_rpc_url.clone();
             let keys_c = keys.clone();
             let job_c = job.clone();
             let pending_id = pending.job_id;
@@ -746,17 +823,29 @@ async fn tick_single_job(
                 }
                 IngressWatchOutcome::ReadyDeployAndShield {
                     factory_addr,
+                    predicted_forwarder,
                     calldata,
                     ..
                 } => {
-                    let rpc_tx = rpc_url.clone();
+                    let read_rpc_tx = read_rpc_url.clone();
+                    let submit_rpc_tx = submit_rpc_url.clone();
                     let sk = keys.ingress_submitter_signing_key()?;
                     let sender = keys.ingress_submitter_evm_address;
                     let token_addr = parse_evm_address(&job.token).map_err(|_| "bad_token")?;
+                    let tok_recheck = job.token.clone();
+                    let max_tip = sf.max_keeper_tip_usdc;
                     logger.log(&job_id_hex, cid, "ingress_shield", "broadcast");
-                    let info = tokio::task::spawn_blocking(move || {
-                        let rcpt = send_signed_eip1559_tx(
-                            &rpc_tx,
+                    let maybe_info = tokio::task::spawn_blocking(move || {
+                        // Final pre-broadcast state re-check to prevent nonce collision with a peer replica
+                        if contract_has_code(&read_rpc_tx, predicted_forwarder)?
+                            || query_erc20_balance(&read_rpc_tx, &tok_recheck, predicted_forwarder)?
+                                <= max_tip
+                        {
+                            return Ok::<Option<LiveShieldInfo>, String>(None);
+                        }
+                        let rcpt = send_signed_eip1559_tx_split_rpc(
+                            &read_rpc_tx,
+                            &submit_rpc_tx,
                             cid,
                             &sk,
                             sender,
@@ -764,12 +853,21 @@ async fn tick_single_job(
                             calldata,
                             800_000,
                         )?;
-                        extract_shield_info_from_receipt(&rpc_tx, &rcpt, npk_fr, token_addr)
+                        let info =
+                            extract_shield_info_from_receipt(&read_rpc_tx, &rcpt, npk_fr, token_addr)?;
+                        Ok(Some(info))
                     })
                     .await
                     .map_err(|_| "shield_tx_join_err".to_string())??;
-                    logger.log(&job_id_hex, cid, "ingress_shield", "confirmed");
-                    st.shield = Some(info);
+                    match maybe_info {
+                        Some(info) => {
+                            logger.log(&job_id_hex, cid, "ingress_shield", "confirmed");
+                            st.shield = Some(info);
+                        }
+                        None => {
+                            logger.log(&job_id_hex, cid, "ingress_shield", "peer_already_shielded");
+                        }
+                    }
                     return Ok(false);
                 }
             }
@@ -782,13 +880,13 @@ async fn tick_single_job(
     let shield_info = st.shield.clone().ok_or("missing_shield_state")?;
     let effective_dwell =
         compute_effective_dwell_unix(job.target_dwell_unix, shield_info.block_timestamp);
-    let due_unix = effective_dwell.saturating_add(crate::worker::replica_stagger_secs(cfg.replica_index));
+    let due_unix = effective_dwell.saturating_add(job_stagger);
     if now < due_unix {
         return Ok(false);
     }
 
     let cid = chain.chain_id();
-    let rpc_prove = rpc_url.clone();
+    let rpc_prove = read_rpc_url.clone();
     let eth_priv = cfg.eth_private_rpc_url.clone();
     let ppoi_url = cfg.ppoi_url.clone();
     let rep_idx = cfg.replica_index;
@@ -856,19 +954,40 @@ async fn tick_single_job(
             Ok(true)
         }
         RoflJobOutcome::Proved(proved) => {
-            let rpc_tx = proved.private_rpc_url.clone();
+            let read_rpc_tx = read_rpc_url.clone();
+            let submit_rpc_tx = proved.private_rpc_url.clone();
             let sk = keys.egress_submitter_signing_key()?;
             let sender = keys.egress_submitter_evm_address;
             let railgun_addr = parse_evm_address(RAILGUN_SMART_WALLET_HEX)
                 .map_err(|_| "bad_railgun_addr")?;
             let transact_cd = proved.transact_calldata;
+            let tree_num = shield_info.tree_number;
+            let nullifier = proved.task.nullifier;
             logger.log(&job_id_hex, cid, "railgun_transact", "broadcast");
-            tokio::task::spawn_blocking(move || {
-                send_signed_eip1559_tx(&rpc_tx, cid, &sk, sender, railgun_addr, transact_cd, 1_500_000)
+            let peer_nullified = tokio::task::spawn_blocking(move || {
+                // Final on-chain nullifier re-check right before broadcast to prevent multi-replica nonce race
+                if is_nullifier_spent_on_chain(&read_rpc_tx, tree_num, nullifier)? {
+                    return Ok::<bool, String>(true);
+                }
+                send_signed_eip1559_tx_split_rpc(
+                    &read_rpc_tx,
+                    &submit_rpc_tx,
+                    cid,
+                    &sk,
+                    sender,
+                    railgun_addr,
+                    transact_cd,
+                    1_500_000,
+                )?;
+                Ok(false)
             })
             .await
             .map_err(|_| "transact_join_err".to_string())??;
-            logger.log(&job_id_hex, cid, "railgun_transact", "confirmed");
+            if peer_nullified {
+                logger.log(&job_id_hex, cid, "railgun_transact", "peer_already_nullified");
+            } else {
+                logger.log(&job_id_hex, cid, "railgun_transact", "confirmed");
+            }
 
             match proved.exit_mode {
                 ExitMode::CleanModeB => {
@@ -877,9 +996,13 @@ async fn tick_single_job(
                         .ok_or("missing_exit_router_calldata")?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
+                    let exit_eoa = parse_evm_address(&job.exit_eoa).map_err(|_| "bad_exit_eoa")?;
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
-                        rpc_url: proved.private_rpc_url.clone(),
+                        read_rpc_url: read_rpc_url.clone(),
+                        submit_rpc_url: proved.private_rpc_url.clone(),
+                        token_hex: job.token.clone(),
+                        exit_eoa,
                         transact_confirmed_unix: now_unix(),
                         exit_jitter_secs: job.exit_jitter_secs,
                         exit_router_addr: router_addr,
@@ -1005,21 +1128,30 @@ mod tests {
         let _ = std::fs::remove_file(&sock1);
         let listener1 = UnixListener::bind(&sock1).unwrap();
         let srv1 = tokio::spawn(async move {
-            let (mut stream, _) = listener1.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(
-                req.contains(&format!("\"gas_limit\":{SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT}")),
-                "claimAndComplete must use 2_500_000 gas_limit"
-            );
-            let body = format!(r#"{{"status":0,"error":"out of gas for {canary_secret}"}}"#);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(resp.as_bytes()).await.unwrap();
+            // 1 pre-check getJobStatus (returns PENDING=1) + 1 sign-submit (returns status=0 revert)
+            for _ in 0..2 {
+                let (mut stream, _) = listener1.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
+                    assert!(
+                        req.contains(&format!("\"gas_limit\":{SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT}")),
+                        "claimAndComplete must use 2_500_000 gas_limit"
+                    );
+                    format!(r#"{{"status":0,"error":"out of gas for {canary_secret}"}}"#)
+                } else {
+                    let abi = encode_job_status_abi(1, 1_800_003_600);
+                    let cbor = encode_cbor_bstr(&abi);
+                    format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
         });
 
         let logger1 = AuditLogger::capturing();
@@ -1055,8 +1187,8 @@ mod tests {
         let _ = std::fs::remove_file(&sock2);
         let listener2 = UnixListener::bind(&sock2).unwrap();
         let srv2 = tokio::spawn(async move {
-            // 1 sign-submit + 3 getJobStatus polls
-            for _ in 0..4 {
+            // 1 pre-check getJobStatus + 1 sign-submit + 3 post-check getJobStatus polls
+            for _ in 0..5 {
                 let (mut stream, _) = listener2.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
@@ -1111,7 +1243,8 @@ mod tests {
         let _ = std::fs::remove_file(&sock3);
         let listener3 = UnixListener::bind(&sock3).unwrap();
         let srv3 = tokio::spawn(async move {
-            for _ in 0..2 {
+            // 1 pre-check getJobStatus (PENDING=1) + 1 sign-submit + 1 post-check getJobStatus (COMPLETED=2)
+            for idx in 0..3 {
                 let (mut stream, _) = listener3.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
@@ -1120,7 +1253,8 @@ mod tests {
                     assert!(req.contains("\"gas_limit\":2500000"));
                     r#"{"data":"a1626f6b40"}"#.to_string()
                 } else {
-                    let abi = encode_job_status_abi(QUEUE_STATUS_COMPLETED, 1_800_003_600);
+                    let st = if idx == 0 { 1 } else { QUEUE_STATUS_COMPLETED };
+                    let abi = encode_job_status_abi(st, 1_800_003_600);
                     let cbor = encode_cbor_bstr(&abi);
                     format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
                 };

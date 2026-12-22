@@ -210,10 +210,16 @@ export async function discoverRoflEnclaveMetadata(
     }
   }
 
-  // 2. Try ROFL relay `/health` (returns published enclave pubkey, split submitters & active PoW difficulty)
-  if (cfg.roflRelayUrl) {
+  // 2. Try ROFL relay `/health` across configured replicas (automatic Replica 0 -> Replica 1 failover)
+  const relayCandidates =
+    cfg.roflRelayUrls && cfg.roflRelayUrls.length > 0
+      ? cfg.roflRelayUrls
+      : cfg.roflRelayUrl
+        ? [cfg.roflRelayUrl]
+        : [];
+  for (const relay of relayCandidates) {
     try {
-      const base = cfg.roflRelayUrl.replace(/\/+$/, "");
+      const base = relay.replace(/\/+$/, "");
       const res = await fetchImpl(`${base}/health`, { headers: { Accept: "application/json" } });
       if (res.ok) {
         const j = (await res.json()) as {
@@ -243,7 +249,7 @@ export async function discoverRoflEnclaveMetadata(
         }
       }
     } catch {
-      // Fall through to env fallback
+      // Try next replica URL before falling through to env fallback
     }
   }
 
@@ -298,46 +304,72 @@ export async function pollSapphireJobStatus(
 }
 
 /**
- * Submits the X25519-sealed job payload to `POST /v1/jobs` with `X-Neat-Pow` Hashcash header.
+ * Submits the X25519-sealed job payload to `POST /v1/jobs` with `X-Neat-Pow` Hashcash header,
+ * automatically failing over across configured ROFL replica URLs (`relayUrls` / `relayUrl`).
  * MUST return HTTP 200/201 BEFORE the UI prompts the user's Solana wallet to send SOL!
  */
 export async function submitSealedJobToRoflRelay(params: {
-  relayUrl: string;
+  relayUrl?: string;
+  relayUrls?: readonly string[];
   jobIdHex: string;
   notBefore: number;
   sealedBytes: Uint8Array;
   powNonce: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ jobId: string; status: string }> {
-  const base = params.relayUrl.trim().replace(/\/+$/, "");
-  if (!base) {
-    throw new Error("ROFL relay URL (VITE_ROFL_RELAY_URL) is not configured.");
+}): Promise<{ jobId: string; status: string; relayUrl: string }> {
+  const candidates = Array.from(
+    new Set(
+      [...(params.relayUrls ?? []), ...(params.relayUrl ? [params.relayUrl] : [])]
+        .map((u) => u.trim().replace(/\/+$/, ""))
+        .filter(Boolean),
+    ),
+  );
+  if (!candidates.length) {
+    throw new Error("ROFL relay URL (VITE_ROFL_RELAY_URLS / VITE_ROFL_RELAY_URL) is not configured.");
   }
   const fetcher = params.fetchImpl ?? fetch;
-  const res = await fetcher(`${base}/v1/jobs`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      [POW_HEADER_NAME]: params.powNonce,
-    },
-    body: JSON.stringify({
-      job_id: params.jobIdHex,
-      not_before: params.notBefore,
-      encrypted_payload_hex: hexlify(params.sealedBytes),
-    }),
+  const payloadBody = JSON.stringify({
+    job_id: params.jobIdHex,
+    not_before: params.notBefore,
+    encrypted_payload_hex: hexlify(params.sealedBytes),
   });
-  if (res.status !== 200 && res.status !== 201) {
-    let detail = `HTTP ${res.status}`;
+
+  let lastDetail = "unreachable";
+  for (const base of candidates) {
     try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) detail = `${detail}: ${errJson.error}`;
-    } catch {
-      // ignore parse failure
+      const res = await fetcher(`${base}/v1/jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [POW_HEADER_NAME]: params.powNonce,
+        },
+        body: payloadBody,
+      });
+      if (res.status === 200 || res.status === 201) {
+        const body = (await res.json()) as { job_id?: string; status?: string };
+        return {
+          jobId: body.job_id || params.jobIdHex,
+          status: body.status || "accepted",
+          relayUrl: base,
+        };
+      }
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errJson = (await res.json()) as { error?: string };
+        if (errJson.error) detail = `${detail}: ${errJson.error}`;
+      } catch {
+        // ignore parse failure
+      }
+      lastDetail = detail;
+      // Client-side validation / PoW errors (400/403) won't succeed on another replica; abort immediately.
+      if (res.status === 400 || res.status === 403) {
+        break;
+      }
+    } catch (e) {
+      lastDetail = e instanceof Error ? e.message : String(e);
     }
-    throw new Error(`Enclave relay rejected job (${detail}) — Solana funds were NOT sent.`);
   }
-  const body = (await res.json()) as { job_id?: string; status?: string };
-  return { jobId: body.job_id || params.jobIdHex, status: body.status || "accepted" };
+  throw new Error(`Enclave relay rejected job (${lastDetail}) — Solana funds were NOT sent.`);
 }
 
 /** Queries counterfactual CREATE2 `ShieldForwarderFactory.predictAddress(p)` on Arbitrum/Ethereum. */

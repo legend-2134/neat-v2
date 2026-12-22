@@ -81,7 +81,11 @@ struct Cli {
     #[arg(long, env = "ARB_RPC_URL", default_value = "https://arb1.arbitrum.io/rpc")]
     arb_rpc_url: String,
 
-    /// Ethereum Mainnet private RPC URL (Flashbots Protect).
+    /// Ethereum Mainnet read RPC URL for balance/code/rootHistory/receipt queries.
+    #[arg(long, env = "ETH_RPC_URL", default_value = "https://ethereum-rpc.publicnode.com")]
+    eth_rpc_url: String,
+
+    /// Ethereum Mainnet private RPC URL (Flashbots Protect) for Mode B submission.
     #[arg(long, env = "ETH_PRIVATE_RPC_URL", default_value = "https://rpc.flashbots.net/fast")]
     eth_private_rpc_url: String,
 
@@ -286,6 +290,7 @@ async fn main() -> ExitCode {
                         sapphire_rpc_url: sapphire_rpc.trim().to_string(),
                         sapphire_job_queue: sapphire_queue.trim().to_string(),
                         arb_rpc_url: cli.arb_rpc_url.clone(),
+                        eth_rpc_url: cli.eth_rpc_url.clone(),
                         eth_private_rpc_url: cli.eth_private_rpc_url.clone(),
                         ppoi_url: cli.ppoi_url.clone(),
                         replica_index: cli.replica_index,
