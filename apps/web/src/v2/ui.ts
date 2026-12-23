@@ -271,6 +271,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     rows.forEach((row, idx) => {
       const badge = row.querySelector<HTMLElement>("[data-v2-share]");
       if (!badge) return;
+      badge.hidden = n <= 1;
       const pct = n === 1 ? 100 : Math.max(1, Math.round((splitWeights[idx] / weightSum) * 100));
       if (n === 1) {
         badge.textContent = "100%";
@@ -287,14 +288,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       summaryEl.textContent =
         n === 1
           ? "100% · 1 wallet"
-          : `${splitMode === "randomized" ? "Randomized %" : "Equal"} · ${n} wallets · staggered`;
+          : `${splitMode === "randomized" ? "Randomized" : "Equal"} · ${n} wallets`;
     }
+    const splitBar = $("v2-split-bar");
+    if (splitBar) splitBar.hidden = n <= 1;
     const tools = $("v2-split-tools");
     if (tools) tools.hidden = n <= 1;
     const addBtn = $<HTMLButtonElement>("v2-add-dest");
     if (addBtn) {
       addBtn.hidden = n >= MAX_SPLIT_LEGS;
-      addBtn.textContent = `+ Add recipient (${n}/${MAX_SPLIT_LEGS})`;
+      addBtn.textContent = n === 1 ? "+ Split" : `+ Add (${n}/${MAX_SPLIT_LEGS})`;
     }
     $("v2-split-rand")?.setAttribute("aria-pressed", String(splitMode === "randomized"));
     $("v2-split-equal")?.setAttribute("aria-pressed", String(splitMode === "equal"));
@@ -331,11 +334,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     rm.setAttribute("aria-label", `Remove recipient ${cur + 1}`);
     rm.textContent = "×";
     rm.addEventListener("click", () => {
+      const prevCount = getRecipientInputs().length;
       row.remove();
-      splitWeights = sampleSplitWeights(Math.max(1, getRecipientInputs().length), splitMode);
+      const nextCount = Math.max(1, getRecipientInputs().length);
+      splitWeights = sampleSplitWeights(nextCount, splitMode);
       syncSplitUi();
       validateRecipientInput();
-      scheduleQuoteRefresh();
+      if (prevCount >= 20 || nextCount >= 20) scheduleQuoteRefresh();
+      else if (lastQuote) renderQuotePreview(lastQuote);
     });
 
     row.append(inp, badge, rm);
@@ -343,7 +349,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     splitWeights = sampleSplitWeights(cur + 1, splitMode);
     syncSplitUi();
     validateRecipientInput();
-    scheduleQuoteRefresh();
+    if (cur + 1 >= 20) scheduleQuoteRefresh();
+    else if (lastQuote) renderQuotePreview(lastQuote);
   }
 
   function applyBulkRecipientPaste(rawText: string) {
@@ -371,7 +378,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     splitWeights = sampleSplitWeights(deduped.length, splitMode);
     syncSplitUi();
     validateRecipientInput();
-    scheduleQuoteRefresh();
+    if (deduped.length >= 20) scheduleQuoteRefresh();
+    else if (lastQuote) renderQuotePreview(lastQuote);
     const bulkBox = $("v2-bulk-box");
     if (bulkBox) bulkBox.hidden = true;
   }
@@ -423,7 +431,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const anyFilled = inputs.some((el) => el.value.trim().length > 0);
     if (!anyFilled) {
       setDestHint(
-        "Use fresh destination Solana wallets (never linked to your source wallet). Multi-wallet splits stagger exits across hours automatically.",
+        "Use a fresh Solana wallet · Split up to 100 wallets with staggered exits.",
         false,
       );
       return false;
@@ -451,7 +459,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const label = $("v2-amount-label");
     const badge = $("v2-asset-badge");
     const inp = $<HTMLInputElement>("v2-amount");
-    if (label) label.textContent = next === "USDC" ? "Amount (USDC on Solana)" : "Amount (SOL)";
+    if (label) label.textContent = next === "USDC" ? "You send (USDC)" : "You send";
     if (badge) badge.textContent = next === "USDC" ? "USDC" : "SOL";
     if (inp) {
       inp.placeholder = next === "USDC" ? "100.00" : "2.00";
@@ -525,12 +533,24 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const chainEl = $("v2-chain-pill");
     const feeEl = $("v2-fee-summary");
     const detailEl = $("v2-fee-breakdown");
+    const receiveEl = $("v2-quote-receive");
+    const feePillEl = $("v2-quote-fee-pill");
 
     if (detailEl) detailEl.replaceChildren();
+
+    // Highlight matching tier chip cleanly
+    const matchedTier = q?.selection.trancheUsd ?? 0;
+    $("v2-tier-chips")
+      ?.querySelectorAll<HTMLButtonElement>("button[data-tier-usd]")
+      .forEach((btn) => {
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.tierUsd) === matchedTier));
+      });
 
     if (errMsg) {
       if (trancheEl) trancheEl.textContent = "—";
       if (chainEl) chainEl.textContent = "Adjust amount";
+      if (receiveEl) receiveEl.textContent = "—";
+      if (feePillEl) feePillEl.textContent = "Adjust amount";
       if (feeEl) feeEl.textContent = errMsg;
       if (feeEl) feeEl.classList.add("bad");
       return;
@@ -540,7 +560,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (!q) {
       if (trancheEl) trancheEl.textContent = "Estimating…";
       if (chainEl) chainEl.textContent = "Auto Arbitrum / Ethereum";
-      if (feeEl) feeEl.textContent = "Fetching live Native USDC tranche quote…";
+      if (receiveEl) receiveEl.textContent = "Estimating…";
+      if (feePillEl) feePillEl.textContent = "Live quote";
+      if (feeEl) feeEl.textContent = "Fetching live Native USDC quote…";
       return;
     }
 
@@ -549,20 +571,28 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const targetUsd = (Number(q.selection.recommendedLeg1Usdc) / 1e6).toFixed(2);
     const bandMinUsd = (Number(q.selection.tierSizing.bandMinPostShieldUsdc) / 1e6).toFixed(2);
     const bandMaxUsd = (Number(q.selection.tierSizing.bandMaxPostShieldUsdc) / 1e6).toFixed(2);
+    const chainShort = q.selection.chain === "ethereum" ? "Ethereum" : "Arbitrum";
     if (trancheEl) {
       trancheEl.textContent = `$${q.selection.trancheUsd.toLocaleString()} USDC bucket`;
     }
     if (chainEl) {
-      chainEl.textContent = `${cfg.chains[q.selection.chain].label} · Target $${targetUsd} pre-shield`;
+      chainEl.textContent = `${chainShort} · Target $${targetUsd}`;
+    }
+    const splitCount = Math.max(1, getRecipientInputs().length);
+    if (receiveEl) {
+      receiveEl.textContent = `~${q.estimatedNetSolOut.toFixed(4)} SOL`;
+    }
+    if (feePillEl) {
+      feePillEl.textContent = `~${totalPct}% all-in`;
     }
     if (feeEl) {
       const sendDisplay =
         q.inputAsset === "USDC"
           ? `${Number(q.depositAmountFormatted).toFixed(2)} USDC`
           : `${Number(q.depositAmountFormatted).toFixed(4)} SOL`;
-      const splitCount = Math.max(1, getRecipientInputs().length);
       const splitTag = splitCount > 1 ? ` across ${splitCount} wallets` : "";
-      feeEl.textContent = `Deposit ${sendDisplay} → Est. ~${q.estimatedNetSolOut.toFixed(4)} SOL delivered${splitTag} · All-in ~${totalPct}% (${V2_PRIVACY_PRESETS[privacyLevel].label})`;
+      const timingTag = privacyLevel === "deep" ? "8–24h" : "1–2h";
+      feeEl.textContent = `Deposit ${sendDisplay} → ~${q.estimatedNetSolOut.toFixed(4)} SOL${splitTag} · ${chainShort} · ${timingTag}`;
     }
     syncSplitUi();
     if (detailEl) {
@@ -1420,6 +1450,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (v2Panel) v2Panel.hidden = !isV2;
     if (zkPanel) zkPanel.hidden = !isZk;
     if (xmrPanel) xmrPanel.hidden = !isXmr;
+    const v2Header = $("v2-header-status");
+    const legacyRails = $("rails");
+    if (v2Header) v2Header.hidden = isXmr;
+    if (legacyRails) legacyRails.hidden = !isXmr;
     deps.onRailChanged?.(rail);
     if (isV2) {
       void refreshQuoteNow();

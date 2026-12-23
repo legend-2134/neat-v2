@@ -4,10 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
-    <title>Neat — Private routing &amp; cross-chain terminal</title>
+    <title>Neat — Private Solana routing · Zero custody</title>
     <meta
       name="description"
-      content="Non-custodial Solana routing, native swaps and P2P escrow with a local Monero vault."
+      content="Zero-custody private Solana transfers with 1-to-100 randomized multi-wallet splits, 18 Lean 4 proofs, and burned-admin Intel TDX enclaves."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/src/style.css" />
@@ -25,7 +25,8 @@
           /></svg
         >Neat
       </h1>
-      <div id="rails" class="pill">
+      <div id="v2-header-status" class="pill live">Intel TDX Attested · Immutable</div>
+      <div id="rails" class="pill" hidden>
         <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
       </div>
       <nav aria-label="Accounts and preferences">
@@ -59,26 +60,21 @@
         <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
           <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail">
             <button id="rail-opt-v2" aria-pressed="true" type="button">
-              <strong>One-Click (v2)</strong>
-              <small class="zk-live-tag">Deposit Addr · 0 TVL</small>
+              <strong>One-Click</strong>
             </button>
             <button id="rail-opt-zk" aria-pressed="false" type="button">
-              <strong>Self-Hosted ZK</strong>
-              <small class="zk-live-tag">Browser Prover (v1)</small>
+              <strong>Self-Hosted</strong>
             </button>
             <button id="rail-opt-monero" aria-pressed="false" type="button">
-              <strong>Native Monero</strong>
-              <small id="rail-opt-monero-sub">Live 1-Way OTC · THORChain Pending</small>
+              <strong>Monero</strong>
+              <small id="rail-opt-monero-sub" hidden>Live 1-Way OTC · THORChain Pending</small>
             </button>
           </div>
           <div id="v2-route-panel">
-            <div class="asset">
+            <div class="asset v2-card-amount">
               <div class="row">
-                <label for="v2-amount" id="v2-amount-label">Amount (SOL)</label>
-                <div class="v2-asset-toggle" role="group" aria-label="Deposit currency">
-                  <button id="v2-asset-sol" type="button" aria-pressed="true">SOL</button>
-                  <button id="v2-asset-usdc" type="button" aria-pressed="false">USDC</button>
-                </div>
+                <label for="v2-amount" id="v2-amount-label">You send</label>
+                <span class="balance" id="v2-balance" hidden>Balance: —</span>
               </div>
               <div class="row amount">
                 <input
@@ -87,7 +83,12 @@
                   placeholder="2.00"
                   value="2"
                   autocomplete="off"
-                /><span class="badge" id="v2-asset-badge">SOL</span>
+                />
+                <div class="v2-asset-toggle" role="group" aria-label="Deposit currency">
+                  <button id="v2-asset-sol" type="button" aria-pressed="true">SOL</button>
+                  <button id="v2-asset-usdc" type="button" aria-pressed="false">USDC</button>
+                </div>
+                <span class="badge" id="v2-asset-badge" hidden>SOL</span>
               </div>
               <div class="v2-tier-chips" id="v2-tier-chips" role="group" aria-label="Quick tier amounts">
                 <button type="button" data-tier-usd="25">$25</button>
@@ -96,18 +97,19 @@
                 <button type="button" data-tier-usd="500">$500</button>
                 <button type="button" data-tier-usd="1000">$1k</button>
                 <button type="button" data-tier-usd="5000">$5k</button>
-                <button type="button" data-tier-usd="10000">$10k</button>
               </div>
               <div class="row v2-tranche-row">
-                <span id="v2-tranche-pill" class="pill">Estimating…</span>
-                <span id="v2-chain-pill" class="meta">Auto Arbitrum / Ethereum</span>
-                <span class="balance" id="v2-balance" hidden>Balance: —</span>
+                <span id="v2-tranche-pill" class="v2-inline-meta">Estimating…</span>
+                <span id="v2-chain-pill" class="v2-inline-meta">Auto Arbitrum / Ethereum</span>
               </div>
             </div>
-            <div class="asset">
+            <div class="asset v2-card-dest">
               <div class="row">
-                <label for="v2-dest">Recipients (Solana Wallets)</label>
-                <span class="meta" id="v2-split-summary">100% · 1 wallet</span>
+                <label for="v2-dest">Recipient</label>
+                <div class="v2-split-actions">
+                  <button id="v2-add-dest" class="link" type="button">+ Split</button>
+                  <button id="v2-bulk-toggle" class="link" type="button">Bulk paste</button>
+                </div>
               </div>
               <div id="v2-dest-list" class="v2-dest-list">
                 <div class="row v2-dest-row" data-v2-dest-row>
@@ -116,22 +118,19 @@
                     data-v2-dest
                     autocomplete="off"
                     spellcheck="false"
-                    placeholder="Paste fresh Solana destination address"
+                    placeholder="Solana destination address"
                   />
-                  <span class="badge v2-share-badge" data-v2-share>100%</span>
+                  <span class="badge v2-share-badge" data-v2-share hidden>100%</span>
                 </div>
               </div>
-              <div class="row v2-split-controls">
-                <div class="v2-split-actions">
-                  <button id="v2-add-dest" class="link" type="button">+ Add recipient (1/100)</button>
-                  <button id="v2-bulk-toggle" class="link" type="button">Bulk paste (up to 100)</button>
-                </div>
+              <div class="row v2-split-controls" id="v2-split-bar" hidden>
+                <span class="v2-inline-meta" id="v2-split-summary">100% · 1 wallet</span>
                 <div id="v2-split-tools" class="v2-split-tools" hidden>
                   <div class="v2-asset-toggle" role="group" aria-label="Split mode">
-                    <button id="v2-split-rand" type="button" aria-pressed="true">Randomized %</button>
+                    <button id="v2-split-rand" type="button" aria-pressed="true">Random %</button>
                     <button id="v2-split-equal" type="button" aria-pressed="false">Equal</button>
                   </div>
-                  <button id="v2-reroll-split" type="button">Re-roll %</button>
+                  <button id="v2-reroll-split" type="button">Re-roll</button>
                 </div>
               </div>
               <div id="v2-bulk-box" class="v2-bulk-box" hidden>
@@ -147,10 +146,10 @@
                 </div>
               </div>
               <p id="v2-dest-hint" class="small">
-                Use fresh destination Solana wallets (never linked to your source wallet). Multi-wallet splits stagger exits across hours automatically.
+                Use a fresh Solana wallet · Split up to 100 wallets with staggered exits.
               </p>
               <details id="v2-refund-drawer" class="v2-refund-drawer">
-                <summary>Optional Refund Solana Address (if deposit expires/underpays)</summary>
+                <summary>Optional refund address</summary>
                 <input
                   id="v2-refund-sol"
                   autocomplete="off"
@@ -158,32 +157,32 @@
                   placeholder="Optional Solana refund address (leave blank for isolated ephemeral key)"
                 />
                 <p class="small">
-                  Never uses your Recipient address. If left blank, a fresh one-time refund key is generated in your downloadable receipt.
+                  Never uses your Recipient address. If blank, a one-time refund key is saved in your receipt.
                 </p>
               </details>
             </div>
-            <div class="asset">
-              <div class="row">
-                <strong>Privacy Level</strong>
-                <span class="meta">Dwell + randomized exit jitter</span>
-              </div>
-              <div class="choices" role="group" aria-label="Privacy level">
+            <div class="v2-timing-row">
+              <span class="v2-timing-label">Privacy delay</span>
+              <div class="choices v2-timing-toggle" role="group" aria-label="Privacy level">
                 <button id="v2-privacy-standard" type="button" aria-pressed="true">
-                  Standard (1–2h)
+                  Standard · 1–2h
                 </button>
                 <button id="v2-privacy-deep" type="button" aria-pressed="false">
-                  Deep (8–24h)
+                  Deep · 8–24h
                 </button>
               </div>
             </div>
             <div class="preview v2-preview">
-              <div class="row">
-                <strong>All-in estimate</strong>
-                <span class="badge">Uncapped · 0 TVL · Intel TDX</span>
+              <div class="row v2-quote-hero">
+                <div class="v2-quote-out">
+                  <span class="v2-quote-kicker">Estimated received</span>
+                  <strong id="v2-quote-receive">—</strong>
+                </div>
+                <span id="v2-quote-fee-pill" class="badge">Estimating…</span>
               </div>
-              <p id="v2-fee-summary" class="small">Fetching live Native USDC tranche quote…</p>
+              <p id="v2-fee-summary" class="small">Fetching live Native USDC quote…</p>
               <details id="v2-details-drawer">
-                <summary>Fee breakdown, Enclave Attestation &amp; Self-Sweep Recovery</summary>
+                <summary>Fee breakdown, attestation &amp; recovery</summary>
                 <div id="v2-fee-breakdown" class="zk-quote-rows"></div>
                 <div class="v2-divider"></div>
                 <div id="v2-enclave-details" class="zk-quote-rows"></div>
@@ -191,7 +190,7 @@
                 <div class="v2-recovery-box">
                   <div class="row">
                     <strong>Self-Sweep Recovery</strong>
-                    <span class="meta">Zero custody · 24h escape hatch</span>
+                    <span class="v2-inline-meta">Zero custody · 24h escape hatch</span>
                   </div>
                   <p class="small">
                     For Wallet Connect transfers, re-derive recovery EOAs via <code>signMessage</code>. For Deposit Address transfers, use the recovery keys in your downloaded JSON receipt.
@@ -216,7 +215,7 @@
               </button>
             </div>
             <p class="small v2-disclosure">
-              One-Time Deposit Address · Zero TVL · Quote Valid 60 Min · Mandatory PPOI
+              One-time deposit address · 60 min quote · Zero TVL · Mandatory PPOI
             </p>
             <div id="v2-status" role="status"></div>
             <div id="v2-confirm-card" class="preview v2-confirm-card" hidden>
@@ -613,7 +612,7 @@
         <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
         ><span id="banner-legs"></span>
       </button>
-      <footer><i data-icon="shield"></i>Self-custody · Native XMR · No wrappers</footer>
+      <footer><i data-icon="shield"></i>Zero custody · Burned-admin Intel TDX · 18 Lean 4 proofs</footer>
     </main>
     <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
       <div id="vault-bar">
