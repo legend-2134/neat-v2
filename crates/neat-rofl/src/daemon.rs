@@ -1157,6 +1157,11 @@ async fn tick_single_job(
                         .ok_or("missing_exit_router_calldata")?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
+                    let effective_exit_jitter = if peer_nullified {
+                        active_leg.exit_jitter_secs.saturating_add(60)
+                    } else {
+                        active_leg.exit_jitter_secs
+                    };
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
                         leg_index: leg_idx,
@@ -1166,7 +1171,7 @@ async fn tick_single_job(
                         token_hex: job.token.clone(),
                         exit_eoa: active_leg.exit_eoa,
                         transact_confirmed_unix: now_unix(),
-                        exit_jitter_secs: active_leg.exit_jitter_secs,
+                        exit_jitter_secs: effective_exit_jitter,
                         exit_router_addr: router_addr,
                         exit_router_calldata: exit_cd,
                         exit_confirmed: false,

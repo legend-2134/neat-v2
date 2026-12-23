@@ -39,7 +39,10 @@ const KEY = "xmr-sol-settings-v1";
 
 function defaultOtcBoard(): string {
   if (import.meta.env.VITE_OTC_BOARD_URL) return import.meta.env.VITE_OTC_BOARD_URL;
-  if (typeof location !== "undefined" && (location.protocol === "https:" || location.protocol === "http:")) {
+  if (
+    typeof location !== "undefined" &&
+    (location.hostname === "localhost" || location.hostname === "127.0.0.1")
+  ) {
     return location.origin;
   }
   return "";

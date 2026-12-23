@@ -334,11 +334,19 @@ export interface TrancheSelectionError {
   message: string;
 }
 
+/** High-fanout recipient count threshold where Arbitrum One is preferred unless large L1 batch + low gas. */
+export const V2_HIGH_FANOUT_ARB_THRESHOLD = 20;
+export const V2_HIGH_FANOUT_ETH_MIN_USD = 50_000;
+export const V2_HIGH_FANOUT_ETH_MAX_GWEI = 0.5;
+
 /**
  * Selects the exact rounded Native USDC tranche (`$25..$1M+`, uncapped) and target chain:
  * - Strictly `Arbitrum USDC` for `< $500` (blending with Arbitrum's `$7.74–$499` crowd & `$0.10`/side tips)
  * - Strictly `Ethereum USDC` for `>= $500` when configured (blending with L1's larger crowd,
  *   with dynamic `~2.5x` live L1 gas tip capped at `$1.50`/side)
+ * - High-fanout egress gas guardrail: for `>= 20` destination wallets, routes cleanly to
+ *   `Arbitrum USDC` (`~$0.05` gas/leg) unless total transfer `>= $50,000` AND live L1 gas `<= 0.5 gwei`
+ *   so large 50–100 wallet batches never exhaust the L1 egress submitter during a gas spike.
  * Amounts above `$1,000,000` round cleanly to `$250,000` buckets with zero artificial deposit cap.
  */
 export function selectV2TrancheAndChain(
@@ -347,6 +355,7 @@ export function selectV2TrancheAndChain(
   ethContractsConfigured = true,
   ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
   customTargetUsdcFn?: (tier: number, chain: V2ChainKey) => bigint,
+  recipientCount = 1,
 ): TrancheSelection | TrancheSelectionError {
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
@@ -358,6 +367,15 @@ export function selectV2TrancheAndChain(
       message: `Amount exceeds maximum single-transaction protocol limit.`,
     };
   }
+
+  const forceArbitrumForFanout =
+    recipientCount >= V2_HIGH_FANOUT_ARB_THRESHOLD &&
+    !(
+      usdEstimate >= V2_HIGH_FANOUT_ETH_MIN_USD &&
+      ethL1GasGwei !== undefined &&
+      ethL1GasGwei > 0 &&
+      ethL1GasGwei <= V2_HIGH_FANOUT_ETH_MAX_GWEI
+    );
 
   const requiredUsdFor = (tier: number, candidateChain: V2ChainKey): number => {
     if (customTargetUsdcFn) {
@@ -372,7 +390,7 @@ export function selectV2TrancheAndChain(
   let pickedChain: V2ChainKey = "arbitrum";
   for (const tier of V2_TRANCHE_TIERS_USD) {
     const candidateChain: V2ChainKey =
-      ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
+      !forceArbitrumForFanout && ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
         ? "ethereum"
         : "arbitrum";
     if (usdEstimate >= requiredUsdFor(tier, candidateChain)) {
@@ -382,7 +400,8 @@ export function selectV2TrancheAndChain(
   }
 
   // Uncapped whale support: above $1M, snap cleanly to the largest fitting $250,000 rounded bucket
-  const whaleChain: V2ChainKey = ethContractsConfigured ? "ethereum" : "arbitrum";
+  const whaleChain: V2ChainKey =
+    !forceArbitrumForFanout && ethContractsConfigured ? "ethereum" : "arbitrum";
   const stepUsd = 250_000;
   if (usdEstimate >= 1_250_000) {
     let candidate = Math.floor(usdEstimate / stepUsd) * stepUsd;
@@ -406,11 +425,13 @@ export function selectV2TrancheAndChain(
   }
 
   const chain: V2ChainKey = pickedChain;
-  const chainReason = !ethContractsConfigured
-    ? "routed via Arbitrum USDC (Arbitrum One Track B live)"
-    : chain === "ethereum"
-      ? "≥ $500 routed via Ethereum USDC"
-      : "< $500 routed via Arbitrum USDC";
+  const chainReason = forceArbitrumForFanout
+    ? `${recipientCount}-wallet fanout routed via Arbitrum USDC (low egress gas guardrail)`
+    : !ethContractsConfigured
+      ? "routed via Arbitrum USDC (Arbitrum One Track B live)"
+      : chain === "ethereum"
+        ? "≥ $500 routed via Ethereum USDC"
+        : "< $500 routed via Arbitrum USDC";
 
   const tierSizing =
     V2_STANDARDIZED_TIERS[chain][picked] ?? getStandardizedTierSizing(picked, chain);

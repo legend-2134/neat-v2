@@ -712,6 +712,7 @@ export async function fetchV2AllInQuote(params: {
   /** Base units of `inputAsset` (`9` decimals for SOL, `6` decimals for USDC). Legacy alias: `solLamports`. */
   solLamports: bigint;
   inputAsset?: V2InputAsset;
+  recipientCount?: number;
   cfg: V2RuntimeConfig;
   walletA?: string;
   predictedForwarder?: string;
@@ -719,6 +720,7 @@ export async function fetchV2AllInQuote(params: {
 }): Promise<V2AllInQuote> {
   const fetcher = params.fetchImpl ?? fetch;
   const inputAsset: V2InputAsset = params.inputAsset ?? "SOL";
+  const recipientCount = Math.max(1, Math.min(100, Math.floor(params.recipientCount ?? 1)));
   const inputDecimals = inputAsset === "USDC" ? 6 : 9;
   const inputFloat = Number(params.solLamports) / 10 ** inputDecimals;
   if (!Number.isFinite(inputFloat) || inputFloat <= 0) {
@@ -748,6 +750,7 @@ export async function fetchV2AllInQuote(params: {
         ethConfigured,
         undefined,
         (tier, chain) => computeDepositTargetUsdc(tier, chain, inputAsset).targetUsdc,
+        recipientCount,
       );
       if (!selection.ok) {
         throw new Error(selection.message);
@@ -964,6 +967,9 @@ export async function fetchV2AllInQuote(params: {
     best.inputUsd,
     ethGwei.status === "fulfilled" ? ethGwei.value : undefined,
     ethConfigured,
+    undefined,
+    undefined,
+    recipientCount,
   );
   if (!selection.ok) {
     throw new Error(selection.message);

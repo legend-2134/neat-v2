@@ -1244,4 +1244,23 @@ mod tests {
         let intent_hash = neat_coprover::merkle::keccak256(&intent_uncomp.as_bytes()[1..65]);
         assert_eq!(&intent_hash[12..32], &leg99.exit_eoa);
     }
+
+    #[test]
+    fn test_sapphire_16kb_gas_limits_within_15m_block_cap() {
+        use crate::queue::{
+            compute_sapphire_submit_gas_limit, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
+        };
+        const SAPPHIRE_MAINNET_BLOCK_GAS_LIMIT: u64 = 15_000_000;
+
+        assert_eq!(SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT, 12_000_000);
+        const {
+            assert!(SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT < SAPPHIRE_MAINNET_BLOCK_GAS_LIMIT);
+        }
+
+        assert_eq!(compute_sapphire_submit_gas_limit(2_500), 3_000_000);
+        assert_eq!(compute_sapphire_submit_gas_limit(3_500), 3_000_000);
+        assert_eq!(compute_sapphire_submit_gas_limit(8_000), 10_000_000);
+        assert_eq!(compute_sapphire_submit_gas_limit(16_384), 13_500_000);
+        assert!(compute_sapphire_submit_gas_limit(16_384) < SAPPHIRE_MAINNET_BLOCK_GAS_LIMIT);
+    }
 }

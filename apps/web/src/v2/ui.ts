@@ -335,6 +335,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       splitWeights = sampleSplitWeights(Math.max(1, getRecipientInputs().length), splitMode);
       syncSplitUi();
       validateRecipientInput();
+      scheduleQuoteRefresh();
     });
 
     row.append(inp, badge, rm);
@@ -342,6 +343,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     splitWeights = sampleSplitWeights(cur + 1, splitMode);
     syncSplitUi();
     validateRecipientInput();
+    scheduleQuoteRefresh();
   }
 
   function applyBulkRecipientPaste(rawText: string) {
@@ -369,6 +371,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     splitWeights = sampleSplitWeights(deduped.length, splitMode);
     syncSplitUi();
     validateRecipientInput();
+    scheduleQuoteRefresh();
     const bulkBox = $("v2-bulk-box");
     if (bulkBox) bulkBox.hidden = true;
   }
@@ -471,7 +474,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   async function applyQuickTierChip(tierUsd: number) {
     const inp = $<HTMLInputElement>("v2-amount");
     if (!inp) return;
-    const chain = tierUsd >= 500 ? "ethereum" : "arbitrum";
+    const recCount = Math.max(1, getRecipientInputs().length);
+    const chain = tierUsd >= 500 && recCount < 20 ? "ethereum" : "arbitrum";
     const { targetUsdc } = computeDepositTargetUsdc(tierUsd, chain, inputAsset);
     const targetUsd = Number(targetUsdc) / 1e6;
     if (inputAsset === "USDC") {
@@ -754,6 +758,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const q = await fetchV2AllInQuote({
         solLamports: parsed.baseUnits,
         inputAsset,
+        recipientCount: Math.max(1, getRecipientInputs().length),
         cfg,
         walletA: solPubkey || undefined,
       });
@@ -993,6 +998,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const previewQuote = await fetchV2AllInQuote({
         solLamports: parsed.baseUnits,
         inputAsset,
+        recipientCount: recipients.length,
         cfg,
       });
       lastQuote = previewQuote;
@@ -1203,6 +1209,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const initialQuote = await fetchV2AllInQuote({
         solLamports: parsed.baseUnits,
         inputAsset,
+        recipientCount: recipients.length,
         cfg,
         walletA: account.address,
       });
@@ -1260,6 +1267,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const liveQuote = await fetchV2AllInQuote({
         solLamports: parsed.baseUnits,
         inputAsset,
+        recipientCount: recipients.length,
         cfg,
         walletA: account.address,
         predictedForwarder,

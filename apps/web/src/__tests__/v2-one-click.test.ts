@@ -907,5 +907,25 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     const multiTarget100 = computeDepositTargetUsdc(50_000, "ethereum", "USDC", allocs100);
     const worstCase = (multiTarget100.targetUsdc * BigInt(10_000 - multiTarget100.slippageBps)) / 10_000n;
     expect(worstCase >= multiTarget100.minArrivalUsdc).toBe(true);
+
+    // High-fanout egress gas guardrail (>= 20 wallets routes to Arbitrum unless >= $50k AND L1 gas <= 0.5 gwei)
+    const fanoutSmallEthGas = selectV2TrancheAndChain(5_200, 0.1, true, undefined, undefined, 25);
+    expect(fanoutSmallEthGas.ok).toBe(true);
+    if (fanoutSmallEthGas.ok) {
+      expect(fanoutSmallEthGas.chain).toBe("arbitrum");
+      expect(fanoutSmallEthGas.chainReason).toContain("25-wallet fanout");
+    }
+
+    const fanoutWhaleLowGas = selectV2TrancheAndChain(60_000, 0.1, true, undefined, undefined, 25);
+    expect(fanoutWhaleLowGas.ok).toBe(true);
+    if (fanoutWhaleLowGas.ok) {
+      expect(fanoutWhaleLowGas.chain).toBe("ethereum");
+    }
+
+    const fanoutWhaleHighGas = selectV2TrancheAndChain(60_000, 2.0, true, undefined, undefined, 25);
+    expect(fanoutWhaleHighGas.ok).toBe(true);
+    if (fanoutWhaleHighGas.ok) {
+      expect(fanoutWhaleHighGas.chain).toBe("arbitrum");
+    }
   });
 });
