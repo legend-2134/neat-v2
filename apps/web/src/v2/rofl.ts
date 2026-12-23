@@ -437,6 +437,7 @@ export async function fetchV2AllInQuote(params: {
   }
 
   // Probe live SOL -> Arbitrum USDC quote first to get exact market SOL/USD pricing + live spread.
+  const isExecutionQuote = Boolean(params.walletA && params.predictedForwarder);
   const fromAddr = params.walletA || "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
   const toAddr = params.predictedForwarder || "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
 
@@ -459,10 +460,7 @@ export async function fetchV2AllInQuote(params: {
     url.searchParams.set("fromAddress", fromAddr);
     url.searchParams.set("toAddress", toAddr);
     url.searchParams.set("denyBridges", "mayan");
-    if (params.cfg.leg1AppFeeBps > 0 && params.cfg.feeSolAddress) {
-      url.searchParams.set("integrator", "neat-cash");
-      url.searchParams.set("fee", (params.cfg.leg1AppFeeBps / 10_000).toFixed(4));
-    }
+    url.searchParams.set("integrator", "neat-cash");
     const res = await fetcher(url.toString(), { headers: { Accept: "application/json" } });
     if (!res.ok) throw new Error(`LI.FI HTTP ${res.status}`);
     const j = (await res.json()) as {
@@ -493,19 +491,26 @@ export async function fetchV2AllInQuote(params: {
     txBytes?: Uint8Array;
   }> {
     const c = params.cfg.chains[chain];
-    const url = new URL("https://dln.debridge.finance/v1.0/dln/order/create-tx");
+    const endpoint = isExecutionQuote
+      ? "https://dln.debridge.finance/v1.0/dln/order/create-tx"
+      : "https://dln.debridge.finance/v1.0/dln/order/quote";
+    const url = new URL(endpoint);
     url.searchParams.set("srcChainId", "7565164");
     url.searchParams.set("srcChainTokenIn", "11111111111111111111111111111111");
     url.searchParams.set("srcChainTokenInAmount", amountLamports.toString());
     url.searchParams.set("dstChainId", String(c.chainId));
     url.searchParams.set("dstChainTokenOut", c.usdcAddress);
-    url.searchParams.set("dstChainTokenOutRecipient", toAddr);
-    url.searchParams.set("srcChainOrderAuthorityAddress", fromAddr);
-    url.searchParams.set("dstChainOrderAuthorityAddress", toAddr);
     url.searchParams.set("prependOperatingExpenses", "true");
-    if (params.cfg.leg1AppFeeBps > 0 && params.cfg.feeSolAddress) {
+    if (isExecutionQuote) {
+      url.searchParams.set("dstChainTokenOutRecipient", toAddr);
+      url.searchParams.set("srcChainOrderAuthorityAddress", fromAddr);
+      url.searchParams.set("dstChainOrderAuthorityAddress", toAddr);
+      if (params.cfg.leg1AppFeeBps > 0 && params.cfg.feeSolAddress) {
+        url.searchParams.set("affiliateFeePercent", (params.cfg.leg1AppFeeBps / 100).toFixed(2));
+        url.searchParams.set("affiliateFeeRecipient", params.cfg.feeSolAddress);
+      }
+    } else if (params.cfg.leg1AppFeeBps > 0) {
       url.searchParams.set("affiliateFeePercent", (params.cfg.leg1AppFeeBps / 100).toFixed(2));
-      url.searchParams.set("affiliateFeeRecipient", params.cfg.feeSolAddress);
     }
     const res = await fetcher(url.toString(), { headers: { Accept: "application/json" } });
     if (!res.ok) throw new Error(`deBridge HTTP ${res.status}`);

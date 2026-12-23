@@ -26,6 +26,7 @@ interface ImportMetaEnv {
   readonly VITE_SAPPHIRE_JOB_QUEUE?: string;
   readonly VITE_ROFL_APP_ID?: string;
   readonly VITE_ROFL_RELAY_URL?: string;
+  readonly VITE_ROFL_RELAY_URLS?: string;
   readonly VITE_ROFL_X25519_PUBKEY_FALLBACK?: string;
   readonly VITE_COMPLIANCE_API_URL?: string;
   readonly VITE_LEG1_APP_FEE_BPS?: string;

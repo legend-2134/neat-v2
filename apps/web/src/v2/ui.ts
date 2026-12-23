@@ -449,10 +449,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         queryRailgunTreeNumber(chainCfg),
       ]);
 
-      // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder` at the tier's calibrated SOL input
+      // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder` (auto-calibrates to tier target)
       setStatus("Locking standardized Leg 1 SOL → Native USDC bridge route…");
       const liveQuote = await fetchV2AllInQuote({
-        solLamports: initialQuote.calibratedSolLamports,
+        solLamports: lamports,
         cfg,
         walletA: account.address,
         predictedForwarder,

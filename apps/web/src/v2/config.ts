@@ -203,28 +203,26 @@ export function parseRoflRelayUrls(rawList: string, singleFallback = ""): string
   return out;
 }
 
-function readEnv(key: string): string {
-  try {
-    const meta = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
-    const v = meta?.[key];
-    return typeof v === "string" ? v.trim() : "";
-  } catch {
-    return "";
-  }
+function cleanEnv(v: string | undefined): string {
+  return typeof v === "string" ? v.trim() : "";
 }
 
 export function getV2Config(): V2RuntimeConfig {
-  const arbExit = readEnv("VITE_ARB_EXIT_ROUTER") || DEFAULT_ARB_EXIT_ROUTER;
-  const arbFactory = readEnv("VITE_ARB_SHIELD_FACTORY") || DEFAULT_ARB_SHIELD_FACTORY;
-  const ethExit = readEnv("VITE_ETH_EXIT_ROUTER") || DEFAULT_ETH_EXIT_ROUTER;
-  const ethFactory = readEnv("VITE_ETH_SHIELD_FACTORY") || DEFAULT_ETH_SHIELD_FACTORY;
-  const feeBpsRaw = Number(readEnv("VITE_LEG1_APP_FEE_BPS") || String(DEFAULT_LEG1_APP_FEE_BPS));
+  // Static `import.meta.env.VITE_*` property accesses are required so Vite injects them
+  // reliably in both `vite dev` and `vite build` (dynamic `(import.meta)?.env[key]` is skipped by Vite dev).
+  const arbExit = cleanEnv(import.meta.env.VITE_ARB_EXIT_ROUTER) || DEFAULT_ARB_EXIT_ROUTER;
+  const arbFactory = cleanEnv(import.meta.env.VITE_ARB_SHIELD_FACTORY) || DEFAULT_ARB_SHIELD_FACTORY;
+  const ethExit = cleanEnv(import.meta.env.VITE_ETH_EXIT_ROUTER) || DEFAULT_ETH_EXIT_ROUTER;
+  const ethFactory = cleanEnv(import.meta.env.VITE_ETH_SHIELD_FACTORY) || DEFAULT_ETH_SHIELD_FACTORY;
+  const feeBpsRaw = Number(
+    cleanEnv(import.meta.env.VITE_LEG1_APP_FEE_BPS) || String(DEFAULT_LEG1_APP_FEE_BPS),
+  );
   const leg1AppFeeBps =
     Number.isInteger(feeBpsRaw) && feeBpsRaw >= 0 && feeBpsRaw <= 50 ? feeBpsRaw : DEFAULT_LEG1_APP_FEE_BPS;
 
   const roflRelayUrls = parseRoflRelayUrls(
-    readEnv("VITE_ROFL_RELAY_URLS"),
-    readEnv("VITE_ROFL_RELAY_URL"),
+    cleanEnv(import.meta.env.VITE_ROFL_RELAY_URLS),
+    cleanEnv(import.meta.env.VITE_ROFL_RELAY_URL),
   );
 
   return {
@@ -263,16 +261,16 @@ export function getV2Config(): V2RuntimeConfig {
         shieldFactoryAddress: ethFactory,
       },
     },
-    sapphireRpcUrl: readEnv("VITE_SAPPHIRE_RPC_URL") || DEFAULT_SAPPHIRE_RPC_URL,
-    sapphireJobQueueAddress: readEnv("VITE_SAPPHIRE_JOB_QUEUE"),
-    roflAppId: readEnv("VITE_ROFL_APP_ID"),
+    sapphireRpcUrl: cleanEnv(import.meta.env.VITE_SAPPHIRE_RPC_URL) || DEFAULT_SAPPHIRE_RPC_URL,
+    sapphireJobQueueAddress: cleanEnv(import.meta.env.VITE_SAPPHIRE_JOB_QUEUE),
+    roflAppId: cleanEnv(import.meta.env.VITE_ROFL_APP_ID),
     roflRelayUrl: roflRelayUrls[0] ?? "",
     roflRelayUrls,
-    roflX25519PubkeyFallback: readEnv("VITE_ROFL_X25519_PUBKEY_FALLBACK"),
-    complianceApiUrl: readEnv("VITE_COMPLIANCE_API_URL"),
+    roflX25519PubkeyFallback: cleanEnv(import.meta.env.VITE_ROFL_X25519_PUBKEY_FALLBACK),
+    complianceApiUrl: cleanEnv(import.meta.env.VITE_COMPLIANCE_API_URL),
     leg1AppFeeBps,
-    feeSolAddress: readEnv("VITE_NEAT_FEE_SOL_ADDRESS"),
-    feeEvmAddress: readEnv("VITE_NEAT_FEE_EVM_ADDRESS"),
+    feeSolAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_SOL_ADDRESS),
+    feeEvmAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_EVM_ADDRESS),
   };
 }
 
