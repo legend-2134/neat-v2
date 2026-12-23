@@ -129,29 +129,103 @@ impl Eip1559Tx {
     }
 }
 
-/// Execute a JSON-RPC call against an EVM node (returns sanitized error codes on failure).
+/// Parse a comma- or whitespace-separated list of RPC URLs, deduplicating in order
+/// and appending any built-in fallback URLs.
+pub fn parse_rpc_urls(raw: &str, extra_fallbacks: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let clean = part.trim();
+        if !clean.is_empty() && !out.iter().any(|existing: &String| existing == clean) {
+            out.push(clean.to_string());
+        }
+    }
+    for fb in extra_fallbacks {
+        let clean = fb.trim();
+        if !clean.is_empty() && !out.iter().any(|existing: &String| existing == clean) {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+/// Probe candidate RPC URLs in order with `eth_blockNumber` (5s timeout) and return the first
+/// live single URL (suitable for single-URL callers such as `neat_coprover::merkle::eth_call_raw`).
+pub fn select_healthy_rpc_url(raw: &str, extra_fallbacks: &[&str]) -> String {
+    let candidates = parse_rpc_urls(raw, extra_fallbacks);
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().unwrap_or_default();
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let probe = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_blockNumber",
+        "params": []
+    });
+    for url in &candidates {
+        if let Ok(resp) = agent
+            .post(url)
+            .set("content-type", "application/json")
+            .send_json(probe.clone())
+        {
+            if let Ok(val) = resp.into_json::<serde_json::Value>() {
+                if val.get("error").is_none() && val.get("result").and_then(|v| v.as_str()).is_some()
+                {
+                    return url.clone();
+                }
+            }
+        }
+    }
+    candidates[0].clone()
+}
+
+/// Execute a JSON-RPC call against an EVM node (or comma-separated list of fallback URLs),
+/// automatically failing over on network/timeout/RPC error and returning sanitized error codes.
 pub fn evm_rpc_call(
     rpc_url: &str,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let candidates = parse_rpc_urls(rpc_url, &[]);
+    if candidates.is_empty() {
+        return Err(format!("evm_rpc_empty_{method}"));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build();
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params
     });
-    let resp = ureq::post(rpc_url)
-        .set("content-type", "application/json")
-        .send_json(body)
-        .map_err(|_| format!("evm_rpc_net_{method}"))?;
-    let val: serde_json::Value = resp
-        .into_json()
-        .map_err(|_| format!("evm_rpc_json_{method}"))?;
-    if val.get("error").is_some() {
-        return Err(format!("evm_rpc_err_{method}"));
+    let mut last_err = format!("evm_rpc_net_{method}");
+    for url in candidates {
+        match agent
+            .post(&url)
+            .set("content-type", "application/json")
+            .send_json(body.clone())
+        {
+            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                Ok(val) => {
+                    if val.get("error").is_some() {
+                        last_err = format!("evm_rpc_err_{method}");
+                        continue;
+                    }
+                    return Ok(val["result"].clone());
+                }
+                Err(_) => {
+                    last_err = format!("evm_rpc_json_{method}");
+                }
+            },
+            Err(_) => {
+                last_err = format!("evm_rpc_net_{method}");
+            }
+        }
     }
-    Ok(val["result"].clone())
+    Err(last_err)
 }
 
 fn parse_hex_u128(v: &serde_json::Value) -> Result<u128, String> {
@@ -299,6 +373,45 @@ mod tests {
         let (sig, rec_id) = sk.sign_prehash_recoverable(&digest).unwrap();
         let recovered = VerifyingKey::recover_from_prehash(&digest, &sig, rec_id).unwrap();
         assert_eq!(&recovered, sk.verifying_key());
+    }
+
+    #[test]
+    fn test_multi_rpc_parse_and_automatic_failover() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let list = parse_rpc_urls(
+            "https://a.example, https://b.example , https://a.example",
+            &["https://b.example", "https://c.example"],
+        );
+        assert_eq!(list, vec!["https://a.example", "https://b.example", "https://c.example"]);
+
+        // Bind a tiny local mock JSON-RPC server as the fallback behind a dead primary port
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x1234"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let dead_plus_live = format!("http://127.0.0.1:1,http://{addr}");
+        let picked = select_healthy_rpc_url(&dead_plus_live, &[]);
+        assert_eq!(picked, format!("http://{addr}"));
+        let res = evm_rpc_call(&dead_plus_live, "eth_blockNumber", serde_json::json!([]))
+            .expect("must fail over to live fallback RPC");
+        assert_eq!(res.as_str(), Some("0x1234"));
+        srv.join().unwrap();
     }
 
     #[test]

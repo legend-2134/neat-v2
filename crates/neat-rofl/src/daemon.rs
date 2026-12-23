@@ -17,7 +17,9 @@
 
 use crate::appd::{EnclaveKeys, RoflAppdClient};
 use crate::crypto::{open_job_payload, RoflJobPayload};
-use crate::evm_tx::{evm_rpc_call, send_signed_eip1559_tx_split_rpc};
+use crate::evm_tx::{
+    evm_rpc_call, parse_rpc_urls, select_healthy_rpc_url, send_signed_eip1559_tx_split_rpc,
+};
 use crate::logging::AuditLogger;
 use crate::policy::{validate_enclave_job_policy, EnclavePolicy};
 use crate::queue::{
@@ -55,6 +57,49 @@ pub const DEFAULT_PPOI_AGGREGATOR_URL: &str = "https://ppoi.fdi.network";
 /// Official Railgun PPOI Chainalysis OFAC Active List Key (`@railgun-community/shared-models`).
 pub const RAILGUN_PPOI_REQUIRED_LIST_KEY: &str =
     "efc6ddb59c098a13fb2b618fdae94c1c3a807abc8fb1837c93620c9143ee9e88";
+
+/// Built-in immutable multi-RPC fallback lists so an admin-burned ROFL enclave survives any
+/// single public RPC outage or rate-limit across Oasis Sapphire, Arbitrum One, and Ethereum L1.
+pub const SAPPHIRE_MAINNET_RPC_FALLBACKS: &[&str] = &[
+    "https://sapphire.oasis.io",
+    "https://1rpc.io/oasis/sapphire",
+];
+pub const SAPPHIRE_TESTNET_RPC_FALLBACKS: &[&str] = &[
+    "https://testnet.sapphire.oasis.io",
+    "https://testnet.sapphire.oasis.dev",
+];
+pub const ARBITRUM_RPC_FALLBACKS: &[&str] = &[
+    "https://arb1.arbitrum.io/rpc",
+    "https://arbitrum-one-rpc.publicnode.com",
+    "https://arbitrum.drpc.org",
+    "https://1rpc.io/arb",
+];
+pub const ETHEREUM_RPC_FALLBACKS: &[&str] = &[
+    "https://ethereum-rpc.publicnode.com",
+    "https://eth.drpc.org",
+    "https://1rpc.io/eth",
+    "https://eth.llamarpc.com",
+];
+pub const ETHEREUM_PRIVATE_RPC_FALLBACKS: &[&str] = &[
+    "https://rpc.flashbots.net/fast",
+    "https://rpc.mevblocker.io/fast",
+    "https://ethereum-rpc.publicnode.com",
+];
+
+fn sapphire_rpc_candidates(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let fallbacks = if trimmed.contains("testnet") {
+        SAPPHIRE_TESTNET_RPC_FALLBACKS
+    } else if trimmed.contains("sapphire.oasis.io") || trimmed.contains("1rpc.io/oasis/sapphire") {
+        SAPPHIRE_MAINNET_RPC_FALLBACKS
+    } else {
+        &[]
+    };
+    parse_rpc_urls(trimmed, fallbacks)
+}
 
 /// Runtime configuration for the autonomous ROFL enclave daemon loop.
 #[derive(Debug, Clone)]
@@ -425,12 +470,9 @@ async fn fetch_pending_jobs_resilient(
         }
     }
 
-    // 2. Fallback: public Sapphire JSON-RPC endpoints (primary + testnet.sapphire.oasis.dev mirror)
+    // 2. Fallback: resilient multi-RPC Sapphire JSON-RPC endpoints (primary + 1rpc / testnet mirror)
     if !fetched_from_chain {
-        let mut rpcs = vec![cfg.sapphire_rpc_url.clone()];
-        if cfg.sapphire_rpc_url.contains("testnet.sapphire.oasis.io") {
-            rpcs.push("https://testnet.sapphire.oasis.dev".to_string());
-        }
+        let rpcs = sapphire_rpc_candidates(&cfg.sapphire_rpc_url);
         let qaddr = cfg.sapphire_job_queue.clone();
         for rpc in rpcs {
             let q = qaddr.clone();
@@ -531,10 +573,7 @@ async fn fetch_sapphire_job_status_resilient(
         return Err("sapphire_status_query_failed".to_string());
     }
 
-    let mut rpcs = vec![sapphire_rpc_url.to_string()];
-    if sapphire_rpc_url.contains("testnet.sapphire.oasis.io") {
-        rpcs.push("https://testnet.sapphire.oasis.dev".to_string());
-    }
+    let rpcs = sapphire_rpc_candidates(sapphire_rpc_url);
     let qaddr = queue_contract_hex.to_string();
     let id = *job_id;
     for rpc in rpcs {
@@ -752,8 +791,27 @@ async fn tick_single_job(
     let chain = validate_enclave_job_policy(&job, EnclavePolicy::default())
         .map_err(|code| code.to_string())?;
     let (read_rpc_url, submit_rpc_url) = match chain.chain_id() {
-        CHAIN_ID_ARBITRUM => (cfg.arb_rpc_url.clone(), cfg.arb_rpc_url.clone()),
-        CHAIN_ID_ETHEREUM => (cfg.eth_rpc_url.clone(), cfg.eth_private_rpc_url.clone()),
+        CHAIN_ID_ARBITRUM => {
+            let raw = cfg.arb_rpc_url.clone();
+            let live = tokio::task::spawn_blocking(move || {
+                select_healthy_rpc_url(&raw, ARBITRUM_RPC_FALLBACKS)
+            })
+            .await
+            .map_err(|_| "rpc_probe_join_err".to_string())?;
+            let submit_list = parse_rpc_urls(&cfg.arb_rpc_url, ARBITRUM_RPC_FALLBACKS).join(",");
+            (live, submit_list)
+        }
+        CHAIN_ID_ETHEREUM => {
+            let raw = cfg.eth_rpc_url.clone();
+            let live = tokio::task::spawn_blocking(move || {
+                select_healthy_rpc_url(&raw, ETHEREUM_RPC_FALLBACKS)
+            })
+            .await
+            .map_err(|_| "rpc_probe_join_err".to_string())?;
+            let submit_list =
+                parse_rpc_urls(&cfg.eth_private_rpc_url, ETHEREUM_PRIVATE_RPC_FALLBACKS).join(",");
+            (live, submit_list)
+        }
         _ => return Err("unsupported_chain".to_string()),
     };
 
@@ -913,7 +971,7 @@ async fn tick_single_job(
 
     let cid = chain.chain_id();
     let rpc_prove = read_rpc_url.clone();
-    let eth_priv = cfg.eth_private_rpc_url.clone();
+    let eth_priv = submit_rpc_url.clone();
     let ppoi_url = cfg.ppoi_url.clone();
     let rep_idx = cfg.replica_index;
     let grace = cfg.ppoi_grace_window_secs;
@@ -984,18 +1042,12 @@ async fn tick_single_job(
                     )?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
-                    let submit_rpc = neat_coprover::submitter::select_private_rpc_url(
-                        chain,
-                        &cfg.arb_rpc_url,
-                        &cfg.eth_private_rpc_url,
-                    )
-                    .to_string();
                     let cd =
                         encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
                         read_rpc_url: read_rpc_url.clone(),
-                        submit_rpc_url: submit_rpc,
+                        submit_rpc_url: submit_rpc_url.clone(),
                         token_hex: job.token.clone(),
                         exit_eoa,
                         transact_confirmed_unix: now_unix(),
