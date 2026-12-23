@@ -21,7 +21,6 @@ import {
   V2_PRIVACY_PRESETS,
   V2_REFUND_DELAY_SECS,
   ZERO_MAYAN_REFERRER,
-  getStandardizedTierSizing,
   getV2Config,
   samplePrivacyTimings,
   type V2PrivacyLevel,
@@ -53,6 +52,7 @@ import {
 import { solveHashcashPowAsync } from "./pow";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
+  computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsDepositQuote,
   fetchNearIntentsSolUsdPrice,
@@ -292,11 +292,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const inp = $<HTMLInputElement>("v2-amount");
     if (!inp) return;
     const chain = tierUsd >= 500 ? "ethereum" : "arbitrum";
-    const sizing = getStandardizedTierSizing(tierUsd, chain);
-    const targetUsd = Number(sizing.standardizedLeg1TargetUsdc) / 1e6;
+    const { targetUsdc } = computeDepositTargetUsdc(tierUsd, chain, inputAsset);
+    const targetUsd = Number(targetUsdc) / 1e6;
     if (inputAsset === "USDC") {
-      // Add ~1% headroom so exact-out USDC deposit settles comfortably into this tier
-      inp.value = (targetUsd * 1.012).toFixed(2);
+      inp.value = (targetUsd * 1.001).toFixed(2);
       void refreshQuoteNow();
       return;
     }
@@ -310,8 +309,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       }
     }
     if (price > 0) {
-      // Target this exact tier with small 1.5% headroom for solver spread
-      inp.value = ((targetUsd * 1.015) / price).toFixed(4);
+      inp.value = ((targetUsd * 1.004) / price).toFixed(4);
     } else {
       inp.value = String(Math.max(0.5, Number((tierUsd / 100).toFixed(2))));
     }
@@ -364,7 +362,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
 
     if (q.solUsdPrice > 0) lastSolUsdPrice = q.solUsdPrice;
     const totalPct = (q.totalEstimatedFeeBps / 100).toFixed(2);
-    const targetUsd = (Number(q.selection.tierSizing.standardizedLeg1TargetUsdc) / 1e6).toFixed(2);
+    const targetUsd = (Number(q.selection.recommendedLeg1Usdc) / 1e6).toFixed(2);
     const bandMinUsd = (Number(q.selection.tierSizing.bandMinPostShieldUsdc) / 1e6).toFixed(2);
     const bandMaxUsd = (Number(q.selection.tierSizing.bandMaxPostShieldUsdc) / 1e6).toFixed(2);
     if (trancheEl) {
@@ -839,15 +837,22 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         timings,
       });
 
-      // Mint unique one-time Solana deposit address targeting `predictedForwarder` for bit-exact tier target
+      // Mint unique one-time Solana deposit address targeting `predictedForwarder` via calibrated FLEX_INPUT
       setStatus("Generating one-time Solana deposit address (valid 60 minutes)…");
+      const { targetUsdc, minArrivalUsdc } = computeDepositTargetUsdc(
+        previewQuote.selection.trancheUsd,
+        chainCfg.key,
+        inputAsset,
+      );
       const depositQuote = await fetchNearIntentsDepositQuote({
         dry: false,
         inputAsset,
         chain: chainCfg.key,
-        targetUsdcAmount: previewQuote.selection.tierSizing.standardizedLeg1TargetUsdc,
+        targetUsdcAmount: targetUsdc,
+        minArrivalUsdc,
         predictedForwarder,
         refundSolAddress: effectiveRefundSol,
+        solUsdPrice: previewQuote.solUsdPrice,
         validitySecs: V2_DEPOSIT_QUOTE_VALIDITY_SECS,
       });
 

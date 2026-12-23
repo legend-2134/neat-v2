@@ -46,6 +46,7 @@ import {
   NEAR_INTENTS_ASSET_IDS,
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
   calibrateLeg1SolLamports,
+  computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsDepositQuote,
   pollNearIntentsDepositStatus,
@@ -691,7 +692,7 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(subRes.relayUrl).toBe("https://r1.rofl.app");
   });
 
-  it("supports zero-wallet-connect ephemeral key derivation + NEAR Intents EXACT_OUTPUT deposit addresses for SOL and USDC", async () => {
+  it("supports zero-wallet-connect ephemeral key derivation + NEAR Intents calibrated FLEX_INPUT deposit addresses for SOL and USDC", async () => {
     const ephA = await generateEphemeralV2TransferKeys(0);
     const ephB = await generateEphemeralV2TransferKeys(0);
     expect(ephA.keys.exitEoa.address).not.toBe(ephA.keys.exitRecoveryEoa.address);
@@ -700,6 +701,21 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(ephA.ephemeralSeedHex).not.toBe(ephB.ephemeralSeedHex);
     expect(ephA.ephemeralRefundSolAddress).not.toBe(ephB.ephemeralRefundSolAddress);
 
+    // Verify lean deposit target stays 100% Railgun-solvent even at worst-case slippage across all tiers
+    for (const tier of V2_TRANCHE_TIERS_USD) {
+      for (const chain of ["arbitrum", "ethereum"] as const) {
+        for (const asset of ["SOL", "USDC"] as const) {
+          const { targetUsdc, minArrivalUsdc, slippageBps } = computeDepositTargetUsdc(
+            tier,
+            chain,
+            asset,
+          );
+          const worstCaseOut = (targetUsdc * BigInt(10_000 - slippageBps)) / 10_000n;
+          expect(worstCaseOut >= minArrivalUsdc).toBe(true);
+        }
+      }
+    }
+
     const seenBodies: Array<Record<string, unknown>> = [];
     const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const s = String(url);
@@ -707,16 +723,28 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
         const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
         seenBodies.push(body);
         const isUsdc = body.originAsset === NEAR_INTENTS_ASSET_IDS.solUsdc;
+        const amtIn = BigInt(String(body.amount));
+        // Simulate realistic 0.04% USDC / 0.25% SOL FLEX_INPUT solver rate at $58.50/SOL
+        const amtOut = isUsdc
+          ? (amtIn * 9996n) / 10_000n
+          : (amtIn * 5850n * 9975n) / (100n * 10_000n * 1000n);
+        const slip = BigInt(Number(body.slippageTolerance || 50));
+        const minOut = (amtOut * (10_000n - slip)) / 10_000n;
         return new Response(
           JSON.stringify({
             quote: {
               depositAddress: "Vd7p3cUSQcNgZTFdifJNWejL7XbJTjPpnrXMTQXQN4P",
-              amountIn: isUsdc ? "5142200000" : "88147000000",
-              amountInFormatted: isUsdc ? "5142.20" : "88.147",
-              amountInUsd: "5142.20",
-              amountOut: String(body.amount),
-              amountOutFormatted: "5089.25",
-              timeEstimate: 27,
+              amountIn: amtIn.toString(),
+              amountInFormatted: isUsdc
+                ? (Number(amtIn) / 1e6).toFixed(2)
+                : (Number(amtIn) / 1e9).toFixed(4),
+              amountInUsd: isUsdc
+                ? (Number(amtIn) / 1e6).toFixed(2)
+                : ((Number(amtIn) / 1e9) * 58.5).toFixed(2),
+              amountOut: amtOut.toString(),
+              amountOutFormatted: (Number(amtOut) / 1e6).toFixed(2),
+              minAmountOut: minOut.toString(),
+              timeEstimate: 25,
               deadline: body.deadline,
             },
           }),
@@ -738,35 +766,42 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     }) as typeof fetch;
 
     const predictedForwarder = "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
+    const solTarget = computeDepositTargetUsdc(5000, "ethereum", "SOL");
     const solQuote = await fetchNearIntentsDepositQuote({
       dry: false,
       inputAsset: "SOL",
       chain: "ethereum",
-      targetUsdcAmount: 5_089_250_000n,
+      targetUsdcAmount: solTarget.targetUsdc,
+      minArrivalUsdc: solTarget.minArrivalUsdc,
       predictedForwarder,
       refundSolAddress: ephA.ephemeralRefundSolAddress,
+      solUsdPrice: 58.5,
       fetchImpl: mockFetch,
     });
     expect(solQuote.depositAddress).toBe("Vd7p3cUSQcNgZTFdifJNWejL7XbJTjPpnrXMTQXQN4P");
-    expect(solQuote.amountOutUsdc).toBe(5_089_250_000n);
-    expect(seenBodies[0].swapType).toBe("EXACT_OUTPUT");
-    expect(seenBodies[0].originAsset).toBe(NEAR_INTENTS_ASSET_IDS.sol);
-    expect(seenBodies[0].destinationAsset).toBe(NEAR_INTENTS_ASSET_IDS.ethUsdc);
-    expect(seenBodies[0].recipient).toBe(predictedForwarder);
+    expect(solQuote.amountOutUsdc >= solTarget.minArrivalUsdc).toBe(true);
+    const finalSolReq = seenBodies[seenBodies.length - 1];
+    expect(finalSolReq.swapType).toBe("FLEX_INPUT");
+    expect(finalSolReq.dry).toBe(false);
+    expect(finalSolReq.originAsset).toBe(NEAR_INTENTS_ASSET_IDS.sol);
+    expect(finalSolReq.destinationAsset).toBe(NEAR_INTENTS_ASSET_IDS.ethUsdc);
+    expect(finalSolReq.recipient).toBe(predictedForwarder);
     expect(V2_DEPOSIT_QUOTE_VALIDITY_SECS).toBe(3600);
 
+    const usdcTarget = computeDepositTargetUsdc(5000, "ethereum", "USDC");
     const usdcQuote = await fetchNearIntentsDepositQuote({
       dry: false,
       inputAsset: "USDC",
-      chain: "arbitrum",
-      targetUsdcAmount: 25_750_000n,
+      chain: "ethereum",
+      targetUsdcAmount: usdcTarget.targetUsdc,
+      minArrivalUsdc: usdcTarget.minArrivalUsdc,
       predictedForwarder,
       refundSolAddress: ephA.ephemeralRefundSolAddress,
       fetchImpl: mockFetch,
     });
-    expect(usdcQuote.amountInFormatted).toBe("5142.20");
-    expect(seenBodies[1].originAsset).toBe(NEAR_INTENTS_ASSET_IDS.solUsdc);
-    expect(seenBodies[1].destinationAsset).toBe(NEAR_INTENTS_ASSET_IDS.arbUsdc);
+    expect(usdcQuote.amountOutUsdc >= usdcTarget.minArrivalUsdc).toBe(true);
+    // Low spread: $5,000 USDC tier requires < $5,045 USDC deposit total (vs $5,116 before!)
+    expect(Number(usdcQuote.amountInFormatted)).toBeLessThan(5045);
 
     const st = await pollNearIntentsDepositStatus(solQuote.depositAddress, mockFetch);
     expect(st.status).toBe("SUCCESS");
