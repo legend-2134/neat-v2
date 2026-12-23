@@ -246,14 +246,31 @@ export function createInjectedWalletAdapter(
   return adapter;
 }
 
-/** Scans injected browser globals (Phantom, Solflare, Backpack, window.solana) without touching MetaMask. */
+/** Scans injected browser globals (Phantom, Solflare, Backpack, Coinbase, Trust, OKX, Brave, Exodus, Glow, Bitget, Coin98, window.solana) without touching EVM-only MetaMask. */
 function collectInjectedProviders(): Array<{ name: string; provider: InjectedSolanaProvider }> {
   if (typeof window === "undefined") return [];
   const win = window as unknown as {
     phantom?: { solana?: InjectedSolanaProvider };
     solflare?: InjectedSolanaProvider;
     backpack?: { solana?: InjectedSolanaProvider };
-    solana?: InjectedSolanaProvider;
+    coinbaseSolana?: InjectedSolanaProvider;
+    trustwallet?: { solana?: InjectedSolanaProvider };
+    okxwallet?: { solana?: InjectedSolanaProvider };
+    braveSolana?: InjectedSolanaProvider;
+    exodus?: { solana?: InjectedSolanaProvider };
+    glowSolana?: InjectedSolanaProvider;
+    bitkeep?: { solana?: InjectedSolanaProvider };
+    coin98?: { sol?: InjectedSolanaProvider };
+    solana?: InjectedSolanaProvider & {
+      isCoinbaseWallet?: boolean;
+      isTrust?: boolean;
+      isOkxWallet?: boolean;
+      isBraveWallet?: boolean;
+      isExodus?: boolean;
+      isGlow?: boolean;
+      isBitKeep?: boolean;
+      isCoin98?: boolean;
+    };
   };
   const found: Array<{ name: string; provider: InjectedSolanaProvider }> = [];
   const seenProviders = new Set<InjectedSolanaProvider>();
@@ -270,6 +287,14 @@ function collectInjectedProviders(): Array<{ name: string; provider: InjectedSol
   if (win.phantom?.solana) add("Phantom", win.phantom.solana);
   if (win.solflare) add("Solflare", win.solflare);
   if (win.backpack?.solana) add("Backpack", win.backpack.solana);
+  if (win.coinbaseSolana) add("Coinbase Wallet", win.coinbaseSolana);
+  if (win.trustwallet?.solana) add("Trust Wallet", win.trustwallet.solana);
+  if (win.okxwallet?.solana) add("OKX Wallet", win.okxwallet.solana);
+  if (win.braveSolana) add("Brave Wallet", win.braveSolana);
+  if (win.exodus?.solana) add("Exodus", win.exodus.solana);
+  if (win.glowSolana) add("Glow", win.glowSolana);
+  if (win.bitkeep?.solana) add("Bitget Wallet", win.bitkeep.solana);
+  if (win.coin98?.sol) add("Coin98", win.coin98.sol);
   if (win.solana) {
     const fallbackName = win.solana.isPhantom
       ? "Phantom"
@@ -277,7 +302,23 @@ function collectInjectedProviders(): Array<{ name: string; provider: InjectedSol
         ? "Solflare"
         : win.solana.isBackpack
           ? "Backpack"
-          : "Solana Wallet";
+          : win.solana.isCoinbaseWallet
+            ? "Coinbase Wallet"
+            : win.solana.isTrust
+              ? "Trust Wallet"
+              : win.solana.isOkxWallet
+                ? "OKX Wallet"
+                : win.solana.isBraveWallet
+                  ? "Brave Wallet"
+                  : win.solana.isExodus
+                    ? "Exodus"
+                    : win.solana.isGlow
+                      ? "Glow"
+                      : win.solana.isBitKeep
+                        ? "Bitget Wallet"
+                        : win.solana.isCoin98
+                          ? "Coin98"
+                          : "Solana Wallet";
     add(fallbackName, win.solana);
   }
   return found;

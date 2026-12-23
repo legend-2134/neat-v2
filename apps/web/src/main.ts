@@ -291,12 +291,29 @@ function renderWallets(ws: StdWallet[]) {
   const box = $("wallet-buttons");
   if (!box) return;
   const activeName = getSolanaWalletState().connected ? getSolanaWalletState().providerName.toLowerCase() : "";
-  const primary = ["Phantom", "Solflare", "Backpack"];
-  const extras = ws.filter((w) => !primary.some((n) => n.toLowerCase() === w.name.toLowerCase()));
-  const entries: Array<{ name: string; wallet?: StdWallet }> = [
-    ...primary.map((name) => ({ name, wallet: ws.find((item) => item.name.toLowerCase() === name.toLowerCase()) })),
-    ...extras.map((w) => ({ name: w.name, wallet: w })),
+  const popular = [
+    "Phantom",
+    "Solflare",
+    "Backpack",
+    "Coinbase Wallet",
+    "Trust Wallet",
+    "OKX Wallet",
+    "Brave Wallet",
+    "Exodus",
   ];
+  const detected: Array<{ name: string; wallet: StdWallet }> = [];
+  const seen = new Set<string>();
+  for (const w of ws) {
+    const key = w.name.trim().toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      detected.push({ name: w.name, wallet: w });
+    }
+  }
+  const undetected: Array<{ name: string; wallet?: StdWallet }> = popular
+    .filter((name) => !seen.has(name.toLowerCase()))
+    .map((name) => ({ name }));
+  const entries: Array<{ name: string; wallet?: StdWallet }> = [...detected, ...undetected];
   box.replaceChildren(...entries.map(({ name, wallet: w }) => {
     const b = document.createElement("button");
     b.type = "button";

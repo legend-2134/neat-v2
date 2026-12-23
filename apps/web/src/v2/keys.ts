@@ -13,6 +13,7 @@ import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 import { Wallet, hexlify, toUtf8Bytes } from "ethers";
 import { poseidon2, poseidon3 } from "poseidon-lite";
+import { base58Encode } from "../base58";
 import { signMessage, type StdAccount, type StdWallet } from "../wallet";
 
 export const V2_KEY_DERIVATION_MESSAGE =
@@ -231,4 +232,37 @@ export async function requestV2TransferKeysFromSolanaWallet(
   const msgBytes = toUtf8Bytes(V2_KEY_DERIVATION_MESSAGE);
   const sig = await signMessage(wallet, account, msgBytes);
   return deriveV2TransferKeysFromSignature(sig, transferIndex);
+}
+
+export interface EphemeralV2TransferBundle {
+  keys: DerivedV2TransferKeys;
+  /** Ephemeral 32-byte seed hex so user can save it in their downloaded recovery receipt (never stored in localStorage). */
+  ephemeralSeedHex: string;
+  /** Fresh one-time Solana address for NEAR Intents refundTo when user omits a Refund address (zero link to Wallet B). */
+  ephemeralRefundSolAddress: string;
+  /** Base58 secret key (64 bytes) for `ephemeralRefundSolAddress`, stored ONLY in user-downloaded receipt JSON. */
+  ephemeralRefundSolSecretBase58: string;
+}
+
+/**
+ * Generates isolated CSPRNG transfer keys + an unlinked one-time Solana refund keypair in RAM
+ * for zero-wallet-connect Deposit Address mode (zero TVL, zero Phantom popup required).
+ */
+export async function generateEphemeralV2TransferKeys(
+  transferIndex: number,
+): Promise<EphemeralV2TransferBundle> {
+  const entropy = new Uint8Array(32);
+  crypto.getRandomValues(entropy);
+  const keys = deriveV2TransferKeysFromSignature(entropy, transferIndex);
+  const ephemeralSeedHex = hexlify(entropy);
+  entropy.fill(0);
+
+  const web3 = await import("@solana/web3.js");
+  const refundKp = web3.Keypair.generate();
+  return {
+    keys,
+    ephemeralSeedHex,
+    ephemeralRefundSolAddress: refundKp.publicKey.toBase58(),
+    ephemeralRefundSolSecretBase58: base58Encode(refundKp.secretKey),
+  };
 }

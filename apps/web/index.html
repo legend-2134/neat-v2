@@ -60,7 +60,7 @@
           <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail">
             <button id="rail-opt-v2" aria-pressed="true" type="button">
               <strong>One-Click (v2)</strong>
-              <small class="zk-live-tag">1 Sig · Close Tab</small>
+              <small class="zk-live-tag">Deposit Addr · 0 TVL</small>
             </button>
             <button id="rail-opt-zk" aria-pressed="false" type="button">
               <strong>Self-Hosted ZK</strong>
@@ -74,8 +74,11 @@
           <div id="v2-route-panel">
             <div class="asset">
               <div class="row">
-                <label for="v2-amount">Amount (SOL)</label
-                ><span class="balance" id="v2-balance">Balance: —</span>
+                <label for="v2-amount" id="v2-amount-label">Amount (SOL)</label>
+                <div class="v2-asset-toggle" role="group" aria-label="Deposit currency">
+                  <button id="v2-asset-sol" type="button" aria-pressed="true">SOL</button>
+                  <button id="v2-asset-usdc" type="button" aria-pressed="false">USDC</button>
+                </div>
               </div>
               <div class="row amount">
                 <input
@@ -84,17 +87,27 @@
                   placeholder="2.00"
                   value="2"
                   autocomplete="off"
-                /><span class="badge">SOL</span>
+                /><span class="badge" id="v2-asset-badge">SOL</span>
+              </div>
+              <div class="v2-tier-chips" id="v2-tier-chips" role="group" aria-label="Quick tier amounts">
+                <button type="button" data-tier-usd="25">$25</button>
+                <button type="button" data-tier-usd="50">$50</button>
+                <button type="button" data-tier-usd="100">$100</button>
+                <button type="button" data-tier-usd="500">$500</button>
+                <button type="button" data-tier-usd="1000">$1k</button>
+                <button type="button" data-tier-usd="5000">$5k</button>
+                <button type="button" data-tier-usd="10000">$10k</button>
               </div>
               <div class="row v2-tranche-row">
                 <span id="v2-tranche-pill" class="pill">Estimating…</span>
                 <span id="v2-chain-pill" class="meta">Auto Arbitrum / Ethereum</span>
+                <span class="balance" id="v2-balance" hidden>Balance: —</span>
               </div>
             </div>
             <div class="asset">
               <div class="row">
-                <label for="v2-dest">Recipient (Wallet B)</label>
-                <span class="meta">Distinct Solana wallet</span>
+                <label for="v2-dest">Recipient (Solana Wallet B)</label>
+                <span class="meta">Receives private SOL</span>
               </div>
               <div class="row">
                 <input
@@ -105,8 +118,20 @@
                 />
               </div>
               <p id="v2-dest-hint" class="small">
-                Use a fresh destination Solana wallet (distinct from Wallet A).
+                Use a fresh destination Solana wallet (never linked to your source wallet).
               </p>
+              <details id="v2-refund-drawer" class="v2-refund-drawer">
+                <summary>Optional Refund Solana Address (if deposit expires/underpays)</summary>
+                <input
+                  id="v2-refund-sol"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Optional Solana refund address (leave blank for isolated ephemeral key)"
+                />
+                <p class="small">
+                  Never uses your Recipient address. If left blank, a fresh one-time refund key is generated in your downloadable receipt.
+                </p>
+              </details>
             </div>
             <div class="asset">
               <div class="row">
@@ -125,7 +150,7 @@
             <div class="preview v2-preview">
               <div class="row">
                 <strong>All-in estimate</strong>
-                <span class="badge">Uncapped · Intel TDX</span>
+                <span class="badge">Uncapped · 0 TVL · Intel TDX</span>
               </div>
               <p id="v2-fee-summary" class="small">Fetching live Native USDC tranche quote…</p>
               <details id="v2-details-drawer">
@@ -140,8 +165,7 @@
                     <span class="meta">Zero custody · 24h escape hatch</span>
                   </div>
                   <p class="small">
-                    Re-derive your deterministic recovery EOAs via Phantom <code>signMessage</code> to trigger
-                    <code>emergencyRefund</code> after 24h, or self-sweep directly in browser if ROFL is offline.
+                    For Wallet Connect transfers, re-derive recovery EOAs via <code>signMessage</code>. For Deposit Address transfers, use the recovery keys in your downloaded JSON receipt.
                   </p>
                   <div class="row">
                     <label
@@ -154,17 +178,49 @@
                 </div>
               </details>
             </div>
-            <button id="v2-send-btn" class="primary" type="button">
-              Send Privately <i data-icon="right"></i>
-            </button>
+            <div class="v2-cta-stack">
+              <button id="v2-deposit-btn" class="primary" type="button">
+                Get Deposit Address <i data-icon="right"></i>
+              </button>
+              <button id="v2-send-btn" class="v2-wallet-secondary" type="button">
+                Pay with Wallet Connect
+              </button>
+            </div>
             <p class="small v2-disclosure">
-              Attested Intel TDX Enclave · Zero Custody · Mandatory PPOI
+              One-Time Deposit Address · Zero TVL · Quote Valid 60 Min · Mandatory PPOI
             </p>
             <div id="v2-status" role="status"></div>
             <div id="v2-confirm-card" class="preview v2-confirm-card" hidden>
               <div class="row">
-                <strong>Transfer queued — safe to close this tab</strong>
-                <span id="v2-confirm-status-pill" class="pill live">Queued on Sapphire</span>
+                <strong id="v2-confirm-title">One-time deposit address ready</strong>
+                <span id="v2-confirm-status-pill" class="pill live">Waiting for deposit</span>
+              </div>
+              <div id="v2-deposit-box" class="v2-deposit-box" hidden>
+                <div class="row">
+                  <span class="muted">Quote validity</span>
+                  <span id="v2-deposit-countdown" class="pill">Valid 60:00</span>
+                </div>
+                <div class="v2-deposit-field">
+                  <span class="muted">Send exact amount (Solana Mainnet)</span>
+                  <div class="address-pill">
+                    <code id="v2-deposit-amount-val" class="mono"></code>
+                    <button id="v2-copy-amount" type="button">Copy</button>
+                  </div>
+                </div>
+                <div class="v2-deposit-field">
+                  <span class="muted">One-time Solana deposit address</span>
+                  <div class="address-pill">
+                    <code id="v2-deposit-addr-val" class="mono"></code>
+                    <button id="v2-copy-addr" type="button">Copy</button>
+                  </div>
+                </div>
+                <div class="v2-deposit-qr-wrap">
+                  <div id="v2-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+                  <p class="small">
+                    Send from any wallet or exchange (Phantom, Solflare, Coinbase, Kraken, hardware, mobile).
+                    Once sent, you can close this tab — our attested TDX enclave finishes automatically.
+                  </p>
+                </div>
               </div>
               <div class="row">
                 <span class="muted">Opaque Job ID</span>
@@ -172,7 +228,7 @@
               </div>
               <p id="v2-confirm-meta" class="small"></p>
               <div class="row">
-                <button id="v2-download-receipt" type="button">Download Compliance Receipt (.json)</button>
+                <button id="v2-download-receipt" type="button">Download Recovery &amp; Compliance Receipt (.json)</button>
                 <button id="v2-toggle-summary" type="button">Tax Summary</button>
                 <button id="v2-refresh-status" type="button">Refresh</button>
               </div>

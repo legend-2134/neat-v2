@@ -36,11 +36,19 @@ import {
   signUsdcTransferWithAuthorization,
   type RoflJobPayloadWire,
 } from "../v2/crypto";
-import { deriveV2TransferKeysFromSignature, bjjMulBase8 } from "../v2/keys";
+import {
+  deriveV2TransferKeysFromSignature,
+  bjjMulBase8,
+  generateEphemeralV2TransferKeys,
+} from "../v2/keys";
 import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
 import {
+  NEAR_INTENTS_ASSET_IDS,
+  V2_DEPOSIT_QUOTE_VALIDITY_SECS,
   calibrateLeg1SolLamports,
   discoverRoflEnclaveMetadata,
+  fetchNearIntentsDepositQuote,
+  pollNearIntentsDepositStatus,
   submitSealedJobToRoflRelay,
 } from "../v2/rofl";
 
@@ -681,5 +689,87 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(submitCalls).toEqual(["https://r0.rofl.app/v1/jobs", "https://r1.rofl.app/v1/jobs"]);
     expect(subRes.status).toBe("queued");
     expect(subRes.relayUrl).toBe("https://r1.rofl.app");
+  });
+
+  it("supports zero-wallet-connect ephemeral key derivation + NEAR Intents EXACT_OUTPUT deposit addresses for SOL and USDC", async () => {
+    const ephA = await generateEphemeralV2TransferKeys(0);
+    const ephB = await generateEphemeralV2TransferKeys(0);
+    expect(ephA.keys.exitEoa.address).not.toBe(ephA.keys.exitRecoveryEoa.address);
+    expect(ephA.keys.exitEoa.address).not.toBe(ephA.keys.unshieldToOriginEoa.address);
+    expect(ephA.ephemeralRefundSolAddress.length).toBeGreaterThanOrEqual(32);
+    expect(ephA.ephemeralSeedHex).not.toBe(ephB.ephemeralSeedHex);
+    expect(ephA.ephemeralRefundSolAddress).not.toBe(ephB.ephemeralRefundSolAddress);
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes("/v0/quote")) {
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        seenBodies.push(body);
+        const isUsdc = body.originAsset === NEAR_INTENTS_ASSET_IDS.solUsdc;
+        return new Response(
+          JSON.stringify({
+            quote: {
+              depositAddress: "Vd7p3cUSQcNgZTFdifJNWejL7XbJTjPpnrXMTQXQN4P",
+              amountIn: isUsdc ? "5142200000" : "88147000000",
+              amountInFormatted: isUsdc ? "5142.20" : "88.147",
+              amountInUsd: "5142.20",
+              amountOut: String(body.amount),
+              amountOutFormatted: "5089.25",
+              timeEstimate: 27,
+              deadline: body.deadline,
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      if (s.includes("/v0/status")) {
+        return new Response(
+          JSON.stringify({
+            status: "SUCCESS",
+            swapDetails: {
+              originChainTxHashes: [{ hash: "5VNjCFPxoyuUyYkJF47ZDBNYSnNL9bma" }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const predictedForwarder = "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
+    const solQuote = await fetchNearIntentsDepositQuote({
+      dry: false,
+      inputAsset: "SOL",
+      chain: "ethereum",
+      targetUsdcAmount: 5_089_250_000n,
+      predictedForwarder,
+      refundSolAddress: ephA.ephemeralRefundSolAddress,
+      fetchImpl: mockFetch,
+    });
+    expect(solQuote.depositAddress).toBe("Vd7p3cUSQcNgZTFdifJNWejL7XbJTjPpnrXMTQXQN4P");
+    expect(solQuote.amountOutUsdc).toBe(5_089_250_000n);
+    expect(seenBodies[0].swapType).toBe("EXACT_OUTPUT");
+    expect(seenBodies[0].originAsset).toBe(NEAR_INTENTS_ASSET_IDS.sol);
+    expect(seenBodies[0].destinationAsset).toBe(NEAR_INTENTS_ASSET_IDS.ethUsdc);
+    expect(seenBodies[0].recipient).toBe(predictedForwarder);
+    expect(V2_DEPOSIT_QUOTE_VALIDITY_SECS).toBe(3600);
+
+    const usdcQuote = await fetchNearIntentsDepositQuote({
+      dry: false,
+      inputAsset: "USDC",
+      chain: "arbitrum",
+      targetUsdcAmount: 25_750_000n,
+      predictedForwarder,
+      refundSolAddress: ephA.ephemeralRefundSolAddress,
+      fetchImpl: mockFetch,
+    });
+    expect(usdcQuote.amountInFormatted).toBe("5142.20");
+    expect(seenBodies[1].originAsset).toBe(NEAR_INTENTS_ASSET_IDS.solUsdc);
+    expect(seenBodies[1].destinationAsset).toBe(NEAR_INTENTS_ASSET_IDS.arbUsdc);
+
+    const st = await pollNearIntentsDepositStatus(solQuote.depositAddress, mockFetch);
+    expect(st.status).toBe("SUCCESS");
+    expect(st.originTxHash).toBe("5VNjCFPxoyuUyYkJF47ZDBNYSnNL9bma");
   });
 });

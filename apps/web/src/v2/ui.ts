@@ -1,11 +1,14 @@
-// Neat v2 4-Field 1-Click Consumer UI Controller (zero innerHTML, 100% safe DOM APIs).
+// Neat v2 1-Click Consumer UI Controller (Deposit-Address-First · 0 TVL · Optional Wallet Connect).
+// Zero innerHTML — 100% safe DOM / SVG APIs.
 //
 // Preserves all existing v1 Self-Hosted ZK, Native Monero, Swap, P2P OTC, and Vault panels
-// behind the rail selector while making 1-Click (v2) the clean default consumer experience.
+// behind the rail selector while making Deposit-Address-First v2 the default consumer experience.
 
 import { hexlify, keccak256, toUtf8Bytes } from "ethers";
+import qrcode from "qrcode-generator";
 import { parseUnits, SOL_DECIMALS } from "../amounts";
 import { base58Encode } from "../base58";
+import { validateAssetAddress } from "../thor-assets";
 import {
   getSolanaWalletState,
   signAndSend,
@@ -18,6 +21,7 @@ import {
   V2_PRIVACY_PRESETS,
   V2_REFUND_DELAY_SECS,
   ZERO_MAYAN_REFERRER,
+  getStandardizedTierSizing,
   getV2Config,
   samplePrivacyTimings,
   type V2PrivacyLevel,
@@ -28,6 +32,7 @@ import {
   formatComplianceReceiptSummary,
   screenIngressWalletA,
   validateDistinctRecipient,
+  type EphemeralRecoveryExport,
   type V2TransferRecord,
 } from "./compliance";
 import {
@@ -40,13 +45,21 @@ import {
   type TrackBExitParams,
   type TrackBShieldParams,
 } from "./crypto";
-import { requestV2TransferKeysFromSolanaWallet } from "./keys";
+import {
+  generateEphemeralV2TransferKeys,
+  requestV2TransferKeysFromSolanaWallet,
+  type DerivedV2TransferKeys,
+} from "./keys";
 import { solveHashcashPowAsync } from "./pow";
 import {
+  V2_DEPOSIT_QUOTE_VALIDITY_SECS,
   discoverRoflEnclaveMetadata,
+  fetchNearIntentsDepositQuote,
+  fetchNearIntentsSolUsdPrice,
   fetchV2AllInQuote,
   loadV2Transfers,
   nextV2TransferIndex,
+  pollNearIntentsDepositStatus,
   pollSapphireJobStatus,
   queryPredictedShieldForwarder,
   queryRailgunTreeNumber,
@@ -54,9 +67,12 @@ import {
   upsertV2Transfer,
   type RoflEnclaveMetadata,
   type V2AllInQuote,
+  type V2InputAsset,
 } from "./rofl";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const USDC_DECIMALS = 6;
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 export interface V2UiDeps {
   getSolWallet: () => { wallet: StdWallet | null; account: StdAccount | null };
@@ -80,6 +96,8 @@ function fmtShortHex(hex: string, head = 10, tail = 6): string {
 
 function statusPillLabel(st: V2TransferRecord["status"]): string {
   switch (st) {
+    case "awaiting_deposit":
+      return "Waiting for deposit";
     case "queued":
       return "Queued on Sapphire";
     case "shielded":
@@ -92,6 +110,8 @@ function statusPillLabel(st: V2TransferRecord["status"]): string {
       return "Delivered to Wallet B";
     case "aborted_to_origin":
       return "Aborted to Origin (PPOI)";
+    case "refunded":
+      return "Deposit Refunded";
   }
 }
 
@@ -108,20 +128,78 @@ function makeInfoRow(label: string, value: string): HTMLDivElement {
   return r;
 }
 
+function renderSafeQrSvg(container: HTMLElement, text: string): void {
+  container.replaceChildren();
+  if (!text) return;
+  const qr = qrcode(0, "M");
+  qr.addData(text);
+  qr.make();
+  const count = qr.getModuleCount();
+  const pad = 2;
+  const size = count + pad * 2;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Deposit address QR");
+
+  const bg = document.createElementNS(SVG_NS, "rect");
+  bg.setAttribute("width", String(size));
+  bg.setAttribute("height", String(size));
+  bg.setAttribute("fill", "#ffffff");
+  svg.appendChild(bg);
+
+  let d = "";
+  for (let row = 0; row < count; row++) {
+    for (let col = 0; col < count; col++) {
+      if (qr.isDark(row, col)) {
+        d += `M${col + pad},${row + pad}h1v1h-1z`;
+      }
+    }
+  }
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#0b0d12");
+  svg.appendChild(path);
+  container.appendChild(svg);
+}
+
+async function copyTextWithFeedback(btn: HTMLButtonElement | null, text: string): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (btn) {
+      const prev = btn.textContent || "Copy";
+      btn.textContent = "Copied";
+      window.setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
+    }
+  } catch {
+    // Clipboard unavailable in restricted context
+  }
+}
+
 export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   const cfg = getV2Config();
   let activeRail: "v2" | "zk" | "monero" = "v2";
   let privacyLevel: V2PrivacyLevel = "standard";
+  let inputAsset: V2InputAsset = "SOL";
   let solPubkey = "";
   let solBalance: string | undefined;
   let solBalanceErr: string | undefined;
   let lastQuote: V2AllInQuote | null = null;
+  let lastSolUsdPrice = 0;
   let cachedEnclaveMeta: RoflEnclaveMetadata | null = null;
   let quoteSeq = 0;
   let quoteTimer: number | undefined;
   let pollTimer: number | undefined;
+  let depositPollTimer: number | undefined;
+  let countdownTimer: number | undefined;
   let busy = false;
   let activeTransfer: V2TransferRecord | null = loadV2Transfers()[0] ?? null;
+  /** Strictly in-memory recovery material for active deposit-address transfer (never persisted to localStorage). */
+  let activeEphemeralRecovery: EphemeralRecoveryExport | undefined;
 
   const setStatus = (msg: string, bad = false) => {
     const el = $("v2-status");
@@ -140,18 +218,24 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   function syncSolDisplay() {
     const balEl = $("v2-balance");
     if (!balEl) return;
-    if (solBalance !== undefined) {
+    if (!solPubkey) {
+      balEl.hidden = true;
+      balEl.textContent = "";
+    } else if (solBalance !== undefined) {
+      balEl.hidden = false;
       const [w, f = ""] = solBalance.split(".");
       const trimmed = f.slice(0, 4).replace(/0+$/, "");
-      balEl.textContent = `Balance: ${trimmed ? `${w}.${trimmed}` : w} SOL`;
+      balEl.textContent = `Wallet: ${trimmed ? `${w}.${trimmed}` : w} SOL`;
       balEl.classList.remove("bad");
       balEl.title = `${solBalance} SOL`;
     } else if (solBalanceErr) {
-      balEl.textContent = "Balance: RPC error";
+      balEl.hidden = false;
+      balEl.textContent = "Wallet: RPC error";
       balEl.classList.add("bad");
       balEl.title = solBalanceErr;
     } else {
-      balEl.textContent = "Balance: —";
+      balEl.hidden = false;
+      balEl.textContent = "Wallet: connected";
       balEl.classList.remove("bad");
       balEl.title = "";
     }
@@ -163,7 +247,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (!inp) return false;
     const raw = inp.value.trim();
     if (!raw) {
-      setDestHint("Use a fresh destination Solana wallet (distinct from Wallet A).", false);
+      setDestHint("Use a fresh destination Solana wallet (never linked to your source wallet).", false);
       return false;
     }
     const check = validateDistinctRecipient(solPubkey, raw);
@@ -173,6 +257,65 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
     setDestHint("Distinct Solana recipient verified.", false);
     return true;
+  }
+
+  function setInputAsset(next: V2InputAsset, preserveNumeric = false) {
+    if (inputAsset === next && !preserveNumeric) return;
+    const prevAsset = inputAsset;
+    inputAsset = next;
+    $("v2-asset-sol")?.setAttribute("aria-pressed", String(next === "SOL"));
+    $("v2-asset-usdc")?.setAttribute("aria-pressed", String(next === "USDC"));
+    const label = $("v2-amount-label");
+    const badge = $("v2-asset-badge");
+    const inp = $<HTMLInputElement>("v2-amount");
+    if (label) label.textContent = next === "USDC" ? "Amount (USDC on Solana)" : "Amount (SOL)";
+    if (badge) badge.textContent = next === "USDC" ? "USDC" : "SOL";
+    if (inp) {
+      inp.placeholder = next === "USDC" ? "100.00" : "2.00";
+      if (!preserveNumeric && prevAsset !== next) {
+        const cur = Number(inp.value.trim());
+        const price = lastSolUsdPrice || lastQuote?.solUsdPrice || 0;
+        if (Number.isFinite(cur) && cur > 0 && price > 0) {
+          inp.value =
+            next === "USDC"
+              ? (cur * price).toFixed(2)
+              : (cur / price).toFixed(3);
+        } else {
+          inp.value = next === "USDC" ? "100" : "2";
+        }
+      }
+    }
+    void refreshQuoteNow();
+  }
+
+  async function applyQuickTierChip(tierUsd: number) {
+    const inp = $<HTMLInputElement>("v2-amount");
+    if (!inp) return;
+    const chain = tierUsd >= 500 ? "ethereum" : "arbitrum";
+    const sizing = getStandardizedTierSizing(tierUsd, chain);
+    const targetUsd = Number(sizing.standardizedLeg1TargetUsdc) / 1e6;
+    if (inputAsset === "USDC") {
+      // Add ~1% headroom so exact-out USDC deposit settles comfortably into this tier
+      inp.value = (targetUsd * 1.012).toFixed(2);
+      void refreshQuoteNow();
+      return;
+    }
+    let price = lastSolUsdPrice || lastQuote?.solUsdPrice || 0;
+    if (price <= 0) {
+      try {
+        price = await fetchNearIntentsSolUsdPrice();
+        lastSolUsdPrice = price;
+      } catch {
+        price = 0;
+      }
+    }
+    if (price > 0) {
+      // Target this exact tier with small 1.5% headroom for solver spread
+      inp.value = ((targetUsd * 1.015) / price).toFixed(4);
+    } else {
+      inp.value = String(Math.max(0.5, Number((tierUsd / 100).toFixed(2))));
+    }
+    void refreshQuoteNow();
   }
 
   function renderEnclaveDetails(meta?: RoflEnclaveMetadata | null) {
@@ -190,6 +333,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       makeInfoRow("X25519 Pubkey", meta ? fmtShortHex(meta.x25519PubkeyHex, 12, 8) : "Pending"),
       makeInfoRow("Sapphire Queue", fmtShortHex(cfg.sapphireJobQueueAddress) || "Not configured"),
       makeInfoRow("Arbitrum ExitRouter", fmtShortHex(cfg.chains.arbitrum.exitRouterAddress, 10, 8)),
+      makeInfoRow("Ethereum ExitRouter", fmtShortHex(cfg.chains.ethereum.exitRouterAddress, 10, 8)),
       makeInfoRow("Leg 2 Mayan Referrer", "0x0 (Zero Fingerprint)"),
     );
   }
@@ -218,6 +362,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       return;
     }
 
+    if (q.solUsdPrice > 0) lastSolUsdPrice = q.solUsdPrice;
     const totalPct = (q.totalEstimatedFeeBps / 100).toFixed(2);
     const targetUsd = (Number(q.selection.tierSizing.standardizedLeg1TargetUsdc) / 1e6).toFixed(2);
     const bandMinUsd = (Number(q.selection.tierSizing.bandMinPostShieldUsdc) / 1e6).toFixed(2);
@@ -229,14 +374,18 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       chainEl.textContent = `${cfg.chains[q.selection.chain].label} · Target $${targetUsd} pre-shield`;
     }
     if (feeEl) {
-      const calSol = (Number(q.calibratedSolLamports) / 1e9).toFixed(4);
-      feeEl.textContent = `Send ${calSol} SOL → Est. ~${q.estimatedNetSolOut.toFixed(4)} SOL delivered · All-in ~${totalPct}% (${V2_PRIVACY_PRESETS[privacyLevel].label})`;
+      const sendDisplay =
+        q.inputAsset === "USDC"
+          ? `${Number(q.depositAmountFormatted).toFixed(2)} USDC`
+          : `${Number(q.depositAmountFormatted).toFixed(4)} SOL`;
+      feeEl.textContent = `Deposit ${sendDisplay} → Est. ~${q.estimatedNetSolOut.toFixed(4)} SOL delivered · All-in ~${totalPct}% (${V2_PRIVACY_PRESETS[privacyLevel].label})`;
     }
     if (detailEl) {
       detailEl.append(
         makeInfoRow("Leg 1 Bridge", q.leg1BridgeLabel),
+        makeInfoRow("Quote Window", `${Math.round(V2_DEPOSIT_QUOTE_VALIDITY_SECS / 60)} min (one-time address)`),
         makeInfoRow("Standardized Pre-Shield Target", `$${targetUsd} USDC (band $${bandMinUsd}–$${bandMaxUsd})`),
-        makeInfoRow("Leg 1 Neat Fee (transparent)", `${(q.leg1FeeBps / 100).toFixed(2)}% (${q.leg1FeeBps} bps)`),
+        makeInfoRow("Leg 1 Neat Fee", `${(q.leg1FeeBps / 100).toFixed(2)}% (${q.leg1FeeBps} bps)`),
         makeInfoRow("Railgun Shield + Unshield", `${(q.railgunFeeBps / 100).toFixed(2)}% (0.25% × 2)`),
         makeInfoRow("Mayan SWIFT V2 Exit", `~${(q.mayanSpreadBps / 100).toFixed(2)}% · Referrer 0x0`),
         makeInfoRow(
@@ -247,6 +396,26 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
+  function updateDepositCountdown() {
+    const el = $("v2-deposit-countdown");
+    if (!el || !activeTransfer?.depositDeadlineUnix) return;
+    if (activeTransfer.status !== "awaiting_deposit") {
+      el.textContent = "Deposit received";
+      el.classList.remove("bad");
+      return;
+    }
+    const rem = activeTransfer.depositDeadlineUnix - Math.floor(Date.now() / 1000);
+    if (rem <= 0) {
+      el.textContent = "Quote expired — generate new address";
+      el.classList.add("bad");
+      return;
+    }
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    el.textContent = `Valid ${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    el.classList.remove("bad");
+  }
+
   function renderConfirmationCard() {
     const card = $("v2-confirm-card");
     if (!card) return;
@@ -255,18 +424,95 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       return;
     }
     card.hidden = false;
+    const isDepositMode = activeTransfer.fundingMode === "deposit_address" && Boolean(activeTransfer.depositAddress);
+    const titleEl = $("v2-confirm-title");
+    if (titleEl) {
+      titleEl.textContent =
+        isDepositMode && activeTransfer.status === "awaiting_deposit"
+          ? "Send to your one-time Solana deposit address"
+          : "Transfer queued — safe to close this tab";
+    }
     $("v2-confirm-status-pill").textContent = statusPillLabel(activeTransfer.status);
     $("v2-confirm-job-id").textContent = fmtShortHex(activeTransfer.jobId, 14, 10);
     $("v2-confirm-meta").textContent =
-      `$${activeTransfer.trancheUsd} ${cfg.chains[activeTransfer.chain].label} → ${fmtShortHex(activeTransfer.walletB, 6, 6)} · ${V2_PRIVACY_PRESETS[activeTransfer.privacyLevel].label}`;
+      `$${activeTransfer.trancheUsd.toLocaleString()} ${cfg.chains[activeTransfer.chain].label} → ${fmtShortHex(activeTransfer.walletB, 6, 6)} · ${V2_PRIVACY_PRESETS[activeTransfer.privacyLevel].label}`;
+
+    const depositBox = $("v2-deposit-box");
+    if (depositBox) {
+      depositBox.hidden = !isDepositMode;
+      if (isDepositMode && activeTransfer.depositAddress) {
+        const assetLabel = activeTransfer.inputAsset === "USDC" ? "USDC (Solana SPL)" : "SOL";
+        const amtText = `${activeTransfer.depositAmountFormatted || activeTransfer.solAmountIn} ${assetLabel}`;
+        $("v2-deposit-amount-val").textContent = amtText;
+        $("v2-deposit-addr-val").textContent = activeTransfer.depositAddress;
+        const qrEl = $("v2-deposit-qr");
+        if (qrEl && qrEl.dataset.qrAddr !== activeTransfer.depositAddress) {
+          renderSafeQrSvg(qrEl, activeTransfer.depositAddress);
+          qrEl.dataset.qrAddr = activeTransfer.depositAddress;
+        }
+        updateDepositCountdown();
+      }
+    }
+
     const summaryPre = $("v2-receipt-pre");
     if (summaryPre && !summaryPre.hidden) {
       summaryPre.textContent = formatComplianceReceiptSummary(buildComplianceReceipt(activeTransfer));
     }
   }
 
+  async function pollActiveDepositStatus() {
+    if (
+      !activeTransfer ||
+      activeTransfer.fundingMode !== "deposit_address" ||
+      !activeTransfer.depositAddress ||
+      activeTransfer.status !== "awaiting_deposit"
+    ) {
+      return;
+    }
+    try {
+      const st = await pollNearIntentsDepositStatus(activeTransfer.depositAddress);
+      let nextStatus: V2TransferRecord["status"] = activeTransfer.status;
+      if (st.status === "SUCCESS") {
+        nextStatus = "queued";
+      } else if (st.status === "REFUNDED" || st.status === "FAILED") {
+        nextStatus = "refunded";
+      } else if (st.status === "PROCESSING" || st.status === "KNOWN_DEPOSIT_TX") {
+        setStatus("Deposit detected on Solana — settling Native USDC to ShieldForwarder (~25s)…");
+      }
+      if (
+        nextStatus !== activeTransfer.status ||
+        (st.originTxHash && st.originTxHash !== activeTransfer.leg1TxSignature)
+      ) {
+        activeTransfer = {
+          ...activeTransfer,
+          status: nextStatus,
+          depositStatus: st.status,
+          leg1TxSignature: st.originTxHash || activeTransfer.leg1TxSignature,
+        };
+        upsertV2Transfer(activeTransfer);
+        renderConfirmationCard();
+        if (nextStatus === "queued") {
+          setStatus("Deposit settled to ShieldForwarder — safe to close this tab.");
+        } else if (nextStatus === "refunded") {
+          setStatus("Deposit expired or refunded to your refund Solana address.", true);
+        }
+      }
+    } catch {
+      // Transient status poll error — retry next tick
+    }
+  }
+
   async function pollActiveTransferStatus() {
-    if (!activeTransfer || activeTransfer.status === "delivered" || activeTransfer.status === "aborted_to_origin") {
+    if (
+      !activeTransfer ||
+      activeTransfer.status === "delivered" ||
+      activeTransfer.status === "aborted_to_origin" ||
+      activeTransfer.status === "refunded"
+    ) {
+      return;
+    }
+    if (activeTransfer.status === "awaiting_deposit") {
+      await pollActiveDepositStatus();
       return;
     }
     if (!cfg.sapphireJobQueueAddress) return;
@@ -294,21 +540,30 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
+  function parseInputBaseUnits(): { baseUnits: bigint; rawText: string } | null {
+    const rawText = $<HTMLInputElement>("v2-amount")?.value.trim() ?? "";
+    if (!rawText) return null;
+    try {
+      const decimals = inputAsset === "USDC" ? USDC_DECIMALS : SOL_DECIMALS;
+      const baseUnits = parseUnits(rawText, decimals);
+      if (baseUnits <= 0n) return null;
+      return { baseUnits, rawText };
+    } catch {
+      return null;
+    }
+  }
+
   async function refreshQuoteNow() {
     if (activeRail !== "v2") return;
-    const raw = $<HTMLInputElement>("v2-amount")?.value.trim() ?? "";
-    if (!raw) {
+    const parsed = parseInputBaseUnits();
+    if (!parsed) {
       lastQuote = null;
-      renderQuotePreview(null, "Enter a SOL amount (min ~$26 USDC).");
-      return;
-    }
-    let lamports: bigint;
-    try {
-      lamports = parseUnits(raw, SOL_DECIMALS);
-      if (lamports <= 0n) throw new Error();
-    } catch {
-      lastQuote = null;
-      renderQuotePreview(null, "Enter a valid positive SOL amount.");
+      renderQuotePreview(
+        null,
+        inputAsset === "USDC"
+          ? "Enter a USDC amount (min ~$26 USDC)."
+          : "Enter a SOL amount (min ~$26 USDC).",
+      );
       return;
     }
 
@@ -316,7 +571,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     renderQuotePreview(null);
     try {
       const q = await fetchV2AllInQuote({
-        solLamports: lamports,
+        solLamports: parsed.baseUnits,
+        inputAsset,
         cfg,
         walletA: solPubkey || undefined,
       });
@@ -343,30 +599,346 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     return meta;
   }
 
-  async function handleSendPrivately() {
+  /** Shared helper: builds, seals, solves PoW, and submits the enclave job to Sapphire ROFL. */
+  async function registerEnclaveJob(params: {
+    keys: DerivedV2TransferKeys;
+    quote: V2AllInQuote;
+    enclave: RoflEnclaveMetadata;
+    walletB: string;
+    predictedForwarder: string;
+    liveTreeNumber: number;
+    shieldParams: TrackBShieldParams;
+    nowUnix: number;
+    timings: { targetDwellUnix: number; exitJitterSecs: number };
+  }): Promise<{ jobIdHex: string }> {
+    const chainCfg = cfg.chains[params.quote.selection.chain];
+    const jobIdBytes = new Uint8Array(32);
+    crypto.getRandomValues(jobIdBytes);
+    const jobIdHex = hexlify(jobIdBytes);
+    const authNonceHex = keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex}`));
+    const intentSaltHex = keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex}`));
+
+    const exitParams: TrackBExitParams = {
+      destSolanaWallet: solanaPubkeyToBytes32Hex(params.walletB),
+      exitRecoveryEoa: params.keys.exitRecoveryEoa.address,
+      maxSlippageBps: 300,
+      notBefore: params.timings.targetDwellUnix,
+      auctionDuration: 300,
+      maxKeeperTipUsdc: params.quote.selection.keeperTipUsdc,
+      gasDropSol: 0n,
+      salt: intentSaltHex,
+    };
+
+    const authValidBefore = params.timings.targetDwellUnix + 86_400;
+    const eip3009 = signUsdcTransferWithAuthorization({
+      exitEoaWallet: params.keys.exitEoa,
+      chainId: chainCfg.chainId,
+      usdcAddress: chainCfg.usdcAddress,
+      toRouterAddress: chainCfg.exitRouterAddress,
+      valueUsdc: params.quote.selection.trancheUsdc,
+      validAfter: 0,
+      validBefore: authValidBefore,
+      nonceHex: authNonceHex,
+      domainName: chainCfg.usdcDomainName,
+      domainVersion: chainCfg.usdcDomainVersion,
+    });
+    const exitIntent = signExitIntent(
+      params.keys.exitEoa,
+      chainCfg.chainId,
+      chainCfg.exitRouterAddress,
+      params.quote.selection.trancheUsdc,
+      exitParams,
+    );
+
+    const minOutLamports = Math.max(
+      1,
+      Math.floor(params.quote.estimatedNetSolOut * 0.97 * 1e9),
+    );
+
+    const payload: RoflJobPayloadWire = {
+      job_id: jobIdHex,
+      chain_id: chainCfg.chainId,
+      token: chainCfg.usdcAddress,
+      tree_number: params.liveTreeNumber,
+      scan_window_start: 0,
+      scan_window_end: 65_535,
+      created_at_unix: params.nowUnix,
+      target_dwell_unix: params.timings.targetDwellUnix,
+      exit_jitter_secs: params.timings.exitJitterSecs,
+      tranche_usdc: Number(params.quote.selection.trancheUsdc),
+      exit_eoa: params.keys.exitEoa.address,
+      unshield_to_origin_addr: params.keys.unshieldToOriginEoa.address,
+      spending_key_scalar_dec: params.keys.spendingKeyScalarDec,
+      public_key_x_dec: params.keys.publicKeyXDec,
+      public_key_y_dec: params.keys.publicKeyYDec,
+      nullifying_key_dec: params.keys.nullifyingKeyDec,
+      npk_dec: params.keys.npkDec,
+      random_in_dec: params.keys.randomInDec,
+      random_change_dec: params.keys.randomChangeDec,
+      eip3009_auth: {
+        from: params.keys.exitEoa.address,
+        to: chainCfg.exitRouterAddress,
+        value: Number(params.quote.selection.trancheUsdc),
+        valid_after: eip3009.validAfter,
+        valid_before: eip3009.validBefore,
+        nonce: eip3009.nonce,
+        v: eip3009.v,
+        r: eip3009.r,
+        s: eip3009.s,
+      },
+      exit_intent_sig: exitIntent.signatureHex,
+      exit_params: {
+        wallet_b_solana: params.walletB,
+        min_out_lamports: minOutLamports,
+        keeper_tip_usdc: Number(params.quote.selection.keeperTipUsdc),
+        deadline_unix: params.timings.targetDwellUnix + 3600,
+        mayan_referrer: ZERO_MAYAN_REFERRER,
+        exit_router_contract: chainCfg.exitRouterAddress,
+      },
+      shield_forwarder: {
+        factory_addr: chainCfg.shieldFactoryAddress,
+        predicted_forwarder: params.predictedForwarder,
+        npk: params.shieldParams.npk,
+        encrypted_bundle: params.shieldParams.encryptedBundle,
+        shield_key: params.shieldParams.shieldKey,
+        recovery_addr: params.shieldParams.recoveryAddr,
+        refund_after: params.shieldParams.refundAfter,
+        max_keeper_tip_usdc: Number(params.shieldParams.maxKeeperTipUsdc),
+      },
+      track_b_exit: {
+        dest_solana_wallet: exitParams.destSolanaWallet,
+        exit_recovery_eoa: exitParams.exitRecoveryEoa,
+        max_slippage_bps: exitParams.maxSlippageBps,
+        not_before: exitParams.notBefore,
+        auction_duration: exitParams.auctionDuration,
+        max_keeper_tip_usdc: Number(exitParams.maxKeeperTipUsdc),
+        gas_drop_sol: Number(exitParams.gasDropSol),
+        salt: exitParams.salt,
+      },
+    };
+
+    setStatus("Sealing encrypted enclave job & solving anti-spam PoW…");
+    const sealedBytes = sealRoflJobPayload(params.enclave.x25519PubkeyHex, jobIdHex, payload);
+    const pow = await solveHashcashPowAsync(
+      jobIdBytes,
+      params.timings.targetDwellUnix,
+      sealedBytes,
+      params.enclave.powDifficultyBits,
+    );
+
+    setStatus("Registering encrypted job with attested Oasis ROFL enclave…");
+    await submitSealedJobToRoflRelay({
+      relayUrls: cfg.roflRelayUrls,
+      jobIdHex,
+      notBefore: params.timings.targetDwellUnix,
+      sealedBytes,
+      powNonce: pow.nonce,
+    });
+    return { jobIdHex };
+  }
+
+  function setActionButtonsDisabled(disabled: boolean) {
+    const depBtn = $<HTMLButtonElement>("v2-deposit-btn");
+    const wcBtn = $<HTMLButtonElement>("v2-send-btn");
+    if (depBtn) depBtn.disabled = disabled;
+    if (wcBtn) wcBtn.disabled = disabled;
+  }
+
+  /** Primary zero-wallet-connect, zero-TVL flow: generates a one-time Solana deposit address. */
+  async function handleGenerateDepositAddress() {
     if (busy) return;
     setStatus("");
 
-    // 1. Connect Solana Wallet A interactively if disconnected
-    const storeState = getSolanaWalletState();
-    let wallet: StdWallet | null = storeState.wallet ?? deps.getSolWallet().wallet;
-    let account: StdAccount | null = storeState.account ?? deps.getSolWallet().account;
-    if (!wallet || !account) {
-      setStatus("Requesting Solana wallet connection…");
-      const connected = await deps.ensureSolConnected();
-      const refreshed = getSolanaWalletState();
-      wallet = connected?.wallet ?? refreshed.wallet ?? deps.getSolWallet().wallet;
-      account = connected?.account ?? refreshed.account ?? deps.getSolWallet().account;
-      if (!wallet || !account) {
+    const recipientCheck = validateDistinctRecipient(solPubkey, $<HTMLInputElement>("v2-dest").value);
+    if (!recipientCheck.ok) {
+      setDestHint(recipientCheck.message, true);
+      setStatus(recipientCheck.message, true);
+      return;
+    }
+
+    const parsed = parseInputBaseUnits();
+    if (!parsed) {
+      setStatus(`Enter a valid positive ${inputAsset} amount.`, true);
+      return;
+    }
+
+    // Validate optional Refund SOL address (if supplied, must be valid & strictly !== Recipient)
+    const refundInput = $<HTMLInputElement>("v2-refund-sol")?.value.trim() ?? "";
+    if (refundInput) {
+      const refErr = validateAssetAddress("SOL", refundInput);
+      if (refErr) {
+        setStatus(`Invalid optional Refund Solana address: ${refErr}`, true);
+        return;
+      }
+      if (refundInput === recipientCheck.walletB) {
         setStatus(
-          refreshed.lastError || "Connect Phantom or Solflare to start your private transfer.",
+          "Refund Solana address must differ from Recipient (Wallet B) to prevent off-chain linkability.",
           true,
         );
         return;
       }
     }
 
-    // 2. Validate Wallet B !== Wallet A & amount
+    busy = true;
+    setActionButtonsDisabled(true);
+
+    try {
+      setStatus(`Fetching live ${inputAsset} → Native USDC exact-out quote…`);
+      const previewQuote = await fetchV2AllInQuote({
+        solLamports: parsed.baseUnits,
+        inputAsset,
+        cfg,
+      });
+      lastQuote = previewQuote;
+      renderQuotePreview(previewQuote);
+
+      const chainCfg = cfg.chains[previewQuote.selection.chain];
+      if (!chainCfg.exitRouterAddress || !chainCfg.shieldFactoryAddress) {
+        throw new Error(`Contracts are not configured for ${chainCfg.label}.`);
+      }
+      if (!cfg.roflRelayUrls.length) {
+        throw new Error("ROFL relay URL is not configured.");
+      }
+
+      setStatus("Verifying attested Oasis ROFL enclave public key…");
+      const enclave = await ensureEnclaveDiscovery();
+
+      setStatus("Generating isolated ephemeral keys in RAM (0 TVL, no wallet popup)…");
+      const transferIndex = nextV2TransferIndex();
+      const ephemeral = await generateEphemeralV2TransferKeys(transferIndex);
+      const effectiveRefundSol = refundInput || ephemeral.ephemeralRefundSolAddress;
+
+      const nowUnix = Math.floor(Date.now() / 1000);
+      const timings = samplePrivacyTimings(privacyLevel, nowUnix);
+      const refundAfter = nowUnix + V2_REFUND_DELAY_SECS;
+
+      const shieldParams: TrackBShieldParams = {
+        npk: ephemeral.keys.npkHex,
+        encryptedBundle: ephemeral.keys.shieldEncryptedBundle,
+        shieldKey: ephemeral.keys.shieldKeyHex,
+        recoveryAddr: ephemeral.keys.unshieldToOriginEoa.address,
+        refundAfter,
+        maxKeeperTipUsdc: previewQuote.selection.keeperTipUsdc,
+      };
+      setStatus(`Computing counterfactual ${chainCfg.label} ShieldForwarder address…`);
+      const [predictedForwarder, liveTreeNumber] = await Promise.all([
+        queryPredictedShieldForwarder(chainCfg, shieldParams),
+        queryRailgunTreeNumber(chainCfg),
+      ]);
+
+      // Register sealed job with Oasis ROFL BEFORE generating deposit address so enclave is watching immediately
+      const { jobIdHex } = await registerEnclaveJob({
+        keys: ephemeral.keys,
+        quote: previewQuote,
+        enclave,
+        walletB: recipientCheck.walletB,
+        predictedForwarder,
+        liveTreeNumber,
+        shieldParams,
+        nowUnix,
+        timings,
+      });
+
+      // Mint unique one-time Solana deposit address targeting `predictedForwarder` for bit-exact tier target
+      setStatus("Generating one-time Solana deposit address (valid 60 minutes)…");
+      const depositQuote = await fetchNearIntentsDepositQuote({
+        dry: false,
+        inputAsset,
+        chain: chainCfg.key,
+        targetUsdcAmount: previewQuote.selection.tierSizing.standardizedLeg1TargetUsdc,
+        predictedForwarder,
+        refundSolAddress: effectiveRefundSol,
+        validitySecs: V2_DEPOSIT_QUOTE_VALIDITY_SECS,
+      });
+
+      // Keep recovery private keys strictly in RAM (only exported if user downloads receipt JSON)
+      activeEphemeralRecovery = {
+        ephemeral_seed_hex: ephemeral.ephemeralSeedHex,
+        origin_recovery_eoa_address: ephemeral.keys.unshieldToOriginEoa.address,
+        origin_recovery_eoa_private_key: ephemeral.keys.unshieldToOriginEoa.privateKey,
+        exit_recovery_eoa_address: ephemeral.keys.exitRecoveryEoa.address,
+        exit_recovery_eoa_private_key: ephemeral.keys.exitRecoveryEoa.privateKey,
+        solana_refund_address: effectiveRefundSol,
+        ...(refundInput ? {} : { ephemeral_solana_refund_secret_base58: ephemeral.ephemeralRefundSolSecretBase58 }),
+      };
+
+      const rec: V2TransferRecord = {
+        jobId: jobIdHex,
+        transferIndex,
+        chain: chainCfg.key,
+        chainId: chainCfg.chainId,
+        trancheUsd: previewQuote.selection.trancheUsd,
+        trancheUsdc: previewQuote.selection.trancheUsdc.toString(),
+        solAmountIn: depositQuote.amountInFormatted,
+        inputAsset,
+        fundingMode: "deposit_address",
+        depositAddress: depositQuote.depositAddress,
+        depositAmountFormatted: depositQuote.amountInFormatted,
+        depositDeadlineUnix: depositQuote.deadlineUnix,
+        depositStatus: "PENDING_DEPOSIT",
+        walletA: refundInput ? `refund:${refundInput}` : "one-time-deposit-address",
+        walletB: recipientCheck.walletB,
+        privacyLevel,
+        createdAtUnix: nowUnix,
+        targetDwellUnix: timings.targetDwellUnix,
+        exitJitterSecs: timings.exitJitterSecs,
+        refundAfter,
+        predictedForwarder,
+        shieldFactoryAddress: chainCfg.shieldFactoryAddress,
+        exitRouterAddress: chainCfg.exitRouterAddress,
+        exitEoaAddress: ephemeral.keys.exitEoa.address,
+        exitRecoveryEoaAddress: ephemeral.keys.exitRecoveryEoa.address,
+        unshieldToOriginAddress: ephemeral.keys.unshieldToOriginEoa.address,
+        roflAppId: enclave.roflAppId,
+        enclaveX25519Pubkey: enclave.x25519PubkeyHex,
+        sapphireQueueAddress: cfg.sapphireJobQueueAddress,
+        leg1BridgeLabel: `NEAR Intents 1Click (Exact-Out · ${chainCfg.label})`,
+        leg1TxSignature: "",
+        status: "awaiting_deposit",
+        shieldParams: {
+          npk: shieldParams.npk,
+          encryptedBundle: shieldParams.encryptedBundle,
+          shieldKey: shieldParams.shieldKey,
+          recoveryAddr: shieldParams.recoveryAddr,
+          refundAfter: shieldParams.refundAfter,
+          maxKeeperTipUsdc: shieldParams.maxKeeperTipUsdc.toString(),
+        },
+      };
+      activeTransfer = rec;
+      upsertV2Transfer(rec);
+      renderConfirmationCard();
+      setStatus("One-time deposit address ready — send exact amount within 60 minutes (save your recovery receipt).");
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      busy = false;
+      setActionButtonsDisabled(false);
+    }
+  }
+
+  /** Optional secondary flow: Pay directly with connected Solana wallet (1-sig deterministic keys). */
+  async function handleSendWithWalletConnect() {
+    if (busy) return;
+    setStatus("");
+
+    const storeState = getSolanaWalletState();
+    let wallet: StdWallet | null = storeState.wallet ?? deps.getSolWallet().wallet;
+    let account: StdAccount | null = storeState.account ?? deps.getSolWallet().account;
+    if (!wallet || !account) {
+      setStatus("Select a Solana wallet to connect…");
+      const connected = await deps.ensureSolConnected();
+      const refreshed = getSolanaWalletState();
+      wallet = connected?.wallet ?? refreshed.wallet ?? deps.getSolWallet().wallet;
+      account = connected?.account ?? refreshed.account ?? deps.getSolWallet().account;
+      if (!wallet || !account) {
+        setStatus(
+          refreshed.lastError || "Connect a Solana wallet or use Get Deposit Address above.",
+          true,
+        );
+        return;
+      }
+    }
+
     const recipientCheck = validateDistinctRecipient(account.address, $<HTMLInputElement>("v2-dest").value);
     if (!recipientCheck.ok) {
       setDestHint(recipientCheck.message, true);
@@ -374,21 +946,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       return;
     }
 
-    let lamports: bigint;
-    try {
-      lamports = parseUnits($<HTMLInputElement>("v2-amount").value.trim(), SOL_DECIMALS);
-      if (lamports <= 0n) throw new Error();
-    } catch {
-      setStatus("Enter a valid positive SOL amount.", true);
+    const parsed = parseInputBaseUnits();
+    if (!parsed) {
+      setStatus(`Enter a valid positive ${inputAsset} amount.`, true);
       return;
     }
 
     busy = true;
-    const sendBtn = $<HTMLButtonElement>("v2-send-btn");
-    sendBtn.disabled = true;
+    setActionButtonsDisabled(true);
 
     try {
-      // 3. Gate 1: Dual-Gate Pre-Ingress Screening (Wallet A ONLY, fail-closed)
       setStatus("Running pre-ingress compliance check on Wallet A…");
       const screening = await screenIngressWalletA(account.address, {
         complianceApiUrl: cfg.complianceApiUrl,
@@ -398,10 +965,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         throw new Error(screening.reason || "Transfer blocked by pre-ingress compliance check.");
       }
 
-      // 4. Refresh quote & verify chain/factory/relay configuration
       setStatus("Fetching live Native USDC tranche quote…");
       const initialQuote = await fetchV2AllInQuote({
-        solLamports: lamports,
+        solLamports: parsed.baseUnits,
+        inputAsset,
         cfg,
         walletA: account.address,
       });
@@ -409,32 +976,24 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       renderQuotePreview(initialQuote);
 
       const chainCfg = cfg.chains[initialQuote.selection.chain];
-      if (!chainCfg.exitRouterAddress) {
-        throw new Error(`NeatExitRouter is not yet configured for ${chainCfg.label}.`);
-      }
-      if (!chainCfg.shieldFactoryAddress) {
-        throw new Error(
-          `ShieldForwarderFactory is not configured for ${chainCfg.label} (set VITE_${chainCfg.key === "arbitrum" ? "ARB" : "ETH"}_SHIELD_FACTORY).`,
-        );
+      if (!chainCfg.exitRouterAddress || !chainCfg.shieldFactoryAddress) {
+        throw new Error(`Contracts are not configured for ${chainCfg.label}.`);
       }
       if (!cfg.roflRelayUrls.length) {
-        throw new Error("ROFL relay URL is not configured (set VITE_ROFL_RELAY_URLS or VITE_ROFL_RELAY_URL).");
+        throw new Error("ROFL relay URL is not configured.");
       }
 
-      // 5. Discover attested enclave X25519 pubkey from Oasis Sapphire
       setStatus("Verifying attested Oasis ROFL enclave public key…");
       const enclave = await ensureEnclaveDiscovery();
 
-      // 6. Deterministic single-signature key derivation (1 Phantom signMessage, zero seed wall!)
       const transferIndex = nextV2TransferIndex();
-      setStatus("Approve 1 signature in Phantom to derive isolated private transfer keys…");
+      setStatus(`Approve 1 signature in ${wallet.name || "your wallet"} to derive isolated private transfer keys…`);
       const keys = await requestV2TransferKeysFromSolanaWallet(wallet, account, transferIndex);
 
       const nowUnix = Math.floor(Date.now() / 1000);
       const timings = samplePrivacyTimings(privacyLevel, nowUnix);
       const refundAfter = nowUnix + V2_REFUND_DELAY_SECS;
 
-      // 7. Compute counterfactual CREATE2 ShieldForwarder address on target chain
       const shieldParams: TrackBShieldParams = {
         npk: keys.npkHex,
         encryptedBundle: keys.shieldEncryptedBundle,
@@ -449,146 +1008,31 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         queryRailgunTreeNumber(chainCfg),
       ]);
 
-      // 8. Re-quote Leg 1 SOL -> Native USDC explicitly targeting `predictedForwarder` (auto-calibrates to tier target)
-      setStatus("Locking standardized Leg 1 SOL → Native USDC bridge route…");
+      setStatus(`Locking standardized Leg 1 ${inputAsset} → Native USDC bridge route…`);
       const liveQuote = await fetchV2AllInQuote({
-        solLamports: lamports,
+        solLamports: parsed.baseUnits,
+        inputAsset,
         cfg,
         walletA: account.address,
         predictedForwarder,
       });
       if (!liveQuote.leg1SolanaTxBytes) {
-        throw new Error("Leg 1 bridge did not return a signable Solana transaction — retry shortly.");
+        throw new Error("Leg 1 bridge did not return a signable Solana transaction — try Get Deposit Address instead.");
       }
 
-      // 9. Pre-sign Native USDC EIP-3009 + NeatExitRouter EIP-712 ExitIntent (`referrer = 0x0`)
-      const jobIdBytes = new Uint8Array(32);
-      crypto.getRandomValues(jobIdBytes);
-      const jobIdHex = hexlify(jobIdBytes);
-      const authNonceHex = keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex}`));
-      const intentSaltHex = keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex}`));
-
-      const exitParams: TrackBExitParams = {
-        destSolanaWallet: solanaPubkeyToBytes32Hex(recipientCheck.walletB),
-        exitRecoveryEoa: keys.exitRecoveryEoa.address,
-        maxSlippageBps: 300,
-        notBefore: timings.targetDwellUnix,
-        auctionDuration: 300,
-        maxKeeperTipUsdc: liveQuote.selection.keeperTipUsdc,
-        gasDropSol: 0n,
-        salt: intentSaltHex,
-      };
-
-      const authValidBefore = timings.targetDwellUnix + 86_400;
-      const eip3009 = signUsdcTransferWithAuthorization({
-        exitEoaWallet: keys.exitEoa,
-        chainId: chainCfg.chainId,
-        usdcAddress: chainCfg.usdcAddress,
-        toRouterAddress: chainCfg.exitRouterAddress,
-        valueUsdc: liveQuote.selection.trancheUsdc,
-        validAfter: 0,
-        validBefore: authValidBefore,
-        nonceHex: authNonceHex,
-        domainName: chainCfg.usdcDomainName,
-        domainVersion: chainCfg.usdcDomainVersion,
-      });
-      const exitIntent = signExitIntent(
-        keys.exitEoa,
-        chainCfg.chainId,
-        chainCfg.exitRouterAddress,
-        liveQuote.selection.trancheUsdc,
-        exitParams,
-      );
-
-      const minOutLamports = Math.max(
-        1,
-        Math.floor(liveQuote.estimatedNetSolOut * 0.97 * 1e9),
-      );
-
-      const payload: RoflJobPayloadWire = {
-        job_id: jobIdHex,
-        chain_id: chainCfg.chainId,
-        token: chainCfg.usdcAddress,
-        tree_number: liveTreeNumber,
-        scan_window_start: 0,
-        scan_window_end: 65_535,
-        created_at_unix: nowUnix,
-        target_dwell_unix: timings.targetDwellUnix,
-        exit_jitter_secs: timings.exitJitterSecs,
-        tranche_usdc: Number(liveQuote.selection.trancheUsdc),
-        exit_eoa: keys.exitEoa.address,
-        unshield_to_origin_addr: keys.unshieldToOriginEoa.address,
-        spending_key_scalar_dec: keys.spendingKeyScalarDec,
-        public_key_x_dec: keys.publicKeyXDec,
-        public_key_y_dec: keys.publicKeyYDec,
-        nullifying_key_dec: keys.nullifyingKeyDec,
-        npk_dec: keys.npkDec,
-        random_in_dec: keys.randomInDec,
-        random_change_dec: keys.randomChangeDec,
-        eip3009_auth: {
-          from: keys.exitEoa.address,
-          to: chainCfg.exitRouterAddress,
-          value: Number(liveQuote.selection.trancheUsdc),
-          valid_after: eip3009.validAfter,
-          valid_before: eip3009.validBefore,
-          nonce: eip3009.nonce,
-          v: eip3009.v,
-          r: eip3009.r,
-          s: eip3009.s,
-        },
-        exit_intent_sig: exitIntent.signatureHex,
-        exit_params: {
-          wallet_b_solana: recipientCheck.walletB,
-          min_out_lamports: minOutLamports,
-          keeper_tip_usdc: Number(liveQuote.selection.keeperTipUsdc),
-          deadline_unix: timings.targetDwellUnix + 3600,
-          mayan_referrer: ZERO_MAYAN_REFERRER,
-          exit_router_contract: chainCfg.exitRouterAddress,
-        },
-        shield_forwarder: {
-          factory_addr: chainCfg.shieldFactoryAddress,
-          predicted_forwarder: predictedForwarder,
-          npk: shieldParams.npk,
-          encrypted_bundle: shieldParams.encryptedBundle,
-          shield_key: shieldParams.shieldKey,
-          recovery_addr: shieldParams.recoveryAddr,
-          refund_after: shieldParams.refundAfter,
-          max_keeper_tip_usdc: Number(shieldParams.maxKeeperTipUsdc),
-        },
-        track_b_exit: {
-          dest_solana_wallet: exitParams.destSolanaWallet,
-          exit_recovery_eoa: exitParams.exitRecoveryEoa,
-          max_slippage_bps: exitParams.maxSlippageBps,
-          not_before: exitParams.notBefore,
-          auction_duration: exitParams.auctionDuration,
-          max_keeper_tip_usdc: Number(exitParams.maxKeeperTipUsdc),
-          gas_drop_sol: Number(exitParams.gasDropSol),
-          salt: exitParams.salt,
-        },
-      };
-
-      // 10. Client-side X25519 + HKDF-SHA256 + AES-256-GCM sealing + 20-bit Hashcash PoW
-      setStatus("Sealing encrypted enclave job & solving anti-spam PoW…");
-      const sealedBytes = sealRoflJobPayload(enclave.x25519PubkeyHex, jobIdHex, payload);
-      const pow = await solveHashcashPowAsync(
-        jobIdBytes,
-        timings.targetDwellUnix,
-        sealedBytes,
-        enclave.powDifficultyBits,
-      );
-
-      // 11. Submit to ROFL relay (with automatic multi-replica failover) & WAIT for HTTP 200/201 BEFORE prompting Solana SOL transfer!
-      setStatus("Registering encrypted job with attested Oasis ROFL enclave…");
-      await submitSealedJobToRoflRelay({
-        relayUrls: cfg.roflRelayUrls,
-        jobIdHex,
-        notBefore: timings.targetDwellUnix,
-        sealedBytes,
-        powNonce: pow.nonce,
+      const { jobIdHex } = await registerEnclaveJob({
+        keys,
+        quote: liveQuote,
+        enclave,
+        walletB: recipientCheck.walletB,
+        predictedForwarder,
+        liveTreeNumber,
+        shieldParams,
+        nowUnix,
+        timings,
       });
 
-      // 12. Single Phantom SOL transfer signature!
-      setStatus("Enclave accepted job! Approve SOL transfer in Phantom to begin…");
+      setStatus(`Enclave accepted job! Approve ${inputAsset} transfer in ${wallet.name || "your wallet"}…`);
       const leg1TxSigRaw = await signAndSend(
         wallet,
         account,
@@ -598,7 +1042,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       );
       const leg1TxSig = typeof leg1TxSigRaw === "string" ? leg1TxSigRaw : base58Encode(leg1TxSigRaw);
 
-      // 13. Persist non-secret receipt & display Close-Tab Confirmation View
+      activeEphemeralRecovery = undefined;
       const rec: V2TransferRecord = {
         jobId: jobIdHex,
         transferIndex,
@@ -606,7 +1050,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         chainId: chainCfg.chainId,
         trancheUsd: liveQuote.selection.trancheUsd,
         trancheUsdc: liveQuote.selection.trancheUsdc.toString(),
-        solAmountIn: $<HTMLInputElement>("v2-amount").value.trim(),
+        solAmountIn: parsed.rawText,
+        inputAsset,
+        fundingMode: "wallet_connect",
         walletA: account.address,
         walletB: recipientCheck.walletB,
         privacyLevel,
@@ -643,7 +1089,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       setStatus(e instanceof Error ? e.message : String(e), true);
     } finally {
       busy = false;
-      sendBtn.disabled = false;
+      setActionButtonsDisabled(false);
     }
   }
 
@@ -669,7 +1115,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
     try {
       outEl.classList.remove("bad");
-      outEl.textContent = "Approve signature in Phantom to deterministically re-derive recovery addresses…";
+      outEl.textContent = "Approve signature in your wallet to deterministically re-derive recovery addresses…";
       const keys = await requestV2TransferKeysFromSolanaWallet(wallet, account, idxRaw);
       const matching = loadV2Transfers().find((t) => t.transferIndex === idxRaw);
       let extra = "";
@@ -725,19 +1171,42 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("rail-opt-zk")?.addEventListener("click", () => setActiveRail("zk"));
   $("rail-opt-monero")?.addEventListener("click", () => setActiveRail("monero"));
 
-  // Bind 4-Field controls
+  // Bind SOL / USDC toggle & quick tier chips
+  $("v2-asset-sol")?.addEventListener("click", () => setInputAsset("SOL"));
+  $("v2-asset-usdc")?.addEventListener("click", () => setInputAsset("USDC"));
+  $("v2-tier-chips")
+    ?.querySelectorAll<HTMLButtonElement>("button[data-tier-usd]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tier = Number(btn.dataset.tierUsd || "0");
+        if (tier >= 25) void applyQuickTierChip(tier);
+      });
+    });
+
+  // Bind primary & secondary action controls
   $("v2-amount")?.addEventListener("input", scheduleQuoteRefresh);
   $("v2-dest")?.addEventListener("input", () => {
     validateRecipientInput();
   });
   $("v2-privacy-standard")?.addEventListener("click", () => setPrivacyLevel("standard"));
   $("v2-privacy-deep")?.addEventListener("click", () => setPrivacyLevel("deep"));
-  $("v2-send-btn")?.addEventListener("click", () => void handleSendPrivately());
+  $("v2-deposit-btn")?.addEventListener("click", () => void handleGenerateDepositAddress());
+  $("v2-send-btn")?.addEventListener("click", () => void handleSendWithWalletConnect());
+
+  // Bind Deposit Copy buttons
+  $("v2-copy-amount")?.addEventListener("click", () => {
+    const val = activeTransfer?.depositAmountFormatted || activeTransfer?.solAmountIn || "";
+    void copyTextWithFeedback($<HTMLButtonElement>("v2-copy-amount"), val);
+  });
+  $("v2-copy-addr")?.addEventListener("click", () => {
+    const val = activeTransfer?.depositAddress || "";
+    void copyTextWithFeedback($<HTMLButtonElement>("v2-copy-addr"), val);
+  });
 
   // Bind Confirmation card & Compliance Receipt actions
   $("v2-download-receipt")?.addEventListener("click", () => {
     if (!activeTransfer) return;
-    downloadComplianceReceipt(activeTransfer);
+    downloadComplianceReceipt(activeTransfer, activeEphemeralRecovery);
   });
   $("v2-toggle-summary")?.addEventListener("click", () => {
     const pre = $("v2-receipt-pre");
@@ -761,9 +1230,19 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     syncSolDisplay();
   });
 
-  // Poll active transfer status on Sapphire every 30s
+  // Poll active deposit every 10s, Sapphire job status every 30s, and tick quote countdown every 1s
+  depositPollTimer = window.setInterval(() => void pollActiveDepositStatus(), 10_000);
   pollTimer = window.setInterval(() => void pollActiveTransferStatus(), 30_000);
-  window.addEventListener("beforeunload", () => window.clearInterval(pollTimer), { once: true });
+  countdownTimer = window.setInterval(() => updateDepositCountdown(), 1_000);
+  window.addEventListener(
+    "beforeunload",
+    () => {
+      window.clearInterval(depositPollTimer);
+      window.clearInterval(pollTimer);
+      window.clearInterval(countdownTimer);
+    },
+    { once: true },
+  );
 
   // Initialize default view
   renderEnclaveDetails(null);

@@ -37,12 +37,64 @@ export interface RoflEnclaveMetadata {
 }
 
 export type SapphireQueueStatus = "unknown" | "pending" | "completed" | "aborted_to_origin";
+export type V2InputAsset = "SOL" | "USDC";
+
+/** Native Solana SPL USDC mint address. */
+export const SOL_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+/** Native SOL mint sentinel used by LI.FI / deBridge. */
+export const SOL_NATIVE_MINT = "11111111111111111111111111111111";
+
+/** NEAR Intents 1Click canonical asset IDs (verified live against `/v0/tokens`). */
+export const NEAR_INTENTS_API_BASE = "https://1click.chaindefuser.com";
+export const NEAR_INTENTS_ASSET_IDS = {
+  sol: "nep141:sol.omft.near",
+  solUsdc: "nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near",
+  ethUsdc: "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near",
+  arbUsdc: "nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near",
+} as const;
+
+/** One-time deposit address quote validity window: 60 minutes (NEAR Intents accepts up to 24h). */
+export const V2_DEPOSIT_QUOTE_VALIDITY_SECS = 3600;
+
+export interface NearIntentsDepositQuote {
+  inputAsset: V2InputAsset;
+  chain: V2ChainKey;
+  /** Unique one-time Solana deposit address (present when `dry: false`). */
+  depositAddress: string;
+  /** Exact input amount in base units (lamports for SOL, 6-dec micro-USDC for USDC). */
+  amountInBaseUnits: bigint;
+  /** Human-readable formatted input amount (e.g. "88.1473" or "5142.20"). */
+  amountInFormatted: string;
+  amountInUsd: number;
+  /** Guaranteed Native USDC output delivered to `predictedForwarder` (6-dec micro-USDC). */
+  amountOutUsdc: bigint;
+  amountOutFormatted: string;
+  /** Estimated settlement time in seconds once deposit lands (~20-30s). */
+  timeEstimateSecs: number;
+  /** Quote expiry ISO timestamp and Unix seconds. */
+  deadlineIso: string;
+  deadlineUnix: number;
+}
+
+export interface NearIntentsDepositStatus {
+  status: string;
+  originTxHash?: string;
+  destinationTxHash?: string;
+}
 
 export interface V2AllInQuote {
-  /** User's requested SOL input lamports. */
+  /** Input currency selected by user (`SOL` or `USDC`). */
+  inputAsset: V2InputAsset;
+  /** User's requested SOL input lamports (or equivalent SOL lamports when inputAsset === "USDC"). */
   solLamports: bigint;
   /** Calibrated SOL input lamports targeting the selected tier's standardized pre-shield USDC band (<= solLamports). */
   calibratedSolLamports: bigint;
+  /** Exact deposit amount formatted for the selected `inputAsset` (SOL or Solana USDC). */
+  depositAmountFormatted: string;
+  /** Exact deposit amount in base units (`9` decimals for SOL, `6` decimals for USDC). */
+  depositAmountBaseUnits: bigint;
+  /** Estimated deposit-to-forwarder fill time in seconds (~20-30s). */
+  depositTimeEstimateSecs: number;
   solUsdPrice: number;
   inputUsd: number;
   selection: TrancheSelection;
@@ -53,7 +105,7 @@ export interface V2AllInQuote {
   mayanSpreadBps: number;
   totalEstimatedFeeBps: number;
   estimatedNetSolOut: number;
-  /** Ready-to-sign Solana transaction bytes if a live bridge returned calldata. */
+  /** Ready-to-sign Solana transaction bytes if a live Wallet Connect bridge returned calldata. */
   leg1SolanaTxBytes?: Uint8Array;
 }
 
@@ -419,31 +471,238 @@ export async function fetchEthGasGwei(ethRpcUrls: readonly string[]): Promise<nu
   }
 }
 
+let cachedSolPrice: { usd: number; fetchedAtMs: number } | null = null;
+
+/** Fetches live SOL/USD price from NEAR Intents `/v0/tokens` (60s in-memory cache). */
+export async function fetchNearIntentsSolUsdPrice(
+  fetchImpl: typeof fetch = fetch,
+): Promise<number> {
+  const now = Date.now();
+  if (cachedSolPrice && now - cachedSolPrice.fetchedAtMs < 60_000 && cachedSolPrice.usd > 0) {
+    return cachedSolPrice.usd;
+  }
+  const res = await fetchImpl(`${NEAR_INTENTS_API_BASE}/v0/tokens`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`NEAR Intents tokens HTTP ${res.status}`);
+  const list = (await res.json()) as Array<{
+    assetId?: string;
+    blockchain?: string;
+    symbol?: string;
+    price?: number;
+  }>;
+  const sol = list.find(
+    (t) => t.assetId === NEAR_INTENTS_ASSET_IDS.sol || (t.blockchain === "sol" && t.symbol === "SOL"),
+  );
+  const usd = Number(sol?.price || 0);
+  if (!Number.isFinite(usd) || usd <= 0) {
+    throw new Error("SOL/USD price unavailable from NEAR Intents");
+  }
+  cachedSolPrice = { usd, fetchedAtMs: now };
+  return usd;
+}
+
 /**
- * Fetches a live Leg 1 `SOL -> Native USDC` quote (LI.FI keyless with `denyBridges=mayan`, falling back
- * to deBridge DLN) and builds the transparent all-in Neat v2 fee preview.
+ * Requests an `EXACT_OUTPUT` quote (dry preview or live one-time Solana deposit address) from
+ * NEAR Intents 1Click (`1click.chaindefuser.com`) targeting our counterfactual `ShieldForwarder`.
+ * Zero TVL: Neat never custodies deposits; solvers settle Native USDC straight into `predictedForwarder`.
+ */
+export async function fetchNearIntentsDepositQuote(params: {
+  dry: boolean;
+  inputAsset: V2InputAsset;
+  chain: V2ChainKey;
+  targetUsdcAmount: bigint;
+  predictedForwarder: string;
+  refundSolAddress: string;
+  validitySecs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<NearIntentsDepositQuote> {
+  const fetcher = params.fetchImpl ?? fetch;
+  const validitySecs = Math.max(300, Math.min(86_400, params.validitySecs ?? V2_DEPOSIT_QUOTE_VALIDITY_SECS));
+  const deadlineUnix = Math.floor(Date.now() / 1000) + validitySecs;
+  const deadlineIso = new Date(deadlineUnix * 1000).toISOString();
+
+  const originAsset =
+    params.inputAsset === "USDC" ? NEAR_INTENTS_ASSET_IDS.solUsdc : NEAR_INTENTS_ASSET_IDS.sol;
+  const destinationAsset =
+    params.chain === "ethereum" ? NEAR_INTENTS_ASSET_IDS.ethUsdc : NEAR_INTENTS_ASSET_IDS.arbUsdc;
+  const slippageTolerance = params.inputAsset === "USDC" ? 50 : 100; // 0.5% USDC, 1.0% SOL
+
+  const res = await fetcher(`${NEAR_INTENTS_API_BASE}/v0/quote`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      dry: params.dry,
+      swapType: "EXACT_OUTPUT",
+      slippageTolerance,
+      originAsset,
+      depositType: "ORIGIN_CHAIN",
+      destinationAsset,
+      amount: params.targetUsdcAmount.toString(),
+      refundTo: params.refundSolAddress,
+      refundType: "ORIGIN_CHAIN",
+      recipient: params.predictedForwarder,
+      recipientType: "DESTINATION_CHAIN",
+      deadline: deadlineIso,
+    }),
+  });
+  const j = (await res.json()) as {
+    message?: string;
+    quote?: {
+      depositAddress?: string;
+      amountIn?: string;
+      amountInFormatted?: string;
+      amountInUsd?: string;
+      amountOut?: string;
+      amountOutFormatted?: string;
+      timeEstimate?: number;
+      deadline?: string;
+    };
+  };
+  if (!res.ok || !j.quote?.amountIn) {
+    throw new Error(j.message || `NEAR Intents quote failed (HTTP ${res.status})`);
+  }
+  const depositAddress = j.quote.depositAddress || "";
+  if (!params.dry && !depositAddress) {
+    throw new Error("NEAR Intents did not return a one-time Solana deposit address.");
+  }
+  const actualDeadlineIso = j.quote.deadline || deadlineIso;
+  const actualDeadlineUnix = Math.floor(Date.parse(actualDeadlineIso) / 1000) || deadlineUnix;
+  return {
+    inputAsset: params.inputAsset,
+    chain: params.chain,
+    depositAddress,
+    amountInBaseUnits: BigInt(j.quote.amountIn),
+    amountInFormatted: j.quote.amountInFormatted || "0",
+    amountInUsd: Number(j.quote.amountInUsd || "0"),
+    amountOutUsdc: BigInt(j.quote.amountOut || params.targetUsdcAmount.toString()),
+    amountOutFormatted: j.quote.amountOutFormatted || (Number(params.targetUsdcAmount) / 1e6).toFixed(2),
+    timeEstimateSecs: Number(j.quote.timeEstimate || 25),
+    deadlineIso: actualDeadlineIso,
+    deadlineUnix: actualDeadlineUnix,
+  };
+}
+
+/** Polls live NEAR Intents 1Click deposit settlement status for a one-time Solana deposit address. */
+export async function pollNearIntentsDepositStatus(
+  depositAddress: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<NearIntentsDepositStatus> {
+  const url = `${NEAR_INTENTS_API_BASE}/v0/status?depositAddress=${encodeURIComponent(depositAddress)}`;
+  const res = await fetchImpl(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    throw new Error(`Deposit status HTTP ${res.status}`);
+  }
+  const j = (await res.json()) as {
+    status?: string;
+    swapDetails?: {
+      originChainTxHashes?: Array<{ hash?: string }>;
+      destinationChainTxHashes?: Array<{ hash?: string }>;
+    };
+  };
+  return {
+    status: String(j.status || "PENDING_DEPOSIT").toUpperCase(),
+    originTxHash: j.swapDetails?.originChainTxHashes?.[0]?.hash,
+    destinationTxHash: j.swapDetails?.destinationChainTxHashes?.[0]?.hash,
+  };
+}
+
+/**
+ * Fetches a live Leg 1 (`SOL` or `Solana USDC` -> Native Arbitrum/Ethereum USDC) quote.
+ * - Preview mode (`!walletA || !predictedForwarder`): uses NEAR Intents 1Click `EXACT_OUTPUT`
+ *   for bit-exact standardized tier targeting (falls back to LI.FI/deBridge if unavailable).
+ * - Wallet Connect execution mode (`walletA && predictedForwarder`): races LI.FI (`denyBridges=mayan`)
+ *   and deBridge DLN to return a directly signable Solana transaction.
  */
 export async function fetchV2AllInQuote(params: {
+  /** Base units of `inputAsset` (`9` decimals for SOL, `6` decimals for USDC). Legacy alias: `solLamports`. */
   solLamports: bigint;
+  inputAsset?: V2InputAsset;
   cfg: V2RuntimeConfig;
   walletA?: string;
   predictedForwarder?: string;
   fetchImpl?: typeof fetch;
 }): Promise<V2AllInQuote> {
   const fetcher = params.fetchImpl ?? fetch;
-  const solFloat = Number(params.solLamports) / 1e9;
-  if (!Number.isFinite(solFloat) || solFloat <= 0) {
-    throw new Error("Enter a positive SOL amount.");
+  const inputAsset: V2InputAsset = params.inputAsset ?? "SOL";
+  const inputDecimals = inputAsset === "USDC" ? 6 : 9;
+  const inputFloat = Number(params.solLamports) / 10 ** inputDecimals;
+  if (!Number.isFinite(inputFloat) || inputFloat <= 0) {
+    throw new Error(`Enter a positive ${inputAsset} amount.`);
   }
 
-  // Probe live SOL -> Arbitrum USDC quote first to get exact market SOL/USD pricing + live spread.
   const isExecutionQuote = Boolean(params.walletA && params.predictedForwarder);
   const fromAddr = params.walletA || "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
   const toAddr = params.predictedForwarder || "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
+  const fromTokenMint = inputAsset === "USDC" ? SOL_USDC_MINT : SOL_NATIVE_MINT;
+  const ethConfigured = Boolean(
+    params.cfg.chains.ethereum.shieldFactoryAddress &&
+      params.cfg.chains.ethereum.exitRouterAddress,
+  );
 
-  async function quoteLifiSolToUsdc(
+  // Fast Deposit-Address Preview path via NEAR Intents 1Click `EXACT_OUTPUT`
+  if (!isExecutionQuote) {
+    try {
+      const [solUsdPrice, ethGwei] = await Promise.all([
+        fetchNearIntentsSolUsdPrice(fetcher),
+        fetchEthGasGwei(params.cfg.chains.ethereum.rpcUrls),
+      ]);
+      const approxInputUsd = inputAsset === "USDC" ? inputFloat : inputFloat * solUsdPrice;
+      const selection = selectV2TrancheAndChain(approxInputUsd, ethGwei, ethConfigured);
+      if (!selection.ok) {
+        throw new Error(selection.message);
+      }
+      const niQuote = await fetchNearIntentsDepositQuote({
+        dry: true,
+        inputAsset,
+        chain: selection.chain,
+        targetUsdcAmount: selection.tierSizing.standardizedLeg1TargetUsdc,
+        predictedForwarder: toAddr,
+        refundSolAddress: fromAddr,
+        fetchImpl: fetcher,
+      });
+      const railgunFeeBps = V2_RAILGUN_SHIELD_FEE_BPS + V2_RAILGUN_UNSHIELD_FEE_BPS;
+      const mayanSpreadBps = selection.chain === "ethereum" ? 15 : 20;
+      const leg1FeeBps = 0; // Zero app fee on deposit-address mode
+      const totalEstimatedFeeBps = leg1FeeBps + railgunFeeBps + mayanSpreadBps;
+      const netTrancheUsdAfterMayan = selection.trancheUsd * (1 - mayanSpreadBps / 10_000);
+      const estimatedNetSolOut = solUsdPrice > 0 ? netTrancheUsdAfterMayan / solUsdPrice : 0;
+      const calibratedSolLamports =
+        inputAsset === "SOL"
+          ? niQuote.amountInBaseUnits
+          : BigInt(Math.max(1, Math.ceil((niQuote.amountInUsd / solUsdPrice) * 1e9)));
+
+      return {
+        inputAsset,
+        solLamports: params.solLamports,
+        calibratedSolLamports,
+        depositAmountFormatted: niQuote.amountInFormatted,
+        depositAmountBaseUnits: niQuote.amountInBaseUnits,
+        depositTimeEstimateSecs: niQuote.timeEstimateSecs,
+        solUsdPrice,
+        inputUsd: niQuote.amountInUsd || approxInputUsd,
+        selection,
+        leg1BridgeLabel: `NEAR Intents 1Click (Exact-Out · ${params.cfg.chains[selection.chain].label})`,
+        leg1EstimatedUsdc: niQuote.amountOutUsdc,
+        leg1FeeBps,
+        railgunFeeBps,
+        mayanSpreadBps,
+        totalEstimatedFeeBps,
+        estimatedNetSolOut,
+      };
+    } catch (e) {
+      // If the user's amount is below minimum tier ($25), surface that validation message immediately
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.toLowerCase().includes("minimum")) {
+        throw e;
+      }
+      // Otherwise fall through cleanly to LI.FI / deBridge preview
+    }
+  }
+
+  async function quoteLifiToUsdc(
     chain: V2ChainKey,
-    amountLamports: bigint,
+    amountBaseUnits: bigint,
   ): Promise<{
     bridgeLabel: string;
     usdcOut: bigint;
@@ -454,9 +713,9 @@ export async function fetchV2AllInQuote(params: {
     const url = new URL("https://li.quest/v1/quote");
     url.searchParams.set("fromChain", "SOL");
     url.searchParams.set("toChain", String(c.chainId));
-    url.searchParams.set("fromToken", "11111111111111111111111111111111");
+    url.searchParams.set("fromToken", fromTokenMint);
     url.searchParams.set("toToken", c.usdcAddress);
-    url.searchParams.set("fromAmount", amountLamports.toString());
+    url.searchParams.set("fromAmount", amountBaseUnits.toString());
     url.searchParams.set("fromAddress", fromAddr);
     url.searchParams.set("toAddress", toAddr);
     url.searchParams.set("denyBridges", "mayan");
@@ -481,9 +740,9 @@ export async function fetchV2AllInQuote(params: {
     };
   }
 
-  async function quoteDebridgeSolToUsdc(
+  async function quoteDebridgeToUsdc(
     chain: V2ChainKey,
-    amountLamports: bigint,
+    amountBaseUnits: bigint,
   ): Promise<{
     bridgeLabel: string;
     usdcOut: bigint;
@@ -496,8 +755,8 @@ export async function fetchV2AllInQuote(params: {
       : "https://dln.debridge.finance/v1.0/dln/order/quote";
     const url = new URL(endpoint);
     url.searchParams.set("srcChainId", "7565164");
-    url.searchParams.set("srcChainTokenIn", "11111111111111111111111111111111");
-    url.searchParams.set("srcChainTokenInAmount", amountLamports.toString());
+    url.searchParams.set("srcChainTokenIn", fromTokenMint);
+    url.searchParams.set("srcChainTokenInAmount", amountBaseUnits.toString());
     url.searchParams.set("dstChainId", String(c.chainId));
     url.searchParams.set("dstChainTokenOut", c.usdcAddress);
     url.searchParams.set("prependOperatingExpenses", "true");
@@ -540,11 +799,12 @@ export async function fetchV2AllInQuote(params: {
     };
   }
 
-  // First race Arbitrum USDC quotes + check Eth L1 gas in parallel to determine USD size & target chain
-  const [arbLifi, arbDln, ethGwei] = await Promise.allSettled([
-    quoteLifiSolToUsdc("arbitrum", params.solLamports),
-    quoteDebridgeSolToUsdc("arbitrum", params.solLamports),
+  // Race Arbitrum USDC quotes + check Eth L1 gas in parallel to determine USD size & target chain
+  const [arbLifi, arbDln, ethGwei, liveSolPriceRes] = await Promise.allSettled([
+    quoteLifiToUsdc("arbitrum", params.solLamports),
+    quoteDebridgeToUsdc("arbitrum", params.solLamports),
     fetchEthGasGwei(params.cfg.chains.ethereum.rpcUrls),
+    inputAsset === "USDC" ? fetchNearIntentsSolUsdPrice(fetcher) : Promise.resolve(0),
   ]);
 
   const arbCandidates = [arbLifi, arbDln]
@@ -560,11 +820,12 @@ export async function fetchV2AllInQuote(params: {
   }
 
   let best = arbCandidates[0];
-  const solUsdPrice = best.inputUsd / solFloat;
-  const ethConfigured = Boolean(
-    params.cfg.chains.ethereum.shieldFactoryAddress &&
-      params.cfg.chains.ethereum.exitRouterAddress,
-  );
+  const solUsdPrice =
+    inputAsset === "SOL"
+      ? best.inputUsd / inputFloat
+      : liveSolPriceRes.status === "fulfilled" && liveSolPriceRes.value > 0
+        ? liveSolPriceRes.value
+        : 0;
   const selection = selectV2TrancheAndChain(
     best.inputUsd,
     ethGwei.status === "fulfilled" ? ethGwei.value : undefined,
@@ -574,22 +835,21 @@ export async function fetchV2AllInQuote(params: {
     throw new Error(selection.message);
   }
 
-  // Calibrate exact-in SOL lamports tightly to this tier's standardized pre-shield USDC target
-  // so all concurrent users in the same bucket land inside the exact same post-shield band.
-  const calibratedSolLamports = calibrateLeg1SolLamports(
+  // Calibrate exact-in base units tightly to this tier's standardized pre-shield USDC target
+  const calibratedBaseUnits = calibrateLeg1SolLamports(
     params.solLamports,
     best.usdcOut,
     selection.recommendedLeg1Usdc,
   );
   const deltaBps =
     params.solLamports > 0n
-      ? Number(((params.solLamports - calibratedSolLamports) * 10_000n) / params.solLamports)
+      ? Number(((params.solLamports - calibratedBaseUnits) * 10_000n) / params.solLamports)
       : 0;
 
   if (selection.chain === "ethereum" || deltaBps > 50) {
     const [calLifi, calDln] = await Promise.allSettled([
-      quoteLifiSolToUsdc(selection.chain, calibratedSolLamports),
-      quoteDebridgeSolToUsdc(selection.chain, calibratedSolLamports),
+      quoteLifiToUsdc(selection.chain, calibratedBaseUnits),
+      quoteDebridgeToUsdc(selection.chain, calibratedBaseUnits),
     ]);
     const calCandidates = [calLifi, calDln]
       .filter(
@@ -609,10 +869,17 @@ export async function fetchV2AllInQuote(params: {
   const totalEstimatedFeeBps = leg1FeeBps + railgunFeeBps + mayanSpreadBps;
   const netTrancheUsdAfterMayan = selection.trancheUsd * (1 - mayanSpreadBps / 10_000);
   const estimatedNetSolOut = solUsdPrice > 0 ? netTrancheUsdAfterMayan / solUsdPrice : 0;
+  const depositAmountFormatted = (
+    Number(calibratedBaseUnits) / 10 ** inputDecimals
+  ).toFixed(inputAsset === "USDC" ? 2 : 4);
 
   return {
+    inputAsset,
     solLamports: params.solLamports,
-    calibratedSolLamports,
+    calibratedSolLamports: calibratedBaseUnits,
+    depositAmountFormatted,
+    depositAmountBaseUnits: calibratedBaseUnits,
+    depositTimeEstimateSecs: 25,
     solUsdPrice,
     inputUsd: best.inputUsd,
     selection,

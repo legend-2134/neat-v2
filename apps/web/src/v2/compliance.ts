@@ -151,6 +151,18 @@ export interface V2TransferRecord {
   trancheUsd: number;
   trancheUsdc: string; // integer 6-dec string
   solAmountIn: string;
+  /** Input currency on Solana (`SOL` or `USDC`). Defaults to `SOL`. */
+  inputAsset?: "SOL" | "USDC";
+  /** Funding mode: `deposit_address` (zero wallet connect) or `wallet_connect`. */
+  fundingMode?: "deposit_address" | "wallet_connect";
+  /** One-time NEAR Intents Solana deposit address (deposit_address mode only). */
+  depositAddress?: string;
+  /** Exact formatted deposit amount expected at `depositAddress`. */
+  depositAmountFormatted?: string;
+  /** Quote expiry Unix timestamp (seconds) for `depositAddress`. */
+  depositDeadlineUnix?: number;
+  /** Last observed NEAR Intents deposit status. */
+  depositStatus?: string;
   walletA: string;
   walletB: string;
   privacyLevel: V2PrivacyLevel;
@@ -169,7 +181,15 @@ export interface V2TransferRecord {
   sapphireQueueAddress: string;
   leg1BridgeLabel: string;
   leg1TxSignature: string;
-  status: "queued" | "shielded" | "dwelling" | "exiting" | "delivered" | "aborted_to_origin";
+  status:
+    | "awaiting_deposit"
+    | "queued"
+    | "shielded"
+    | "dwelling"
+    | "exiting"
+    | "delivered"
+    | "aborted_to_origin"
+    | "refunded";
   /** Shield params required for permissionless 24h `emergencyRefund` if needed. */
   shieldParams?: {
     npk: string;
@@ -181,11 +201,24 @@ export interface V2TransferRecord {
   };
 }
 
+/** Optional in-memory recovery material written ONLY to user-downloaded JSON receipts (never localStorage). */
+export interface EphemeralRecoveryExport {
+  ephemeral_seed_hex: string;
+  origin_recovery_eoa_address: string;
+  origin_recovery_eoa_private_key: string;
+  exit_recovery_eoa_address: string;
+  exit_recovery_eoa_private_key: string;
+  solana_refund_address: string;
+  ephemeral_solana_refund_secret_base58?: string;
+}
+
 export interface NeatComplianceReceipt {
   schema: "neat.compliance.receipt.v2";
   generated_at_iso: string;
   transfer_id_job_hash: string;
-  custody_model: "zero-custody-client-side-deterministic-keys";
+  custody_model:
+    | "zero-custody-client-side-deterministic-keys"
+    | "zero-custody-ephemeral-deposit-address";
   prover_attestation: {
     enclave_platform: "Intel TDX (Oasis ROFL)";
     rofl_app_id: string;
@@ -193,14 +226,18 @@ export interface NeatComplianceReceipt {
     enclave_x25519_pubkey: string;
   };
   compliance_gates: {
-    gate_1_pre_ingress_wallet_a_screened: true;
+    gate_1_pre_ingress_wallet_a_screened: boolean;
     gate_2_railgun_ppoi_mandatory: true;
     ppoi_policy: "Clean-set verified inside attested enclave prior to Mode B exit; flagged deposits strictly aborted via unshieldToOrigin.";
   };
   ingress: {
     source_chain: "solana-mainnet";
+    funding_mode: "deposit_address" | "wallet_connect";
     source_wallet_a: string;
+    input_asset: "SOL" | "USDC";
     amount_sol: string;
+    deposit_address?: string;
+    deposit_deadline_iso?: string;
     leg1_bridge: string;
     solana_tx_signature: string;
     create2_shield_forwarder: string;
@@ -222,17 +259,27 @@ export interface NeatComplianceReceipt {
     mayan_referrer_tag: "0x0000000000000000000000000000000000000000";
     status: V2TransferRecord["status"];
   };
+  /** Included ONLY in user-downloaded recovery receipt JSON for deposit-address mode (never sent over network or persisted in localStorage). */
+  local_self_sweep_recovery?: EphemeralRecoveryExport;
 }
 
 /**
  * Generates a self-contained client-side Compliance & Tax Proof JSON receipt.
  */
-export function buildComplianceReceipt(transfer: V2TransferRecord): NeatComplianceReceipt {
+export function buildComplianceReceipt(
+  transfer: V2TransferRecord,
+  ephemeralRecovery?: EphemeralRecoveryExport,
+): NeatComplianceReceipt {
+  const mode = transfer.fundingMode ?? "wallet_connect";
+  const inputAsset = transfer.inputAsset ?? "SOL";
   return {
     schema: "neat.compliance.receipt.v2",
     generated_at_iso: new Date().toISOString(),
     transfer_id_job_hash: transfer.jobId,
-    custody_model: "zero-custody-client-side-deterministic-keys",
+    custody_model:
+      mode === "deposit_address"
+        ? "zero-custody-ephemeral-deposit-address"
+        : "zero-custody-client-side-deterministic-keys",
     prover_attestation: {
       enclave_platform: "Intel TDX (Oasis ROFL)",
       rofl_app_id: transfer.roflAppId || "unconfigured-local-dev",
@@ -240,15 +287,21 @@ export function buildComplianceReceipt(transfer: V2TransferRecord): NeatComplian
       enclave_x25519_pubkey: transfer.enclaveX25519Pubkey,
     },
     compliance_gates: {
-      gate_1_pre_ingress_wallet_a_screened: true,
+      gate_1_pre_ingress_wallet_a_screened: mode === "wallet_connect",
       gate_2_railgun_ppoi_mandatory: true,
       ppoi_policy:
         "Clean-set verified inside attested enclave prior to Mode B exit; flagged deposits strictly aborted via unshieldToOrigin.",
     },
     ingress: {
       source_chain: "solana-mainnet",
+      funding_mode: mode,
       source_wallet_a: transfer.walletA,
-      amount_sol: transfer.solAmountIn,
+      input_asset: inputAsset,
+      amount_sol: transfer.depositAmountFormatted || transfer.solAmountIn,
+      ...(transfer.depositAddress ? { deposit_address: transfer.depositAddress } : {}),
+      ...(transfer.depositDeadlineUnix
+        ? { deposit_deadline_iso: new Date(transfer.depositDeadlineUnix * 1000).toISOString() }
+        : {}),
       leg1_bridge: transfer.leg1BridgeLabel,
       solana_tx_signature: transfer.leg1TxSignature,
       create2_shield_forwarder: transfer.predictedForwarder,
@@ -270,26 +323,30 @@ export function buildComplianceReceipt(transfer: V2TransferRecord): NeatComplian
       mayan_referrer_tag: "0x0000000000000000000000000000000000000000",
       status: transfer.status,
     },
+    ...(ephemeralRecovery ? { local_self_sweep_recovery: ephemeralRecovery } : {}),
   };
 }
 
 /** Formats a clean printable plain-text compliance/tax summary (zero HTML / zero innerHTML). */
 export function formatComplianceReceiptSummary(r: NeatComplianceReceipt): string {
+  const asset = r.ingress.input_asset || "SOL";
   return [
     "NEAT v2 — CLIENT-SIDE COMPLIANCE & TAX PROOF",
     "============================================",
     `Job ID          : ${r.transfer_id_job_hash}`,
     `Generated       : ${r.generated_at_iso}`,
-    `Custody Model   : Non-Custodial (Client-Derived Keys, Zero Operator Custody)`,
+    `Custody Model   : Non-Custodial (Zero TVL, Client-Side Keys)`,
+    `Funding Mode    : ${r.ingress.funding_mode === "deposit_address" ? "One-Time Deposit Address" : "Wallet Connect"}`,
     `Enclave         : ${r.prover_attestation.enclave_platform}`,
     `ROFL App ID     : ${r.prover_attestation.rofl_app_id}`,
-    `Compliance      : Pre-Ingress Wallet A Screened + Mandatory Railgun PPOI Clean-Set`,
+    `Compliance      : Mandatory Railgun PPOI Clean-Set`,
     "",
     "INGRESS (SOLANA)",
-    `  Wallet A      : ${r.ingress.source_wallet_a}`,
-    `  Amount Sent   : ${r.ingress.amount_sol} SOL`,
+    `  Source/Refund : ${r.ingress.source_wallet_a || "One-time ephemeral deposit"}`,
+    ...(r.ingress.deposit_address ? [`  Deposit Addr  : ${r.ingress.deposit_address}`] : []),
+    `  Amount Sent   : ${r.ingress.amount_sol} ${asset}`,
     `  Leg 1 Bridge  : ${r.ingress.leg1_bridge}`,
-    `  Solana Tx     : ${r.ingress.solana_tx_signature || "Pending"}`,
+    `  Solana Tx     : ${r.ingress.solana_tx_signature || "Pending / Off-wallet deposit"}`,
     `  Forwarder     : ${r.ingress.create2_shield_forwarder}`,
     "",
     "PRIVACY POOL (RAILGUN NATIVE USDC)",
@@ -306,8 +363,11 @@ export function formatComplianceReceiptSummary(r: NeatComplianceReceipt): string
 }
 
 /** Triggers a 100% client-side JSON file download (`neat-compliance-receipt-<jobId>.json`). */
-export function downloadComplianceReceipt(transfer: V2TransferRecord): NeatComplianceReceipt {
-  const receipt = buildComplianceReceipt(transfer);
+export function downloadComplianceReceipt(
+  transfer: V2TransferRecord,
+  ephemeralRecovery?: EphemeralRecoveryExport,
+): NeatComplianceReceipt {
+  const receipt = buildComplianceReceipt(transfer, ephemeralRecovery);
   const blob = new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
