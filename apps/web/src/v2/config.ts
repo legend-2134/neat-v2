@@ -28,6 +28,8 @@ export const RAILGUN_PROXY_V2 = "0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9";
 export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
+/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (`rofl.IsAuthorizedOrigin`, Sourcify exact_match). */
+export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xE8A77316165251182496743994B546C077d91426";
 export const DEFAULT_LEG1_APP_FEE_BPS = 15;
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;
@@ -37,7 +39,11 @@ export const V2_LEG1_BUFFER_BPS = 125;
 export const V2_POST_SHIELD_BAND_HALF_WIDTH_BPS = 75;
 export const V2_DEFAULT_POW_DIFFICULTY_BITS = 20;
 export const V2_MAX_KEEPER_TIP_USDC = 100_000n; // $0.10 default on Arbitrum (cap <= $5.00 in enclave)
-export const V2_ETH_MAX_KEEPER_TIP_USDC = 1_500_000n; // $1.50 default on Ethereum L1
+export const V2_ETH_MIN_KEEPER_TIP_USDC = 350_000n; // $0.35 floor per side on Ethereum L1
+export const V2_ETH_MAX_KEEPER_TIP_USDC = 1_500_000n; // $1.50 ceiling per side on Ethereum L1
+export const V2_ETH_GAS_UNITS_PER_SIDE = 1_500_000; // ~1.45M deployAndShield or ~1.41M transact+exit
+export const V2_ETH_GAS_TIP_MULTIPLIER = 2.5;
+export const V2_DEFAULT_ETH_USD_PRICE = 2_000;
 export const V2_REFUND_DELAY_SECS = 86_400; // 24h escape hatch
 
 /** Rounded Native USDC tranche denominations in whole USD. */
@@ -47,7 +53,34 @@ export const V2_MIN_TRANCHE_USD = 25;
 export const V2_MAX_BETA_TRANCHE_USD = 5000;
 export const V2_MAX_BETA_TRANCHE_USDC = 5_000_000_000n; // 5,000.000000 USDC (6 decimals)
 export const V2_ETH_ROUTING_THRESHOLD_USD = 500;
-export const V2_ETH_LOW_GWEI_THRESHOLD = 0.5;
+
+/**
+ * Dynamically calibrates the Ethereum L1 per-side keeper tip to `~2.5x` live L1 gas
+ * (`~1.5M` gas per side), rounded cleanly to `$0.05` increments and bounded to `[$0.35, $1.50]`
+ * so low-gwei Ethereum L1 transfers do not over-collect tips while staying strictly within enclave bounds.
+ */
+export function computeDynamicEthKeeperTipUsdc(
+  ethL1GasGwei?: number,
+  ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
+): bigint {
+  if (
+    ethL1GasGwei === undefined ||
+    !Number.isFinite(ethL1GasGwei) ||
+    ethL1GasGwei <= 0 ||
+    !Number.isFinite(ethUsdPrice) ||
+    ethUsdPrice <= 0
+  ) {
+    return V2_ETH_MAX_KEEPER_TIP_USDC;
+  }
+  const gasEth = (V2_ETH_GAS_UNITS_PER_SIDE * ethL1GasGwei) / 1e9;
+  const targetUsd = gasEth * ethUsdPrice * V2_ETH_GAS_TIP_MULTIPLIER;
+  const stepMicro = 50_000n; // $0.05 quantum
+  const rawMicro = BigInt(Math.ceil(targetUsd * 1e6));
+  const rounded = ((rawMicro + stepMicro - 1n) / stepMicro) * stepMicro;
+  if (rounded < V2_ETH_MIN_KEEPER_TIP_USDC) return V2_ETH_MIN_KEEPER_TIP_USDC;
+  if (rounded > V2_ETH_MAX_KEEPER_TIP_USDC) return V2_ETH_MAX_KEEPER_TIP_USDC;
+  return rounded;
+}
 
 export interface V2StandardizedTierSizing {
   trancheUsd: V2TrancheTierUsd;
@@ -262,7 +295,8 @@ export function getV2Config(): V2RuntimeConfig {
       },
     },
     sapphireRpcUrl: cleanEnv(import.meta.env.VITE_SAPPHIRE_RPC_URL) || DEFAULT_SAPPHIRE_RPC_URL,
-    sapphireJobQueueAddress: cleanEnv(import.meta.env.VITE_SAPPHIRE_JOB_QUEUE),
+    sapphireJobQueueAddress:
+      cleanEnv(import.meta.env.VITE_SAPPHIRE_JOB_QUEUE) || DEFAULT_SAPPHIRE_JOB_QUEUE,
     roflAppId: cleanEnv(import.meta.env.VITE_ROFL_APP_ID),
     roflRelayUrl: roflRelayUrls[0] ?? "",
     roflRelayUrls,
@@ -280,6 +314,8 @@ export interface TrancheSelection {
   trancheUsdc: bigint;
   chain: V2ChainKey;
   chainReason: string;
+  /** Per-side keeper tip USDC (Arbitrum fixed $0.10; Ethereum L1 dynamically calibrated ~2.5x live gas, capped [$0.35, $1.50]). */
+  keeperTipUsdc: bigint;
   /** Canonical standardized pre-shield & post-shield anonymity band for this tier and chain. */
   tierSizing: V2StandardizedTierSizing;
   /** Standardized Native USDC target at `predictedForwarder` (tranche + fixed tier tip + 1.25% buffer, rounded to $0.25). */
@@ -295,14 +331,17 @@ export interface TrancheSelectionError {
 }
 
 /**
- * Selects the exact rounded Native USDC tranche (`$25..$5,000`) and target chain
- * (`Arbitrum USDC` < $500; `Ethereum USDC` >= $500 or when Ethereum L1 gas < 0.5 gwei).
+ * Selects the exact rounded Native USDC tranche (`$25..$5,000`) and target chain:
+ * - Strictly `Arbitrum USDC` for `< $500` (blending with Arbitrum's `$7.74–$499` crowd & `$0.10`/side tips)
+ * - Strictly `Ethereum USDC` for `>= $500` when configured (blending with L1's `$284–$5,701` crowd,
+ *   with dynamic `~2.5x` live L1 gas tip capped at `$1.50`/side)
  * Enforces the `$5,000` beta tranche cap cleanly and binds to the tier's standardized pre-shield target.
  */
 export function selectV2TrancheAndChain(
   usdEstimate: number,
   ethL1GasGwei?: number,
   ethContractsConfigured = true,
+  ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
 ): TrancheSelection | TrancheSelectionError {
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
@@ -315,18 +354,11 @@ export function selectV2TrancheAndChain(
     };
   }
 
-  const lowGasEth =
-    ethContractsConfigured &&
-    ethL1GasGwei !== undefined &&
-    Number.isFinite(ethL1GasGwei) &&
-    ethL1GasGwei > 0 &&
-    ethL1GasGwei < V2_ETH_LOW_GWEI_THRESHOLD;
-
   let picked: V2TrancheTierUsd | 0 = 0;
   let pickedChain: V2ChainKey = "arbitrum";
   for (const tier of V2_TRANCHE_TIERS_USD) {
     const candidateChain: V2ChainKey =
-      ethContractsConfigured && (tier >= V2_ETH_ROUTING_THRESHOLD_USD || lowGasEth)
+      ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
         ? "ethereum"
         : "arbitrum";
     const sizing = V2_STANDARDIZED_TIERS[candidateChain][tier];
@@ -349,13 +381,15 @@ export function selectV2TrancheAndChain(
   const chain: V2ChainKey = pickedChain;
   const chainReason = !ethContractsConfigured
     ? "routed via Arbitrum USDC (Arbitrum One Track B live)"
-    : picked >= V2_ETH_ROUTING_THRESHOLD_USD
+    : chain === "ethereum"
       ? "≥ $500 routed via Ethereum USDC"
-      : chain === "ethereum"
-        ? `Ethereum L1 gas < ${V2_ETH_LOW_GWEI_THRESHOLD} gwei`
-        : "< $500 routed via Arbitrum USDC";
+      : "< $500 routed via Arbitrum USDC";
 
   const tierSizing = V2_STANDARDIZED_TIERS[chain][picked];
+  const keeperTipUsdc =
+    chain === "ethereum"
+      ? computeDynamicEthKeeperTipUsdc(ethL1GasGwei, ethUsdPrice)
+      : V2_MAX_KEEPER_TIP_USDC;
   const recommendedLeg1Usdc = tierSizing.standardizedLeg1TargetUsdc;
   const estimatedChangeUsdc =
     tierSizing.expectedPostShieldUsdc > tierSizing.grossUnshieldUsdc
@@ -368,6 +402,7 @@ export function selectV2TrancheAndChain(
     trancheUsdc: tierSizing.trancheUsdc,
     chain,
     chainReason,
+    keeperTipUsdc,
     tierSizing,
     recommendedLeg1Usdc,
     estimatedChangeUsdc,

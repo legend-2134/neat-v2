@@ -9,7 +9,7 @@ pragma solidity ^0.8.24;
 library SapphireSubcall {
     /// @dev Oasis Sapphire subcall precompile address.
     address internal constant SUBCALL_PRECOMPILE = 0x0100000000000000000000000000000000000103;
-    string internal constant ROFL_ENSURE_AUTHORIZED_ORIGIN = "rofl.EnsureAuthorizedOrigin";
+    string internal constant ROFL_IS_AUTHORIZED_ORIGIN = "rofl.IsAuthorizedOrigin";
 
     error RoflSubcallFailed(uint64 status);
     error RoflUnauthorizedOrigin();
@@ -20,13 +20,17 @@ library SapphireSubcall {
         // CBOR byte string (major type 2, length 21 = 0x55) followed by the 21-byte ROFL App ID.
         bytes memory cborBody = abi.encodePacked(bytes1(0x55), appId);
         (bool ok, bytes memory ret) =
-            SUBCALL_PRECOMPILE.staticcall(abi.encode(ROFL_ENSURE_AUTHORIZED_ORIGIN, cborBody));
+            SUBCALL_PRECOMPILE.staticcall(abi.encode(ROFL_IS_AUTHORIZED_ORIGIN, cborBody));
         if (!ok || ret.length < 64) {
             revert RoflUnauthorizedOrigin();
         }
-        (uint64 status,) = abi.decode(ret, (uint64, bytes));
+        (uint64 status, bytes memory data) = abi.decode(ret, (uint64, bytes));
         if (status != 0) {
             revert RoflSubcallFailed(status);
+        }
+        // Official Oasis Sapphire `rofl.IsAuthorizedOrigin` returns CBOR boolean `true` (`0xf5`).
+        if (data.length != 1 || data[0] != 0xf5) {
+            revert RoflUnauthorizedOrigin();
         }
     }
 }

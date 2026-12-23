@@ -24,14 +24,15 @@ contract MockRoflSubcallPrecompile {
     fallback(bytes calldata input) external returns (bytes memory) {
         (string memory method, bytes memory cborBody) = abi.decode(input, (string, bytes));
         bytes memory expectedCbor = abi.encodePacked(bytes1(0x55), expectedAppId);
-        if (
-            allow
-                && keccak256(bytes(method)) == keccak256(bytes("rofl.EnsureAuthorizedOrigin"))
-                && keccak256(cborBody) == keccak256(expectedCbor)
-        ) {
-            return abi.encode(uint64(0), bytes(""));
+        if (keccak256(bytes(method)) != keccak256(bytes("rofl.IsAuthorizedOrigin"))) {
+            return abi.encode(uint64(1), bytes("unknown_method"));
         }
-        return abi.encode(uint64(1), bytes("unauthorized"));
+        if (allow && keccak256(cborBody) == keccak256(expectedCbor)) {
+            // CBOR true = 0xf5
+            return abi.encode(uint64(0), hex"f5");
+        }
+        // CBOR false = 0xf4 (matches Oasis Sapphire runtime returning status 0 + false)
+        return abi.encode(uint64(0), hex"f4");
     }
 }
 
@@ -102,20 +103,16 @@ contract NeatJobQueueTest {
         bytes32 j1 = keccak256("auth-test");
         queue.submitJob(j1, 1_800_000_000, hex"1234");
 
-        // Precompile denies non-ROFL origin (status = 1)
+        // Precompile denies non-ROFL origin (CBOR false = 0xf4)
         MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, false);
-        vm.expectRevert(
-            abi.encodeWithSelector(SapphireSubcall.RoflSubcallFailed.selector, uint64(1))
-        );
+        vm.expectRevert(SapphireSubcall.RoflUnauthorizedOrigin.selector);
         queue.claimAndComplete(j1, 2);
 
-        // Wrong ROFL_APP_ID also reverts
+        // Wrong ROFL_APP_ID also reverts with RoflUnauthorizedOrigin
         MockRoflSubcallPrecompile(PRECOMPILE).configure(
             bytes21(hex"ffffffffffffffffffffffffffffffffffffffffff"), true
         );
-        vm.expectRevert(
-            abi.encodeWithSelector(SapphireSubcall.RoflSubcallFailed.selector, uint64(1))
-        );
+        vm.expectRevert(SapphireSubcall.RoflUnauthorizedOrigin.selector);
         queue.claimAndComplete(j1, 2);
     }
 

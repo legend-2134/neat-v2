@@ -300,12 +300,13 @@ pub fn parse_sign_and_submit_response(raw_body: &str) -> Result<String, String> 
                 if !clean.is_empty() {
                     if let Ok(cbor) = hex::decode(clean) {
                         // Oasis Runtime SDK `CallResult` CBOR map:
-                        // - `{"fail": {...}}` -> 0xa1 0x64 "fail" ...
-                        // - `{"unknown": ...}` -> 0xa1 0x67 "unknown" ...
-                        // - `{"ok": <bstr>}` -> 0xa1 0x62 "ok" ...
-                        if cbor.starts_with(&[0xa1, 0x64, b'f', b'a', b'i', b'l'])
-                            || cbor.starts_with(&[0xa1, 0x67, b'u', b'n', b'k', b'n', b'o', b'w', b'n'])
-                        {
+                        // - `{"fail": {...}}` -> 0xa1 0x64 "fail" ... (immediate execution failure)
+                        // - `{"ok": <bstr>}` -> 0xa1 0x62 "ok" ... (unencrypted success)
+                        // - `{"unknown": {"data": <bstr>, "nonce": <bstr>}}` -> 0xa1 0x67 "unknown" ...
+                        //   is the NORMAL encrypted result envelope returned by Sapphire `encrypt: true`
+                        //   transactions (even when they succeed!). Caller MUST verify on-chain state
+                        //   via `getJobStatus(jobId)` rather than treating `"unknown"` as a revert.
+                        if cbor.starts_with(&[0xa1, 0x64, b'f', b'a', b'i', b'l']) {
                             return Err("sapphire_tx_reverted".to_string());
                         }
                     }
@@ -666,6 +667,13 @@ mod tests {
         // CBOR {"ok": h''} -> a1 62 6f 6b 40
         assert!(parse_sign_and_submit_response(r#"{"data":"a1626f6b40"}"#).is_ok());
         assert!(parse_sign_and_submit_response(r#"{"status":"0x1"}"#).is_ok());
+        // CBOR {"unknown": {"data": h'0102', "nonce": h'0304'}} -> standard Sapphire encrypt:true response
+        assert!(
+            parse_sign_and_submit_response(
+                r#"{"data":"a167756e6b6e6f776ea26464617461420102656e6f6e6365420304"}"#
+            )
+            .is_ok()
+        );
         // CBOR {"fail": {"code": 8}} -> a1 64 66 61 69 6c a1 64 63 6f 64 65 08
         assert_eq!(
             parse_sign_and_submit_response(r#"{"data":"a1646661696ca164636f646508"}"#),

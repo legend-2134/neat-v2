@@ -19,14 +19,13 @@ contract InvMockRoflPrecompile {
     fallback(bytes calldata input) external returns (bytes memory) {
         (string memory method, bytes memory cborBody) = abi.decode(input, (string, bytes));
         bytes memory expectedCbor = abi.encodePacked(bytes1(0x55), expectedAppId);
-        if (
-            allow
-                && keccak256(bytes(method)) == keccak256(bytes("rofl.EnsureAuthorizedOrigin"))
-                && keccak256(cborBody) == keccak256(expectedCbor)
-        ) {
-            return abi.encode(uint64(0), bytes(""));
+        if (keccak256(bytes(method)) != keccak256(bytes("rofl.IsAuthorizedOrigin"))) {
+            return abi.encode(uint64(1), bytes("unknown_method"));
         }
-        return abi.encode(uint64(1), bytes("unauthorized"));
+        if (allow && keccak256(cborBody) == keccak256(expectedCbor)) {
+            return abi.encode(uint64(0), hex"f5");
+        }
+        return abi.encode(uint64(0), hex"f4");
     }
 }
 

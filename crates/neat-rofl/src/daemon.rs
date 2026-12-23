@@ -549,6 +549,32 @@ async fn fetch_sapphire_job_status_resilient(
     Err("sapphire_status_query_failed".to_string())
 }
 
+/// Decision when a replica observes that a peer replica already nullified the Railgun note on-chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerNullifiedAction {
+    /// `exitEOA` is already drained (peer completed `NeatExitRouter.executeWithAuth` or aborted to origin).
+    FinalizeSapphire,
+    /// `exitEOA` still holds `>= tranche_usdc` (peer is sleeping on its 2–15m exit jitter);
+    /// do NOT finalize Sapphire yet — arm a backup exit timer (`exit_jitter + 60s`).
+    ArmBackupExit { backup_delay_secs: u64 },
+}
+
+/// Decide whether an `AlreadyNullifiedByPeerReplica` job is ready to finalize on Sapphire
+/// or still awaiting `NeatExitRouter.executeWithAuth` during the peer's exit-jitter window.
+pub fn decide_peer_nullified_action(
+    exit_eoa_usdc_balance: u128,
+    tranche_usdc: u128,
+    exit_jitter_secs: u64,
+) -> PeerNullifiedAction {
+    if exit_eoa_usdc_balance > 0 && exit_eoa_usdc_balance >= tranche_usdc {
+        PeerNullifiedAction::ArmBackupExit {
+            backup_delay_secs: exit_jitter_secs.saturating_add(60),
+        }
+    } else {
+        PeerNullifiedAction::FinalizeSapphire
+    }
+}
+
 /// Submit `NeatJobQueue.claimAndComplete` with `SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT` (`2_500_000`),
 /// inspect `SignAndSubmitResponse` for revert/failure, AND verify on-chain `getJobStatus(jobId)`
 /// transitioned to `expected_status` (`COMPLETED` or `ABORTED_TO_ORIGIN`).
@@ -938,20 +964,69 @@ async fn tick_single_job(
     match outcome {
         RoflJobOutcome::NotDueYet | RoflJobOutcome::PendingPpoiGrace => Ok(false),
         RoflJobOutcome::AlreadyNullifiedByPeerReplica => {
-            let cd = encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
-            finalize_sapphire_job_verified(
-                &cfg.sapphire_rpc_url,
-                &cfg.sapphire_job_queue,
-                appd,
-                &pending.job_id,
-                cid,
-                &cd,
-                QUEUE_STATUS_COMPLETED,
-                "dedup_completed",
-                logger,
-            )
-            .await?;
-            Ok(true)
+            let exit_eoa = parse_evm_address(&job.exit_eoa).map_err(|_| "bad_exit_eoa")?;
+            let read_rpc_chk = read_rpc_url.clone();
+            let tok_chk = job.token.clone();
+            let exit_eoa_bal = tokio::task::spawn_blocking(move || {
+                query_erc20_balance(&read_rpc_chk, &tok_chk, exit_eoa)
+            })
+            .await
+            .map_err(|_| "peer_exit_bal_join_err".to_string())??;
+
+            match decide_peer_nullified_action(exit_eoa_bal, job.tranche_usdc, job.exit_jitter_secs)
+            {
+                PeerNullifiedAction::ArmBackupExit { backup_delay_secs } => {
+                    let exit_cd = crate::worker::build_clean_exit_router_calldata(
+                        &job,
+                        &job_id_hex,
+                        cid,
+                        logger,
+                    )?;
+                    let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
+                        .map_err(|_| "bad_router_addr")?;
+                    let submit_rpc = neat_coprover::submitter::select_private_rpc_url(
+                        chain,
+                        &cfg.arb_rpc_url,
+                        &cfg.eth_private_rpc_url,
+                    )
+                    .to_string();
+                    let cd =
+                        encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
+                    st.pending_exit = Some(PendingExitState {
+                        chain_id: cid,
+                        read_rpc_url: read_rpc_url.clone(),
+                        submit_rpc_url: submit_rpc,
+                        token_hex: job.token.clone(),
+                        exit_eoa,
+                        transact_confirmed_unix: now_unix(),
+                        exit_jitter_secs: backup_delay_secs,
+                        exit_router_addr: router_addr,
+                        exit_router_calldata: exit_cd,
+                        exit_confirmed: false,
+                        sapphire_claim_calldata: cd,
+                        sapphire_final_status: QUEUE_STATUS_COMPLETED,
+                    });
+                    logger.log(&job_id_hex, cid, "exit_jitter", "backup_exit_armed");
+                    Ok(false)
+                }
+                PeerNullifiedAction::FinalizeSapphire => {
+                    let cd =
+                        encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
+                    finalize_sapphire_job_verified(
+                        &cfg.sapphire_rpc_url,
+                        &cfg.sapphire_job_queue,
+                        appd,
+                        &pending.job_id,
+                        cid,
+                        &cd,
+                        QUEUE_STATUS_COMPLETED,
+                        "dedup_completed",
+                        logger,
+                    )
+                    .await?;
+                    Ok(true)
+                }
+            }
         }
         RoflJobOutcome::Proved(proved) => {
             let read_rpc_tx = read_rpc_url.clone();
@@ -1288,5 +1363,75 @@ mod tests {
         let log3 = logger3.captured_output();
         assert!(log3.contains("\"stage\":\"sapphire_finalize\""));
         assert!(log3.contains("\"code\":\"completed\""));
+
+        // Case 4: Encrypted Sapphire `sign-submit` returns CBOR `{"unknown": {...}}` (normal encrypt:true output)
+        //         and on-chain `getJobStatus` transitions to `2 (COMPLETED)` -> MUST succeed!
+        let sock4 = std::env::temp_dir().join(format!(
+            "neat-rofl-claim-encrypted-unknown-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock4);
+        let listener4 = UnixListener::bind(&sock4).unwrap();
+        let srv4 = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut stream, _) = listener4.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
+                    // CBOR {"unknown": {"data": h'0102', "nonce": h'0304'}}
+                    r#"{"data":"a167756e6b6e6f776ea26464617461420102656e6f6e6365420304"}"#.to_string()
+                } else {
+                    let st = if idx == 0 { 1 } else { QUEUE_STATUS_COMPLETED };
+                    let abi = encode_job_status_abi(st, 1_800_003_600);
+                    let cbor = encode_cbor_bstr(&abi);
+                    format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger4 = AuditLogger::capturing();
+        let appd4 = RoflAppdClient::unix(&sock4);
+        finalize_sapphire_job_verified(
+            "",
+            queue_addr,
+            &appd4,
+            &job_id,
+            CHAIN_ID_ARBITRUM,
+            &claim_cd,
+            QUEUE_STATUS_COMPLETED,
+            "completed",
+            &logger4,
+        )
+        .await
+        .expect("encrypted Sapphire CBOR unknown + on-chain COMPLETED must succeed");
+        srv4.await.unwrap();
+        let _ = std::fs::remove_file(&sock4);
+
+        let log4 = logger4.captured_output();
+        assert!(log4.contains("\"stage\":\"sapphire_finalize\""));
+        assert!(log4.contains("\"code\":\"completed\""));
+    }
+
+    #[test]
+    fn test_peer_nullified_defers_while_exit_eoa_holds_usdc_and_finalizes_when_zero() {
+        // Peer ran RailgunSmartWallet.transact and is sleeping on 600s exit jitter with $25 USDC in exitEOA
+        assert_eq!(
+            decide_peer_nullified_action(25_000_000, 25_000_000, 600),
+            PeerNullifiedAction::ArmBackupExit {
+                backup_delay_secs: 660
+            }
+        );
+        // Once exitEOA is drained by NeatExitRouter.executeWithAuth, finalize Sapphire cleanly
+        assert_eq!(
+            decide_peer_nullified_action(0, 25_000_000, 600),
+            PeerNullifiedAction::FinalizeSapphire
+        );
     }
 }

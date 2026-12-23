@@ -441,7 +441,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         shieldKey: keys.shieldKeyHex,
         recoveryAddr: keys.unshieldToOriginEoa.address,
         refundAfter,
-        maxKeeperTipUsdc: chainCfg.defaultKeeperTipUsdc,
+        maxKeeperTipUsdc: initialQuote.selection.keeperTipUsdc,
       };
       setStatus(`Computing counterfactual ${chainCfg.label} ShieldForwarder address…`);
       const [predictedForwarder, liveTreeNumber] = await Promise.all([
@@ -474,7 +474,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         maxSlippageBps: 300,
         notBefore: timings.targetDwellUnix,
         auctionDuration: 300,
-        maxKeeperTipUsdc: chainCfg.defaultKeeperTipUsdc,
+        maxKeeperTipUsdc: liveQuote.selection.keeperTipUsdc,
         gasDropSol: 0n,
         salt: intentSaltHex,
       };
@@ -540,7 +540,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         exit_params: {
           wallet_b_solana: recipientCheck.walletB,
           min_out_lamports: minOutLamports,
-          keeper_tip_usdc: Number(chainCfg.defaultKeeperTipUsdc),
+          keeper_tip_usdc: Number(liveQuote.selection.keeperTipUsdc),
           deadline_unix: timings.targetDwellUnix + 3600,
           mayan_referrer: ZERO_MAYAN_REFERRER,
           exit_router_contract: chainCfg.exitRouterAddress,

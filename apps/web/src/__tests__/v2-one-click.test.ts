@@ -5,10 +5,14 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ARB_EXIT_ROUTER,
   DEFAULT_ARB_SHIELD_FACTORY,
+  V2_ETH_MAX_KEEPER_TIP_USDC,
+  V2_ETH_MIN_KEEPER_TIP_USDC,
   V2_MAX_BETA_TRANCHE_USD,
+  V2_MAX_KEEPER_TIP_USDC,
   V2_STANDARDIZED_TIERS,
   V2_TRANCHE_TIERS_USD,
   ZERO_MAYAN_REFERRER,
+  computeDynamicEthKeeperTipUsdc,
   getV2Config,
   parseRoflRelayUrls,
   selectV2TrancheAndChain,
@@ -251,7 +255,7 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(flaggedRes.reason).toContain("OFAC");
   });
 
-  it("selects rounded Native USDC tranches, auto-routes Arb/Eth, and enforces $5,000 beta cap", () => {
+  it("selects rounded Native USDC tranches, routes < $500 strictly to Arbitrum & >= $500 to Eth L1 with dynamic L1 tips, and enforces $5,000 beta cap", () => {
     const cfg = getV2Config();
     expect(cfg.chains.arbitrum.exitRouterAddress).toBe(DEFAULT_ARB_EXIT_ROUTER);
     expect(cfg.chains.arbitrum.shieldFactoryAddress).toBe(DEFAULT_ARB_SHIELD_FACTORY);
@@ -261,20 +265,42 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     if (small.ok) {
       expect(small.trancheUsd).toBe(100);
       expect(small.chain).toBe("arbitrum");
+      expect(small.keeperTipUsdc).toBe(V2_MAX_KEEPER_TIP_USDC);
     }
 
-    const lowGweiEth = selectV2TrancheAndChain(120, 0.25);
-    expect(lowGweiEth.ok).toBe(true);
-    if (lowGweiEth.ok) {
-      expect(lowGweiEth.chain).toBe("ethereum");
+    // Even at very low Ethereum L1 gas (< 0.5 gwei), < $500 tiers MUST route strictly to Arbitrum One
+    // to blend with Arbitrum's $7.74-$499 crowd and keep keeper tips at $0.10/side.
+    for (const usd of [27, 55, 120, 270]) {
+      const lowGweiSmall = selectV2TrancheAndChain(usd, 0.1, true);
+      expect(lowGweiSmall.ok).toBe(true);
+      if (lowGweiSmall.ok) {
+        expect(lowGweiSmall.chain).toBe("arbitrum");
+        expect(lowGweiSmall.keeperTipUsdc).toBe(V2_MAX_KEEPER_TIP_USDC);
+      }
     }
 
-    const large = selectV2TrancheAndChain(600, 12);
-    expect(large.ok).toBe(true);
-    if (large.ok) {
-      expect(large.trancheUsd).toBe(500);
-      expect(large.chain).toBe("ethereum");
+    // >= $500 routes to Ethereum L1 with dynamic ~2.5x gas tip capped cleanly to [$0.35, $1.50]
+    const largeLowGas = selectV2TrancheAndChain(600, 0.1, true);
+    expect(largeLowGas.ok).toBe(true);
+    if (largeLowGas.ok) {
+      expect(largeLowGas.trancheUsd).toBe(500);
+      expect(largeLowGas.chain).toBe("ethereum");
+      expect(largeLowGas.keeperTipUsdc).toBe(750_000n); // 1.5M * 0.1 gwei * $2000 * 2.5 = $0.75
     }
+
+    const largeHighGas = selectV2TrancheAndChain(600, 12, true);
+    expect(largeHighGas.ok).toBe(true);
+    if (largeHighGas.ok) {
+      expect(largeHighGas.trancheUsd).toBe(500);
+      expect(largeHighGas.chain).toBe("ethereum");
+      expect(largeHighGas.keeperTipUsdc).toBe(V2_ETH_MAX_KEEPER_TIP_USDC); // capped at $1.50
+    }
+
+    // Verify dynamic L1 tip floor & ceiling directly
+    expect(computeDynamicEthKeeperTipUsdc(0.02)).toBe(V2_ETH_MIN_KEEPER_TIP_USDC); // $0.35 floor
+    expect(computeDynamicEthKeeperTipUsdc(0.1)).toBe(750_000n); // $0.75
+    expect(computeDynamicEthKeeperTipUsdc(5.0)).toBe(V2_ETH_MAX_KEEPER_TIP_USDC); // $1.50 ceiling
+    expect(computeDynamicEthKeeperTipUsdc(undefined)).toBe(V2_ETH_MAX_KEEPER_TIP_USDC);
 
     const tooLarge = selectV2TrancheAndChain(V2_MAX_BETA_TRANCHE_USD + 1000, 1);
     expect(tooLarge.ok).toBe(false);

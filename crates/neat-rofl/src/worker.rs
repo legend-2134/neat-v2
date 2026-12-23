@@ -495,78 +495,12 @@ pub fn process_sealed_job(
 
     let transact_calldata = encode_transact_calldata(&json_proof, &task)?;
     let exit_router_calldata = match exit_mode {
-        ExitMode::CleanModeB => {
-            if let Some(ref tb) = job.track_b_exit {
-                let exit_eoa_bytes =
-                    parse_evm_address(&job.exit_eoa).map_err(|_| "invalid_exit_eoa")?;
-                let router_addr_bytes = parse_evm_address(&job.exit_params.exit_router_contract)
-                    .map_err(|_| "invalid_router_addr")?;
-                let origin_addr_bytes = parse_evm_address(&job.unshield_to_origin_addr)
-                    .map_err(|_| "invalid_origin_addr")?;
-                let tb_params = TrackBExitParams {
-                    dest_solana_wallet: parse_bytes32(&tb.dest_solana_wallet)
-                        .map_err(|_| "invalid_dest_solana_wallet")?,
-                    exit_recovery_eoa: parse_evm_address(&tb.exit_recovery_eoa)
-                        .map_err(|_| "invalid_exit_recovery_eoa")?,
-                    max_slippage_bps: tb.max_slippage_bps,
-                    not_before: tb.not_before,
-                    auction_duration: tb.auction_duration,
-                    max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
-                    gas_drop_sol: tb.gas_drop_sol,
-                    salt: parse_bytes32(&tb.salt).map_err(|_| "invalid_exit_salt")?,
-                };
-                crate::policy::validate_track_b_exit_params(
-                    &tb_params,
-                    router_addr_bytes,
-                    origin_addr_bytes,
-                    job.tranche_usdc,
-                )
-                .map_err(|code| {
-                    logger.log(&job_id_hex, chain.chain_id(), "track_b_policy", code);
-                    code.to_string()
-                })?;
-                if tb_params.exit_recovery_eoa == exit_eoa_bytes {
-                    logger.log(
-                        &job_id_hex,
-                        chain.chain_id(),
-                        "track_b_policy",
-                        "exit_recovery_equals_exit_eoa",
-                    );
-                    return Err("exit_recovery_equals_exit_eoa".to_string());
-                }
-                let tb_auth = TrackBEip3009Auth {
-                    valid_after: job.eip3009_auth.valid_after,
-                    valid_before: job.eip3009_auth.valid_before,
-                    nonce: parse_bytes32(&job.eip3009_auth.nonce)
-                        .map_err(|_| "invalid_eip3009_nonce")?,
-                    v: job.eip3009_auth.v,
-                    r: parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_eip3009_r")?,
-                    s: parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_eip3009_s")?,
-                };
-                let intent_sig_bytes = hex::decode(
-                    job.exit_intent_sig
-                        .strip_prefix("0x")
-                        .unwrap_or(&job.exit_intent_sig),
-                )
-                .map_err(|_| "invalid_exit_intent_sig_hex")?;
-                Some(encode_execute_with_auth_calldata(
-                    exit_mode,
-                    exit_eoa_bytes,
-                    job.tranche_usdc,
-                    &tb_params,
-                    &tb_auth,
-                    &intent_sig_bytes,
-                )?)
-            } else {
-                Some(encode_neat_exit_router_execute_with_auth(
-                    exit_mode,
-                    &job.eip3009_auth,
-                    &job.exit_params,
-                    &job.exit_intent_sig,
-                    b"mayan_swift_mode_b_calldata",
-                )?)
-            }
-        }
+        ExitMode::CleanModeB => Some(build_clean_exit_router_calldata(
+            &job,
+            &job_id_hex,
+            chain.chain_id(),
+            logger,
+        )?),
         ExitMode::AbortedUnshieldToOrigin => {
             // Hard invariant: NeatExitRouter is NEVER constructed for AbortedUnshieldToOrigin
             None
@@ -592,6 +526,87 @@ pub fn process_sealed_job(
         sapphire_claim_calldata,
         private_rpc_url,
     })))
+}
+
+/// Build validated `NeatExitRouter.executeWithAuth(...)` calldata for a Clean Mode B job.
+/// Shared between primary `process_sealed_job` execution and multi-replica backup exit arming.
+pub fn build_clean_exit_router_calldata(
+    job: &crate::crypto::RoflJobPayload,
+    job_id_hex: &str,
+    chain_id: u64,
+    logger: &AuditLogger,
+) -> Result<Vec<u8>, String> {
+    if let Some(ref tb) = job.track_b_exit {
+        let exit_eoa_bytes = parse_evm_address(&job.exit_eoa).map_err(|_| "invalid_exit_eoa")?;
+        let router_addr_bytes =
+            parse_evm_address(&job.exit_params.exit_router_contract)
+                .map_err(|_| "invalid_router_addr")?;
+        let origin_addr_bytes = parse_evm_address(&job.unshield_to_origin_addr)
+            .map_err(|_| "invalid_origin_addr")?;
+        let tb_params = TrackBExitParams {
+            dest_solana_wallet: parse_bytes32(&tb.dest_solana_wallet)
+                .map_err(|_| "invalid_dest_solana_wallet")?,
+            exit_recovery_eoa: parse_evm_address(&tb.exit_recovery_eoa)
+                .map_err(|_| "invalid_exit_recovery_eoa")?,
+            max_slippage_bps: tb.max_slippage_bps,
+            not_before: tb.not_before,
+            auction_duration: tb.auction_duration,
+            max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
+            gas_drop_sol: tb.gas_drop_sol,
+            salt: parse_bytes32(&tb.salt).map_err(|_| "invalid_exit_salt")?,
+        };
+        crate::policy::validate_track_b_exit_params(
+            &tb_params,
+            router_addr_bytes,
+            origin_addr_bytes,
+            job.tranche_usdc,
+        )
+        .map_err(|code| {
+            logger.log(job_id_hex, chain_id, "track_b_policy", code);
+            code.to_string()
+        })?;
+        if tb_params.exit_recovery_eoa == exit_eoa_bytes {
+            logger.log(
+                job_id_hex,
+                chain_id,
+                "track_b_policy",
+                "exit_recovery_equals_exit_eoa",
+            );
+            return Err("exit_recovery_equals_exit_eoa".to_string());
+        }
+        let tb_auth = TrackBEip3009Auth {
+            valid_after: job.eip3009_auth.valid_after,
+            valid_before: job.eip3009_auth.valid_before,
+            nonce: parse_bytes32(&job.eip3009_auth.nonce).map_err(|_| "invalid_eip3009_nonce")?,
+            v: job.eip3009_auth.v,
+            r: parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_eip3009_r")?,
+            s: parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_eip3009_s")?,
+        };
+        let intent_sig_bytes = hex::decode(
+            job.exit_intent_sig
+                .strip_prefix("0x")
+                .unwrap_or(&job.exit_intent_sig),
+        )
+        .map_err(|_| "invalid_exit_intent_sig_hex")?;
+        encode_execute_with_auth_calldata(
+            ExitMode::CleanModeB,
+            exit_eoa_bytes,
+            job.tranche_usdc,
+            &tb_params,
+            &tb_auth,
+            &intent_sig_bytes,
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        encode_neat_exit_router_execute_with_auth(
+            ExitMode::CleanModeB,
+            &job.eip3009_auth,
+            &job.exit_params,
+            &job.exit_intent_sig,
+            b"mayan_swift_mode_b_calldata",
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// Options for `neat-rofl --dry-run-fork`.
