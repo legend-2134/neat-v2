@@ -738,7 +738,13 @@ export async function fetchV2AllInQuote(params: {
         fetchEthGasGwei(params.cfg.chains.ethereum.rpcUrls),
       ]);
       const approxInputUsd = inputAsset === "USDC" ? inputFloat : inputFloat * solUsdPrice;
-      const selection = selectV2TrancheAndChain(approxInputUsd, ethGwei, ethConfigured);
+      const selection = selectV2TrancheAndChain(
+        approxInputUsd,
+        ethGwei,
+        ethConfigured,
+        undefined,
+        (tier, chain) => computeDepositTargetUsdc(tier, chain, inputAsset).targetUsdc,
+      );
       if (!selection.ok) {
         throw new Error(selection.message);
       }

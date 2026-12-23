@@ -346,6 +346,7 @@ export function selectV2TrancheAndChain(
   ethL1GasGwei?: number,
   ethContractsConfigured = true,
   ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
+  customTargetUsdcFn?: (tier: number, chain: V2ChainKey) => bigint,
 ): TrancheSelection | TrancheSelectionError {
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
@@ -358,6 +359,15 @@ export function selectV2TrancheAndChain(
     };
   }
 
+  const requiredUsdFor = (tier: number, candidateChain: V2ChainKey): number => {
+    if (customTargetUsdcFn) {
+      return Number(customTargetUsdcFn(tier, candidateChain)) / 1e6;
+    }
+    const sizing =
+      V2_STANDARDIZED_TIERS[candidateChain][tier] ?? getStandardizedTierSizing(tier, candidateChain);
+    return (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
+  };
+
   let picked = 0;
   let pickedChain: V2ChainKey = "arbitrum";
   for (const tier of V2_TRANCHE_TIERS_USD) {
@@ -365,9 +375,7 @@ export function selectV2TrancheAndChain(
       ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
         ? "ethereum"
         : "arbitrum";
-    const sizing = V2_STANDARDIZED_TIERS[candidateChain][tier];
-    const minRequiredUsd = (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
-    if (usdEstimate >= minRequiredUsd) {
+    if (usdEstimate >= requiredUsdFor(tier, candidateChain)) {
       picked = tier;
       pickedChain = candidateChain;
     }
@@ -379,9 +387,7 @@ export function selectV2TrancheAndChain(
   if (usdEstimate >= 1_250_000) {
     let candidate = Math.floor(usdEstimate / stepUsd) * stepUsd;
     while (candidate > 1_000_000) {
-      const sizing = getStandardizedTierSizing(candidate, whaleChain);
-      const minRequiredUsd = (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
-      if (usdEstimate >= minRequiredUsd) {
+      if (usdEstimate >= requiredUsdFor(candidate, whaleChain)) {
         picked = candidate;
         pickedChain = whaleChain;
         break;
@@ -391,11 +397,11 @@ export function selectV2TrancheAndChain(
   }
 
   if (picked === 0) {
-    const minTarget = Number(V2_STANDARDIZED_TIERS.arbitrum[25].standardizedLeg1TargetUsdc) / 1e6;
+    const minTarget = requiredUsdFor(25, "arbitrum");
     return {
       ok: false,
       code: "below_min",
-      message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget * 1.005)} in SOL).`,
+      message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget)} minimum).`,
     };
   }
 
