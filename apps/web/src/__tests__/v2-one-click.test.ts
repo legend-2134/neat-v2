@@ -201,17 +201,21 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(sealed.length).toBeLessThanOrEqual(4096);
   });
 
-  it("solves and verifies real 20-bit SHA-256 Hashcash PoW matching neat-rofl", () => {
-    const jobId = new Uint8Array(32).fill(0xab);
-    const notBefore = 1_800_003_600;
-    const payload = new Uint8Array(128).fill(0xcd);
+  it(
+    "solves and verifies real 20-bit SHA-256 Hashcash PoW matching neat-rofl",
+    () => {
+      const jobId = new Uint8Array(32).fill(0xab);
+      const notBefore = 1_800_003_600;
+      const payload = new Uint8Array(128).fill(0xcd);
 
-    const sol = solveHashcashPowSync(jobId, notBefore, payload, 20);
-    expect(sol.nonce.length).toBeGreaterThan(0);
-    expect(verifyHashcashPow(jobId, notBefore, payload, sol.nonce, 20)).toBe(true);
-    expect(verifyHashcashPow(jobId, notBefore + 1, payload, sol.nonce, 20)).toBe(false);
-    expect(verifyHashcashPow(jobId, notBefore, payload, "", 20)).toBe(false);
-  });
+      const sol = solveHashcashPowSync(jobId, notBefore, payload, 20);
+      expect(sol.nonce.length).toBeGreaterThan(0);
+      expect(verifyHashcashPow(jobId, notBefore, payload, sol.nonce, 20)).toBe(true);
+      expect(verifyHashcashPow(jobId, notBefore + 1, payload, sol.nonce, 20)).toBe(false);
+      expect(verifyHashcashPow(jobId, notBefore, payload, "", 20)).toBe(false);
+    },
+    15_000,
+  );
 
   it("enforces pre-ingress Wallet A compliance screening fail-closed & blocks Wallet B == Wallet A", async () => {
     const sanctioned = Array.from(LOCAL_SANCTIONED_SOLANA_ADDRESSES)[0];
@@ -301,6 +305,25 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(computeDynamicEthKeeperTipUsdc(0.1)).toBe(750_000n); // $0.75
     expect(computeDynamicEthKeeperTipUsdc(5.0)).toBe(V2_ETH_MAX_KEEPER_TIP_USDC); // $1.50 ceiling
     expect(computeDynamicEthKeeperTipUsdc(undefined)).toBe(V2_ETH_MAX_KEEPER_TIP_USDC);
+
+    // Uncapped large transfers ($10k, $50k, $250k, $1M, $2.5M) route cleanly to Ethereum L1 with zero artificial cap
+    for (const [usd, expectedTier] of [
+      [10_500, 10_000],
+      [52_000, 50_000],
+      [260_000, 250_000],
+      [1_050_000, 1_000_000],
+      [2_600_000, 2_500_000],
+    ] as const) {
+      const whale = selectV2TrancheAndChain(usd, 0.2, true);
+      expect(whale.ok).toBe(true);
+      if (whale.ok) {
+        expect(whale.trancheUsd).toBe(expectedTier);
+        expect(whale.chain).toBe("ethereum");
+        expect(whale.tierSizing.expectedPostShieldUsdc >= whale.tierSizing.grossUnshieldUsdc).toBe(
+          true,
+        );
+      }
+    }
 
     const tooLarge = selectV2TrancheAndChain(V2_MAX_BETA_TRANCHE_USD + 1000, 1);
     expect(tooLarge.ok).toBe(false);

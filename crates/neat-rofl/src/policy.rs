@@ -9,8 +9,9 @@ use neat_coprover::config::{
     MIN_EXIT_JITTER_SECS, NEAT_V2_MAYAN_REFERRER_HEX,
 };
 
-/// Default beta tranche ceiling (`$5,000.00` in 6-decimal USDC micro-units).
-pub const MAX_BETA_TRANCHE_USDC: u128 = 5_000_000_000;
+/// Protocol arithmetic ceiling (`$1,000,000,000` in 6-decimal USDC micro-units — strictly uncapped
+/// in practice while remaining inside JS `Number.MAX_SAFE_INTEGER` and Railgun `uint120` bounds).
+pub const MAX_BETA_TRANCHE_USDC: u128 = 1_000_000_000_000_000;
 /// Hard cap on Leg 1 `ShieldForwarderFactory` keeper tip (`$5.00` in 6-decimal USDC).
 pub const MAX_SHIELD_KEEPER_TIP_USDC: u128 = 5_000_000;
 /// Minimum 24-hour escape hatch delay (`refund_after >= created_at_unix + 86400`).
@@ -22,7 +23,10 @@ pub const MIN_SHIELD_REFUND_DELAY_SECS: u64 = 86_400;
 pub const STANDARDIZED_PRE_SHIELD_BUFFER_BPS: u128 = 125;
 pub const STANDARDIZED_ARB_KEEPER_TIP_USDC: u128 = 100_000; // $0.10
 pub const STANDARDIZED_ETH_KEEPER_TIP_USDC: u128 = 1_500_000; // $1.50
-pub const STANDARDIZED_TRANCHE_TIERS_USD: [u64; 8] = [25, 50, 100, 250, 500, 1_000, 2_500, 5_000];
+pub const STANDARDIZED_TRANCHE_TIERS_USD: [u64; 15] = [
+    25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+    1_000_000,
+];
 
 /// Canonical per-tier Leg 1 pre-shield & post-shield anonymity band specification (6-decimal USDC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,13 +42,13 @@ pub struct StandardizedTierSizing {
 }
 
 /// Compute the canonical standardized Leg 1 arrival target and tight post-shield anonymity band
-/// for a rounded tier (`$25..$5,000`) on Arbitrum (`42161`) or Ethereum (`1`).
+/// for any positive rounded tier (`$25..$1M+`) on Arbitrum (`42161`) or Ethereum (`1`).
 /// Mirrors `getStandardizedTierSizing()` in `apps/web/src/v2/config.ts` bit-for-bit.
 pub fn compute_standardized_tier_sizing(
     tranche_usd: u64,
     chain_id: u64,
 ) -> Option<StandardizedTierSizing> {
-    if !STANDARDIZED_TRANCHE_TIERS_USD.contains(&tranche_usd) {
+    if tranche_usd < 25 {
         return None;
     }
     let tranche_usdc = (tranche_usd as u128) * 1_000_000u128;

@@ -28,8 +28,8 @@ export const RAILGUN_PROXY_V2 = "0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9";
 export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
-/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (`rofl.IsAuthorizedOrigin`, Sourcify exact_match). */
-export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xE8A77316165251182496743994B546C077d91426";
+/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (uncapped v2.1, `rofl.IsAuthorizedOrigin`, Sourcify exact_match). */
+export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x28c5815413919dddfe398f724B2a31B03E9131dd";
 export const DEFAULT_LEG1_APP_FEE_BPS = 15;
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;
@@ -46,12 +46,16 @@ export const V2_ETH_GAS_TIP_MULTIPLIER = 2.5;
 export const V2_DEFAULT_ETH_USD_PRICE = 2_000;
 export const V2_REFUND_DELAY_SECS = 86_400; // 24h escape hatch
 
-/** Rounded Native USDC tranche denominations in whole USD. */
-export const V2_TRANCHE_TIERS_USD = [25, 50, 100, 250, 500, 1000, 2500, 5000] as const;
-export type V2TrancheTierUsd = (typeof V2_TRANCHE_TIERS_USD)[number];
+/** Rounded Native USDC tranche denominations in whole USD (uncapped: amounts > $1M round in $250k tiers). */
+export const V2_TRANCHE_TIERS_USD = [
+  25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+  1_000_000,
+] as const;
+export type V2TrancheTierUsd = number;
 export const V2_MIN_TRANCHE_USD = 25;
-export const V2_MAX_BETA_TRANCHE_USD = 5000;
-export const V2_MAX_BETA_TRANCHE_USDC = 5_000_000_000n; // 5,000.000000 USDC (6 decimals)
+/** Legacy export retained for backward compatibility; deposits are uncapped (protocol arithmetic ceiling $1B). */
+export const V2_MAX_BETA_TRANCHE_USD = 1_000_000_000;
+export const V2_MAX_BETA_TRANCHE_USDC = 1_000_000_000_000_000n;
 export const V2_ETH_ROUTING_THRESHOLD_USD = 500;
 
 /**
@@ -331,11 +335,11 @@ export interface TrancheSelectionError {
 }
 
 /**
- * Selects the exact rounded Native USDC tranche (`$25..$5,000`) and target chain:
+ * Selects the exact rounded Native USDC tranche (`$25..$1M+`, uncapped) and target chain:
  * - Strictly `Arbitrum USDC` for `< $500` (blending with Arbitrum's `$7.74–$499` crowd & `$0.10`/side tips)
- * - Strictly `Ethereum USDC` for `>= $500` when configured (blending with L1's `$284–$5,701` crowd,
+ * - Strictly `Ethereum USDC` for `>= $500` when configured (blending with L1's larger crowd,
  *   with dynamic `~2.5x` live L1 gas tip capped at `$1.50`/side)
- * Enforces the `$5,000` beta tranche cap cleanly and binds to the tier's standardized pre-shield target.
+ * Amounts above `$1,000,000` round cleanly to `$250,000` buckets with zero artificial deposit cap.
  */
 export function selectV2TrancheAndChain(
   usdEstimate: number,
@@ -346,15 +350,15 @@ export function selectV2TrancheAndChain(
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
   }
-  if (usdEstimate > V2_MAX_BETA_TRANCHE_USD * 1.05) {
+  if (usdEstimate > V2_MAX_BETA_TRANCHE_USD) {
     return {
       ok: false,
       code: "above_beta_cap",
-      message: `Beta tranche cap is $${V2_MAX_BETA_TRANCHE_USD.toLocaleString()} USDC per transfer.`,
+      message: `Amount exceeds maximum single-transaction protocol limit.`,
     };
   }
 
-  let picked: V2TrancheTierUsd | 0 = 0;
+  let picked = 0;
   let pickedChain: V2ChainKey = "arbitrum";
   for (const tier of V2_TRANCHE_TIERS_USD) {
     const candidateChain: V2ChainKey =
@@ -366,6 +370,23 @@ export function selectV2TrancheAndChain(
     if (usdEstimate >= minRequiredUsd) {
       picked = tier;
       pickedChain = candidateChain;
+    }
+  }
+
+  // Uncapped whale support: above $1M, snap cleanly to the largest fitting $250,000 rounded bucket
+  const whaleChain: V2ChainKey = ethContractsConfigured ? "ethereum" : "arbitrum";
+  const stepUsd = 250_000;
+  if (usdEstimate >= 1_250_000) {
+    let candidate = Math.floor(usdEstimate / stepUsd) * stepUsd;
+    while (candidate > 1_000_000) {
+      const sizing = getStandardizedTierSizing(candidate, whaleChain);
+      const minRequiredUsd = (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
+      if (usdEstimate >= minRequiredUsd) {
+        picked = candidate;
+        pickedChain = whaleChain;
+        break;
+      }
+      candidate -= stepUsd;
     }
   }
 
@@ -385,7 +406,8 @@ export function selectV2TrancheAndChain(
       ? "≥ $500 routed via Ethereum USDC"
       : "< $500 routed via Arbitrum USDC";
 
-  const tierSizing = V2_STANDARDIZED_TIERS[chain][picked];
+  const tierSizing =
+    V2_STANDARDIZED_TIERS[chain][picked] ?? getStandardizedTierSizing(picked, chain);
   const keeperTipUsdc =
     chain === "ethereum"
       ? computeDynamicEthKeeperTipUsdc(ethL1GasGwei, ethUsdPrice)

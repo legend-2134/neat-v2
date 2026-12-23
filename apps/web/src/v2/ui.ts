@@ -299,7 +299,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const raw = $<HTMLInputElement>("v2-amount")?.value.trim() ?? "";
     if (!raw) {
       lastQuote = null;
-      renderQuotePreview(null, "Enter a SOL amount (min ~$26 / max $5,000 USDC).");
+      renderQuotePreview(null, "Enter a SOL amount (min ~$26 USDC).");
       return;
     }
     let lamports: bigint;
