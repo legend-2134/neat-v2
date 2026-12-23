@@ -1,9 +1,9 @@
-# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.1.0 Uncapped Dual-Chain Multi-RPC).
+# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.2.0 Uncapped Multi-Wallet Chained Splits).
 # Pinned immutable linux/amd64 SHA-256 digest — never use `:latest` tags in TDX enclaves.
 
 services:
   neat-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:337aa0d4ca74e7a5d75b295ffb32ba0dd66c78811802d249a94f23b8257b2781"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:37fc6e5a6fe80e6e3516935ad47b903032a9ce5abccb71d6f31aa5262bf4eb65"
     platform: linux/amd64
     # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
     # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,

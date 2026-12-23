@@ -21,7 +21,7 @@ import {
   toUtf8Bytes,
   type Wallet,
 } from "ethers";
-import { base58Decode } from "../base58";
+import { base58Decode, base64ToBytes, bytesToBase64 } from "../base58";
 import { ZERO_MAYAN_REFERRER } from "./config";
 
 const abi = AbiCoder.defaultAbiCoder();
@@ -149,6 +149,119 @@ export interface RoflJobPayloadWire {
     gas_drop_sol: number;
     salt: string;
   };
+  /** Compact base64-encoded extra chained exit legs (leg 1..N-1, up to 8 wallets total). */
+  split_legs_b64?: string;
+}
+
+export const MAX_SPLIT_LEGS = 8;
+export const COMPACT_SPLIT_LEG_BYTES = 224;
+
+export interface CompactSplitLegInput {
+  destSolanaWalletHex: string; // bytes32 hex
+  trancheUsdc: bigint;
+  minOutLamports: bigint;
+  notBefore: number;
+  exitJitterSecs: number;
+  exitEoaAddress: string; // 20-byte EVM address
+  randomChange: bigint; // 128-bit positive bigint
+  eip3009RHex: string; // bytes32
+  eip3009SHex: string; // bytes32
+  eip3009V: number;
+  exitIntentSigHex: string; // 65-byte sig hex
+}
+
+/** Deterministic EIP-3009 nonce for extra split leg `legIndex >= 1` (matches Rust `derive_split_leg_auth_nonce`). */
+export function deriveSplitLegAuthNonce(jobIdHex: string, legIndex: number): string {
+  return keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex.toLowerCase()}:${legIndex}`));
+}
+
+/** Deterministic EIP-712 salt for extra split leg `legIndex >= 1` (matches Rust `derive_split_leg_intent_salt`). */
+export function deriveSplitLegIntentSalt(jobIdHex: string, legIndex: number): string {
+  return keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex.toLowerCase()}:${legIndex}`));
+}
+
+function writeBigUint64BE(buf: Uint8Array, offset: number, val: bigint): void {
+  if (val < 0n || val > 0xffff_ffff_ffff_ffffn) {
+    throw new Error("u64 out of range in compact split leg");
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setBigUint64(offset, val, false);
+}
+
+function writeBigUint128BE(buf: Uint8Array, offset: number, val: bigint): void {
+  if (val < 0n || val >= 1n << 128n) {
+    throw new Error("u128 out of range in compact split leg");
+  }
+  const hi = val >> 64n;
+  const lo = val & 0xffff_ffff_ffff_ffffn;
+  writeBigUint64BE(buf, offset, hi);
+  writeBigUint64BE(buf, offset + 8, lo);
+}
+
+/** Packs extra split legs (`1..N-1`) into compact 224-byte/leg standard base64 matching Rust `encode_split_legs_b64`. */
+export function encodeSplitLegsBase64(legs: readonly CompactSplitLegInput[]): string {
+  if (legs.length >= MAX_SPLIT_LEGS) {
+    throw new Error(`Maximum ${MAX_SPLIT_LEGS} destination wallets supported per job`);
+  }
+  const raw = new Uint8Array(legs.length * COMPACT_SPLIT_LEG_BYTES);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    const base = i * COMPACT_SPLIT_LEG_BYTES;
+    const dest = getBytes(leg.destSolanaWalletHex);
+    const eoa = getBytes(getAddress(leg.exitEoaAddress));
+    const r = getBytes(leg.eip3009RHex);
+    const s = getBytes(leg.eip3009SHex);
+    const sig = getBytes(leg.exitIntentSigHex);
+    if (dest.length !== 32) throw new Error("destSolanaWallet must be 32 bytes");
+    if (eoa.length !== 20) throw new Error("exitEoa must be 20 bytes");
+    if (r.length !== 32 || s.length !== 32) throw new Error("EIP-3009 r/s must be 32 bytes");
+    if (sig.length !== 65) throw new Error("exitIntentSig must be 65 bytes");
+
+    raw.set(dest, base);
+    writeBigUint64BE(raw, base + 32, leg.trancheUsdc);
+    writeBigUint64BE(raw, base + 40, leg.minOutLamports);
+    writeBigUint64BE(raw, base + 48, BigInt(leg.notBefore));
+    view.setUint16(base + 56, leg.exitJitterSecs, false);
+    raw.set(eoa, base + 58);
+    writeBigUint128BE(raw, base + 78, leg.randomChange);
+    raw.set(r, base + 94);
+    raw.set(s, base + 126);
+    raw[base + 158] = leg.eip3009V & 0xff;
+    raw.set(sig, base + 159);
+  }
+  return bytesToBase64(raw);
+}
+
+/** Decodes `split_legs_b64` back into structured split legs (for round-trip tests & auditing). */
+export function decodeSplitLegsBase64(b64: string): CompactSplitLegInput[] {
+  const raw = base64ToBytes(b64.trim());
+  if (raw.length === 0) return [];
+  if (raw.length % COMPACT_SPLIT_LEG_BYTES !== 0) {
+    throw new Error("Invalid compact split legs length");
+  }
+  const count = raw.length / COMPACT_SPLIT_LEG_BYTES;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out: CompactSplitLegInput[] = [];
+  for (let i = 0; i < count; i++) {
+    const base = i * COMPACT_SPLIT_LEG_BYTES;
+    const hi = view.getBigUint64(base + 78, false);
+    const lo = view.getBigUint64(base + 86, false);
+    out.push({
+      destSolanaWalletHex: hexlify(raw.slice(base, base + 32)),
+      trancheUsdc: view.getBigUint64(base + 32, false),
+      minOutLamports: view.getBigUint64(base + 40, false),
+      notBefore: Number(view.getBigUint64(base + 48, false)),
+      exitJitterSecs: view.getUint16(base + 56, false),
+      exitEoaAddress: getAddress(hexlify(raw.slice(base + 58, base + 78))),
+      randomChange: (hi << 64n) | lo,
+      eip3009RHex: hexlify(raw.slice(base + 94, base + 126)),
+      eip3009SHex: hexlify(raw.slice(base + 126, base + 158)),
+      eip3009V: raw[base + 158],
+      exitIntentSigHex: hexlify(raw.slice(base + 159, base + 224)),
+    });
+  }
+  return out;
 }
 
 /** Converts a Solana base58 public key into 32-byte `0x...` hex (`bytes32`). */

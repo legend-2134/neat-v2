@@ -106,19 +106,33 @@
             </div>
             <div class="asset">
               <div class="row">
-                <label for="v2-dest">Recipient (Solana Wallet B)</label>
-                <span class="meta">Receives private SOL</span>
+                <label for="v2-dest">Recipients (Solana Wallets)</label>
+                <span class="meta" id="v2-split-summary">100% · 1 wallet</span>
               </div>
-              <div class="row">
-                <input
-                  id="v2-dest"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Paste fresh Solana destination address"
-                />
+              <div id="v2-dest-list" class="v2-dest-list">
+                <div class="row v2-dest-row" data-v2-dest-row>
+                  <input
+                    id="v2-dest"
+                    data-v2-dest
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Paste fresh Solana destination address"
+                  />
+                  <span class="badge v2-share-badge" data-v2-share>100%</span>
+                </div>
+              </div>
+              <div class="row v2-split-controls">
+                <button id="v2-add-dest" class="link" type="button">+ Add recipient (up to 8)</button>
+                <div id="v2-split-tools" class="v2-split-tools" hidden>
+                  <div class="v2-asset-toggle" role="group" aria-label="Split mode">
+                    <button id="v2-split-rand" type="button" aria-pressed="true">Randomized %</button>
+                    <button id="v2-split-equal" type="button" aria-pressed="false">Equal</button>
+                  </div>
+                  <button id="v2-reroll-split" type="button">Re-roll %</button>
+                </div>
               </div>
               <p id="v2-dest-hint" class="small">
-                Use a fresh destination Solana wallet (never linked to your source wallet).
+                Use fresh destination Solana wallets (never linked to your source wallet). Multi-wallet splits stagger exits across hours automatically.
               </p>
               <details id="v2-refund-drawer" class="v2-refund-drawer">
                 <summary>Optional Refund Solana Address (if deposit expires/underpays)</summary>

@@ -104,6 +104,7 @@ mod tests {
             },
             shield_forwarder: None,
             track_b_exit: None,
+            split_legs_b64: None,
         };
         (p, job_id)
     }
@@ -817,5 +818,305 @@ mod tests {
             serde_json::to_string_pretty(&vec_json).unwrap() + "\n",
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_multi_wallet_8_legs_fits_4096_and_policy_isolation() {
+        use crate::crypto::{
+            encode_split_legs_b64, CompactSplitLeg, MAX_SEALED_PAYLOAD_BYTES, MAX_SPLIT_LEGS,
+        };
+        let appd = RoflAppdClient::local_dev_mock("multi-split-8");
+        let keys = appd.derive_enclave_keys().await.unwrap();
+
+        let (mut p, job_id) = sample_payload();
+        p.tranche_usdc = 500_000_000;
+        p.eip3009_auth.value = 500_000_000;
+        p.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "aa".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: p.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 100_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "cc".repeat(32)),
+        });
+
+        let mut extra = Vec::new();
+        for i in 1..MAX_SPLIT_LEGS {
+            let mut dest = [0u8; 32];
+            dest[0] = (i as u8) + 1;
+            dest[31] = 0x55;
+            let mut eoa = [0u8; 20];
+            eoa[0] = 0x90;
+            eoa[19] = i as u8;
+            extra.push(CompactSplitLeg {
+                dest_solana_wallet: dest,
+                tranche_usdc: 500_000_000 + (i as u128) * 100_000_000,
+                min_out_lamports: 1_000_000,
+                not_before: p.target_dwell_unix + (i as u64) * 900,
+                exit_jitter_secs: 180 + (i as u64) * 30,
+                exit_eoa: eoa,
+                random_change: 100_000 + i as u128,
+                eip3009_r: [0x11; 32],
+                eip3009_s: [0x22; 32],
+                eip3009_v: 27,
+                exit_intent_sig: [0x33; 65],
+            });
+        }
+        p.split_legs_b64 = Some(encode_split_legs_b64(&extra).unwrap());
+
+        // 1. Validate 8-wallet sealed payload fits strictly within NeatJobQueue.MAX_PAYLOAD_BYTES (4096)
+        let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &p).unwrap();
+        assert!(
+            sealed.len() <= MAX_SEALED_PAYLOAD_BYTES,
+            "8-wallet sealed payload {} exceeded 4096 bytes",
+            sealed.len()
+        );
+        let opened = open_job_payload(&keys.x25519_secret(), &job_id, &sealed).unwrap();
+        validate_enclave_job_policy(&opened, EnclavePolicy::default()).unwrap();
+        let resolved = opened.resolve_exit_legs().unwrap();
+        assert_eq!(resolved.len(), MAX_SPLIT_LEGS);
+
+        // 2. Reject duplicate exit_eoa across legs (Lean Theorem 17)
+        let mut dup_extra = extra.clone();
+        dup_extra[1].exit_eoa = dup_extra[0].exit_eoa;
+        let mut bad_dup = p.clone();
+        bad_dup.split_legs_b64 = Some(encode_split_legs_b64(&dup_extra).unwrap());
+        assert_eq!(
+            validate_enclave_job_policy(&bad_dup, EnclavePolicy::default()),
+            Err("duplicate_split_exit_eoa")
+        );
+
+        // 3. Reject non-monotone schedule (Lean Theorem 15)
+        let mut bad_sched_extra = extra.clone();
+        bad_sched_extra[1].not_before = bad_sched_extra[0].not_before - 1;
+        let mut bad_sched = p.clone();
+        bad_sched.split_legs_b64 = Some(encode_split_legs_b64(&bad_sched_extra).unwrap());
+        assert_eq!(
+            validate_enclave_job_policy(&bad_sched, EnclavePolicy::default()),
+            Err("split_schedule_not_monotone_or_below_dwell")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chained_3_wallet_split_groth16_proving_and_ppoi_fail_closed() {
+        use crate::crypto::{encode_split_legs_b64, CompactSplitLeg};
+        use crate::queue::PendingQueueJob;
+        use crate::worker::{
+            compute_total_gross_for_legs, process_sealed_job_leg, RoflJobOutcome, RoflProverEngine,
+        };
+        use ark_bn254::Fr as Bn254Fr;
+        use neat_coprover::bjj::{BabyJubFr, BjjPoint};
+        use neat_coprover::config::{parse_evm_address, ARBITRUM_NATIVE_USDC_HEX};
+        use neat_coprover::merkle::{evm_address_to_fr, PoseidonMerkleTree, ShieldRecord};
+        use neat_coprover::mpc::ExitMode;
+        use neat_coprover::poseidon::{poseidon2, poseidon3};
+        use neat_coprover::ppoi::PpoiCleanSetSnapshot;
+        use std::collections::HashSet;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let wasm_path = repo_root.join("spikes/co-railgun/artifacts/01x02.wasm");
+        let zkey_path = repo_root.join("spikes/co-railgun/artifacts/01x02.zkey");
+        if !wasm_path.exists() || !zkey_path.exists() {
+            return;
+        }
+
+        let engine = RoflProverEngine::load(&wasm_path, &zkey_path).unwrap();
+        let appd = RoflAppdClient::local_dev_mock("chained-3-split");
+        let keys = appd.derive_enclave_keys().await.unwrap();
+        let logger = AuditLogger::capturing();
+
+        let sk = BabyJubFr::from(123456789u64);
+        let pub_key = BjjPoint::base8().mul_bjj_scalar(sk);
+        let null_key = Bn254Fr::from(987654321u64);
+        let mpk = poseidon3(pub_key.x, pub_key.y, null_key);
+        let rand_in = Bn254Fr::from(11111u64);
+        let npk = poseidon2(mpk, rand_in);
+        let token_addr = parse_evm_address(ARBITRUM_NATIVE_USDC_HEX).unwrap();
+        let token_fr = evm_address_to_fr(&token_addr);
+
+        let (mut payload, job_id) = sample_payload();
+        // Randomized 3-wallet split of $1000: $370 + $415 + $215 = $1000
+        let leg_amounts: [u128; 3] = [370_000_000, 415_000_000, 215_000_000];
+        payload.tranche_usdc = leg_amounts[0];
+        payload.eip3009_auth.value = leg_amounts[0];
+        payload.spending_key_scalar_dec = sk.to_string();
+        payload.public_key_x_dec = pub_key.x.to_string();
+        payload.public_key_y_dec = pub_key.y.to_string();
+        payload.nullifying_key_dec = null_key.to_string();
+        payload.npk_dec = npk.to_string();
+        payload.random_in_dec = rand_in.to_string();
+        payload.random_change_dec = "22222".to_string();
+        payload.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "a1".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: payload.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 100_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "cc".repeat(32)),
+        });
+
+        let extra = vec![
+            CompactSplitLeg {
+                dest_solana_wallet: [0xb2; 32],
+                tranche_usdc: leg_amounts[1],
+                min_out_lamports: 1_000_000,
+                not_before: payload.target_dwell_unix + 1200,
+                exit_jitter_secs: 240,
+                exit_eoa: [0x41; 20],
+                random_change: 33333,
+                eip3009_r: [0x11; 32],
+                eip3009_s: [0x22; 32],
+                eip3009_v: 27,
+                exit_intent_sig: [0x33; 65],
+            },
+            CompactSplitLeg {
+                dest_solana_wallet: [0xc3; 32],
+                tranche_usdc: leg_amounts[2],
+                min_out_lamports: 1_000_000,
+                not_before: payload.target_dwell_unix + 2700,
+                exit_jitter_secs: 300,
+                exit_eoa: [0x42; 20],
+                random_change: 44444,
+                eip3009_r: [0x11; 32],
+                eip3009_s: [0x22; 32],
+                eip3009_v: 27,
+                exit_intent_sig: [0x33; 65],
+            },
+        ];
+        payload.split_legs_b64 = Some(encode_split_legs_b64(&extra).unwrap());
+
+        let all_legs = payload.resolve_exit_legs().unwrap();
+        let total_gross = compute_total_gross_for_legs(&all_legs, 25).unwrap();
+        let initial_shield_val = total_gross + 5_000_000; // +$5 private leftover buffer
+
+        let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload).unwrap();
+        let pending = PendingQueueJob {
+            job_id,
+            not_before: payload.target_dwell_unix,
+            encrypted_payload: sealed,
+        };
+
+        let mut tree = PoseidonMerkleTree::new(2);
+        let shield_commit = poseidon3(npk, token_fr, Bn254Fr::from(initial_shield_val));
+        tree.insert_leaf(0, shield_commit);
+        tree.shields.push(ShieldRecord {
+            block_number: 1,
+            tx_hash: "0x01".to_string(),
+            tree_number: 2,
+            leaf_index: 0,
+            npk,
+            token_address: token_addr,
+            value: initial_shield_val,
+            commitment_hash: shield_commit,
+        });
+
+        let clean_ppoi = PpoiCleanSetSnapshot {
+            chain_id: CHAIN_ID_ARBITRUM,
+            tree_number: 2,
+            clean_set_root_hex: "0x01".to_string(),
+            providers: vec!["ChainalysisOFAC".to_string()],
+            fetched_at_unix: payload.target_dwell_unix + 5000,
+            clean_leaf_indices: HashSet::from([0]),
+            flagged_leaf_indices: HashSet::new(),
+        };
+
+        // Leg 1 before Leg 0's change commitment is in tree must return WaitingForChangeCommit
+        let early_leg1 = process_sealed_job_leg(
+            &pending,
+            1,
+            &keys,
+            &engine,
+            &tree,
+            &clean_ppoi,
+            25,
+            0,
+            None,
+            "https://arb1.arbitrum.io/rpc",
+            "https://rpc.flashbots.net/fast",
+            EnclavePolicy::default(),
+            0,
+            payload.target_dwell_unix + 5000,
+            7200,
+            &logger,
+        )
+        .unwrap();
+        assert!(matches!(early_leg1, RoflJobOutcome::WaitingForChangeCommit));
+
+        // Prove all 3 chained legs sequentially, inserting each leg's commitment_out_0 into the Merkle tree!
+        for (idx, expected_net) in leg_amounts.iter().enumerate() {
+            let out = process_sealed_job_leg(
+                &pending,
+                idx,
+                &keys,
+                &engine,
+                &tree,
+                &clean_ppoi,
+                25,
+                0,
+                None,
+                "https://arb1.arbitrum.io/rpc",
+                "https://rpc.flashbots.net/fast",
+                EnclavePolicy::default(),
+                0,
+                payload.target_dwell_unix + 5000,
+                7200,
+                &logger,
+            )
+            .unwrap();
+            let RoflJobOutcome::Proved(proved) = out else {
+                panic!("leg {idx} expected Proved, got {out:?}");
+            };
+            assert_eq!(proved.exit_mode, ExitMode::CleanModeB);
+            assert_eq!(proved.task.net_unshield_usdc, *expected_net);
+            assert_eq!(proved.task.unshield_recipient, all_legs[idx].exit_eoa);
+            assert!(proved.exit_router_calldata.is_some());
+            // Anchor private change UTXO into tree for next chained leg!
+            tree.insert_leaf((idx as u32) + 1, proved.task.commitment_out_0);
+        }
+
+        // Flagged PPOI on initial shield MUST hard-abort to origin on Leg 0 with ZERO router calldata (Lean Theorem 16)
+        let flagged_ppoi = PpoiCleanSetSnapshot {
+            chain_id: CHAIN_ID_ARBITRUM,
+            tree_number: 2,
+            clean_set_root_hex: "0x01".to_string(),
+            providers: vec!["ChainalysisOFAC".to_string()],
+            fetched_at_unix: payload.target_dwell_unix + 5000,
+            clean_leaf_indices: HashSet::new(),
+            flagged_leaf_indices: HashSet::from([0]),
+        };
+        let aborted = process_sealed_job_leg(
+            &pending,
+            0,
+            &keys,
+            &engine,
+            &tree,
+            &flagged_ppoi,
+            25,
+            0,
+            None,
+            "https://arb1.arbitrum.io/rpc",
+            "https://rpc.flashbots.net/fast",
+            EnclavePolicy::default(),
+            0,
+            payload.target_dwell_unix + 5000,
+            7200,
+            &logger,
+        )
+        .unwrap();
+        let RoflJobOutcome::Proved(ab) = aborted else {
+            panic!("expected hard abort Proved");
+        };
+        assert_eq!(ab.exit_mode, ExitMode::AbortedUnshieldToOrigin);
+        assert!(ab.exit_router_calldata.is_none());
+        assert_eq!(ab.task.gross_unshield_usdc, initial_shield_val);
     }
 }

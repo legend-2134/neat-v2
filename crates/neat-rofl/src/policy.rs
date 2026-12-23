@@ -176,6 +176,61 @@ pub fn validate_enclave_job_policy(
     parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_auth_r")?;
     parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_auth_s")?;
 
+    // Validate multi-wallet split legs (if present): enforce Lean 4 Theorems 14, 15, and 17
+    if job.split_legs_b64.is_some() {
+        let legs = job.resolve_exit_legs()?;
+        if legs.is_empty() || legs.len() > crate::crypto::MAX_SPLIT_LEGS {
+            return Err("too_many_split_legs");
+        }
+        let mut total_tranche: u128 = 0;
+        let mut seen_eoas = std::collections::HashSet::with_capacity(legs.len());
+        let mut seen_nonces = std::collections::HashSet::with_capacity(legs.len());
+        let mut seen_salts = std::collections::HashSet::with_capacity(legs.len());
+        let mut prev_not_before = job.created_at_unix.saturating_add(min_dwell);
+        let recovery_eoa = job
+            .track_b_exit
+            .as_ref()
+            .and_then(|tb| parse_evm_address(&tb.exit_recovery_eoa).ok())
+            .ok_or("split_legs_require_track_b_exit")?;
+
+        for leg in &legs {
+            if leg.tranche_usdc == 0 {
+                return Err("zero_tranche_rejected");
+            }
+            total_tranche = total_tranche
+                .checked_add(leg.tranche_usdc)
+                .ok_or("split_tranche_overflow")?;
+            if total_tranche > policy.max_tranche_usdc {
+                return Err("tranche_exceeds_beta_cap");
+            }
+            if leg.not_before < prev_not_before {
+                return Err("split_schedule_not_monotone_or_below_dwell");
+            }
+            prev_not_before = leg.not_before;
+            if !(MIN_EXIT_JITTER_SECS..=MAX_EXIT_JITTER_SECS).contains(&leg.exit_jitter_secs) {
+                return Err("exit_jitter_out_of_bounds");
+            }
+            if leg.exit_eoa == [0u8; 20]
+                || leg.exit_eoa == origin_addr
+                || leg.exit_eoa == recovery_eoa
+            {
+                return Err("exit_eoa_equals_origin_rejected");
+            }
+            if !seen_eoas.insert(leg.exit_eoa) {
+                return Err("duplicate_split_exit_eoa");
+            }
+            if !seen_nonces.insert(leg.auth_nonce) || !seen_salts.insert(leg.intent_salt) {
+                return Err("duplicate_split_nonce_or_salt");
+            }
+            if leg.dest_solana_wallet == [0u8; 32] {
+                return Err("zero_dest_solana_wallet");
+            }
+            if leg.random_change_dec == "0" || leg.random_change_dec.is_empty() {
+                return Err("invalid_random_change");
+            }
+        }
+    }
+
     if let Some(sf) = &job.shield_forwarder {
         validate_shield_forwarder_policy(job, sf, None, None)?;
     }

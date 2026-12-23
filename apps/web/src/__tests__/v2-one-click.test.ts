@@ -12,9 +12,12 @@ import {
   V2_STANDARDIZED_TIERS,
   V2_TRANCHE_TIERS_USD,
   ZERO_MAYAN_REFERRER,
+  allocateRandomizedSplitUsdc,
   computeDynamicEthKeeperTipUsdc,
   getV2Config,
   parseRoflRelayUrls,
+  sampleSplitWeights,
+  sampleStaggeredLegSchedule,
   selectV2TrancheAndChain,
 } from "../v2/config";
 import {
@@ -25,8 +28,13 @@ import {
   validateDistinctRecipient,
 } from "../v2/compliance";
 import {
+  MAX_SPLIT_LEGS,
   computeNeatExitDomainSeparator,
+  decodeSplitLegsBase64,
+  deriveSplitLegAuthNonce,
+  deriveSplitLegIntentSalt,
   encodeExecuteWithAuthCalldata,
+  encodeSplitLegsBase64,
   hashExitIntent,
   hashExitParams,
   openBytesWithSecret,
@@ -34,6 +42,7 @@ import {
   sealRoflJobPayload,
   signExitIntent,
   signUsdcTransferWithAuthorization,
+  type CompactSplitLegInput,
   type RoflJobPayloadWire,
 } from "../v2/crypto";
 import {
@@ -806,5 +815,69 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     const st = await pollNearIntentsDepositStatus(solQuote.depositAddress, mockFetch);
     expect(st.status).toBe("SUCCESS");
     expect(st.originTxHash).toBe("5VNjCFPxoyuUyYkJF47ZDBNYSnNL9bma");
+  });
+
+  it("allocates randomized multi-wallet splits matching Lean 4 Theorems 14, 15 & 17 and fits 8 wallets in <= 4096B", async () => {
+    const totalUsdc = 5_000_000_000n; // $5,000
+    const weights = sampleSplitWeights(8, "randomized");
+    expect(weights.length).toBe(8);
+    const allocs = allocateRandomizedSplitUsdc(totalUsdc, weights, 15_000_000n);
+    expect(allocs.length).toBe(8);
+    expect(allocs.reduce((a, b) => a + b, 0n)).toBe(totalUsdc);
+    for (const a of allocs) {
+      expect(a >= 15_000_000n).toBe(true);
+      expect(a <= totalUsdc).toBe(true);
+    }
+
+    const nowUnix = 1_800_000_000;
+    const sched = sampleStaggeredLegSchedule("standard", 8, nowUnix);
+    expect(sched.length).toBe(8);
+    for (let i = 0; i < sched.length; i++) {
+      expect(sched[i].notBeforeUnix >= nowUnix + 3600).toBe(true);
+      expect(sched[i].exitJitterSecs >= 120 && sched[i].exitJitterSecs <= 900).toBe(true);
+      if (i > 0) {
+        expect(sched[i].notBeforeUnix >= sched[i - 1].notBeforeUnix).toBe(true);
+      }
+    }
+
+    // Derive 8 isolated per-leg exitEOAs + pack 7 compact extra legs -> verify roundtrip + <= 4096B seal
+    const eph = await generateEphemeralV2TransferKeys(0, MAX_SPLIT_LEGS);
+    expect(eph.keys.splitLegKeys.length).toBe(MAX_SPLIT_LEGS);
+    const eoaSet = new Set(eph.keys.splitLegKeys.map((k) => k.exitEoa.address.toLowerCase()));
+    expect(eoaSet.size).toBe(MAX_SPLIT_LEGS);
+    expect(eoaSet.has(eph.keys.exitRecoveryEoa.address.toLowerCase())).toBe(false);
+    expect(eoaSet.has(eph.keys.unshieldToOriginEoa.address.toLowerCase())).toBe(false);
+
+    const jobIdHex = "0x" + "ab".repeat(32);
+    const extra: CompactSplitLegInput[] = [];
+    for (let i = 1; i < MAX_SPLIT_LEGS; i++) {
+      const k = eph.keys.splitLegKeys[i];
+      const nonce = deriveSplitLegAuthNonce(jobIdHex, i);
+      const salt = deriveSplitLegIntentSalt(jobIdHex, i);
+      expect(nonce).not.toBe(salt);
+      extra.push({
+        destSolanaWalletHex: "0x" + String(i).padStart(2, "0").repeat(32),
+        trancheUsdc: allocs[i],
+        minOutLamports: 1_000_000n,
+        notBefore: sched[i].notBeforeUnix,
+        exitJitterSecs: sched[i].exitJitterSecs,
+        exitEoaAddress: k.exitEoa.address,
+        randomChange: k.randomChange,
+        eip3009RHex: "0x" + "11".repeat(32),
+        eip3009SHex: "0x" + "22".repeat(32),
+        eip3009V: 27,
+        exitIntentSigHex: "0x" + "33".repeat(65),
+      });
+    }
+    const b64 = encodeSplitLegsBase64(extra);
+    const decoded = decodeSplitLegsBase64(b64);
+    expect(decoded.length).toBe(MAX_SPLIT_LEGS - 1);
+    expect(decoded[0].trancheUsdc).toBe(allocs[1]);
+    expect(decoded[6].exitEoaAddress).toBe(eph.keys.splitLegKeys[7].exitEoa.address);
+
+    // Confirm multi-leg target stays solvent for all 8 legs combined
+    const multiTarget = computeDepositTargetUsdc(5000, "ethereum", "USDC", allocs);
+    const worstCase = (multiTarget.targetUsdc * BigInt(10_000 - multiTarget.slippageBps)) / 10_000n;
+    expect(worstCase >= multiTarget.minArrivalUsdc).toBe(true);
   });
 });

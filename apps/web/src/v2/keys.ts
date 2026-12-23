@@ -89,6 +89,13 @@ export function bjjMulBase8(scalar: bigint): [bigint, bigint] {
   return acc;
 }
 
+export interface DerivedSplitLegKey {
+  legIndex: number;
+  exitEoa: Wallet;
+  randomChange: bigint;
+  randomChangeDec: string;
+}
+
 export interface DerivedV2TransferKeys {
   transferIndex: number;
   /** BabyJubJub subgroup scalar (decimal string for `neat-rofl` payload). */
@@ -111,8 +118,10 @@ export interface DerivedV2TransferKeys {
   shieldEncryptedBundle: [string, string, string];
   /** Deterministic Railgun shield key (bytes32). */
   shieldKeyHex: string;
-  /** Per-transfer 0-ETH EVM signer for EIP-3009 + EIP-712 ExitIntent. */
+  /** Per-transfer 0-ETH EVM signer for EIP-3009 + EIP-712 ExitIntent (leg 0). */
   exitEoa: Wallet;
+  /** Isolated per-leg 0-ETH EVM signers + change randomness (`leg 0..N-1`), all strictly distinct. */
+  splitLegKeys: DerivedSplitLegKey[];
   /** Isolated EVM signer strictly for Mayan SWIFT `refundAddress` (`!== exitEoa`). */
   exitRecoveryEoa: Wallet;
   /** Isolated EVM signer strictly for 24h `emergencyRefund` & PPOI `unshieldToOrigin` (`!== exitEoa`). */
@@ -143,6 +152,7 @@ function deriveChild32(masterKey: Uint8Array, label: string): Uint8Array {
 export function deriveV2TransferKeysFromSignature(
   walletSignature: Uint8Array,
   transferIndex: number,
+  legCount = 1,
 ): DerivedV2TransferKeys {
   if (!(walletSignature instanceof Uint8Array) || walletSignature.length < 32) {
     throw new Error("Invalid wallet signature for Neat v2 key derivation");
@@ -150,6 +160,7 @@ export function deriveV2TransferKeysFromSignature(
   if (!Number.isInteger(transferIndex) || transferIndex < 0) {
     throw new Error("transferIndex must be a non-negative integer");
   }
+  const safeLegs = Math.max(1, Math.min(8, Math.floor(legCount)));
 
   // Extract root entropy from signature
   const masterKey = hkdf(sha256, walletSignature, HKDF_SALT, toUtf8Bytes("neat-v2-root"), 32);
@@ -189,12 +200,44 @@ export function deriveV2TransferKeysFromSignature(
   const exitRecoveryEoa = new Wallet(exitRecoveryKey);
   const unshieldToOriginEoa = new Wallet(originRecoveryKey);
 
-  // Hard security invariant: exitEOA MUST NEVER equal recovery or origin addresses.
-  if (
-    exitEoa.address.toLowerCase() === exitRecoveryEoa.address.toLowerCase() ||
-    exitEoa.address.toLowerCase() === unshieldToOriginEoa.address.toLowerCase()
-  ) {
+  // Derive isolated per-leg exitEOA + change randomness (Lean Theorem 17: pairwise distinct & !== recovery/origin)
+  const splitLegKeys: DerivedSplitLegKey[] = [
+    {
+      legIndex: 0,
+      exitEoa,
+      randomChange,
+      randomChangeDec: randomChange.toString(10),
+    },
+  ];
+  const seenEoas = new Set<string>([
+    exitEoa.address.toLowerCase(),
+    exitRecoveryEoa.address.toLowerCase(),
+    unshieldToOriginEoa.address.toLowerCase(),
+  ]);
+  if (seenEoas.size !== 3) {
     throw new Error("Key derivation invariant violation: exitEOA collided with recovery EOA");
+  }
+  for (let i = 1; i < safeLegs; i++) {
+    const legEoaKey = hexlify(
+      deriveChild32(masterKey, `neat-v2:evm:exit-eoa:${transferIndex}:leg:${i}`),
+    );
+    const legRandRaw = deriveChild32(
+      masterKey,
+      `neat-v2:railgun:randomChange:${transferIndex}:leg:${i}`,
+    );
+    const legEoa = new Wallet(legEoaKey);
+    const legRand = bytesToBigIntBE(legRandRaw.slice(0, 16)) || BigInt(i + 2);
+    const low = legEoa.address.toLowerCase();
+    if (seenEoas.has(low)) {
+      throw new Error(`Key derivation invariant violation: split leg ${i} EOA collided`);
+    }
+    seenEoas.add(low);
+    splitLegKeys.push({
+      legIndex: i,
+      exitEoa: legEoa,
+      randomChange: legRand,
+      randomChangeDec: legRand.toString(10),
+    });
   }
 
   // Zeroize intermediate secret buffers
@@ -215,6 +258,7 @@ export function deriveV2TransferKeysFromSignature(
     shieldEncryptedBundle: [b0, b1, b2],
     shieldKeyHex,
     exitEoa,
+    splitLegKeys,
     exitRecoveryEoa,
     unshieldToOriginEoa,
   };
@@ -228,10 +272,11 @@ export async function requestV2TransferKeysFromSolanaWallet(
   wallet: StdWallet,
   account: StdAccount,
   transferIndex: number,
+  legCount = 1,
 ): Promise<DerivedV2TransferKeys> {
   const msgBytes = toUtf8Bytes(V2_KEY_DERIVATION_MESSAGE);
   const sig = await signMessage(wallet, account, msgBytes);
-  return deriveV2TransferKeysFromSignature(sig, transferIndex);
+  return deriveV2TransferKeysFromSignature(sig, transferIndex, legCount);
 }
 
 export interface EphemeralV2TransferBundle {
@@ -250,10 +295,11 @@ export interface EphemeralV2TransferBundle {
  */
 export async function generateEphemeralV2TransferKeys(
   transferIndex: number,
+  legCount = 1,
 ): Promise<EphemeralV2TransferBundle> {
   const entropy = new Uint8Array(32);
   crypto.getRandomValues(entropy);
-  const keys = deriveV2TransferKeysFromSignature(entropy, transferIndex);
+  const keys = deriveV2TransferKeysFromSignature(entropy, transferIndex, legCount);
   const ephemeralSeedHex = hexlify(entropy);
   entropy.fill(0);
 

@@ -119,10 +119,9 @@ pub fn evaluate_ingress_shield_watcher(
                 code.to_string()
             })?;
 
-    // Check minimum post-tip, post-25bps-shieldFee value required to cover gross unshield for `tranche_usdc`
-    let gross_unshield_needed =
-        compute_gross_for_net_tranche(job.tranche_usdc, live_unshield_fee_bps)
-            .map_err(|_| "ingress_fee_math_failed".to_string())?;
+    // Check minimum post-tip, post-25bps-shieldFee value required to cover total gross unshield across all legs
+    let all_legs = job.resolve_exit_legs().map_err(|code| code.to_string())?;
+    let gross_unshield_needed = compute_total_gross_for_legs(&all_legs, live_unshield_fee_bps)?;
 
     let has_sufficient_deposit = if observed_usdc_balance > sf.max_keeper_tip_usdc {
         let cap_tip = observed_usdc_balance / 20;
@@ -192,13 +191,31 @@ impl RoflProverEngine {
     }
 }
 
-/// Outcome of processing a single sealed job inside TDX RAM.
+/// Compute total gross Railgun unshield value across a chain of N exit legs (`totalGrossUnshield` in Lean 4).
+pub fn compute_total_gross_for_legs(
+    legs: &[crate::crypto::ResolvedExitLeg],
+    live_unshield_fee_bps: u64,
+) -> Result<u128, String> {
+    let mut total: u128 = 0;
+    for leg in legs {
+        let g = compute_gross_for_net_tranche(leg.tranche_usdc, live_unshield_fee_bps)
+            .map_err(|_| "ingress_fee_math_failed".to_string())?;
+        total = total
+            .checked_add(g)
+            .ok_or_else(|| "gross_unshield_overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+/// Outcome of processing a single sealed job (or leg `leg_index`) inside TDX RAM.
 #[derive(Debug)]
 pub enum RoflJobOutcome {
-    /// Still before `target_dwell_unix + replica_stagger_secs`.
+    /// Still before `not_before + replica_stagger_secs`.
     NotDueYet,
     /// Deposit not yet in PPOI clean-set, within grace window.
     PendingPpoiGrace,
+    /// Multi-wallet split leg `k > 0` waiting for leg `k - 1`'s private change commitment to index.
+    WaitingForChangeCommit,
     /// Another replica already settled this nullifier on-chain.
     AlreadyNullifiedByPeerReplica,
     /// Proof generated, locally verified, ready for Mode B or `unshieldToOrigin` submission.
@@ -220,10 +237,54 @@ pub struct RoflProvedJob {
     pub private_rpc_url: String,
 }
 
-/// Execute one sealed job inside enclave RAM (zero-PII logging strictly enforced).
+/// Execute leg `0` of one sealed job inside enclave RAM (zero-PII logging strictly enforced).
 #[allow(clippy::too_many_arguments)]
 pub fn process_sealed_job(
     pending: &PendingQueueJob,
+    keys: &EnclaveKeys,
+    engine: &RoflProverEngine,
+    tree: &PoseidonMerkleTree,
+    ppoi: &PpoiCleanSetSnapshot,
+    live_unshield_fee_bps: u64,
+    min_gas_price: u128,
+    evm_rpc_for_nullifier_check: Option<&str>,
+    arbitrum_rpc_url: &str,
+    ethereum_private_rpc_url: &str,
+    policy: EnclavePolicy,
+    replica_index: u32,
+    now_unix: u64,
+    grace_window_secs: u64,
+    logger: &AuditLogger,
+) -> Result<RoflJobOutcome, String> {
+    process_sealed_job_leg(
+        pending,
+        0,
+        keys,
+        engine,
+        tree,
+        ppoi,
+        live_unshield_fee_bps,
+        min_gas_price,
+        evm_rpc_for_nullifier_check,
+        arbitrum_rpc_url,
+        ethereum_private_rpc_url,
+        policy,
+        replica_index,
+        now_unix,
+        grace_window_secs,
+        logger,
+    )
+}
+
+/// Execute chained leg `leg_index` (`0..N-1`) of a single- or multi-wallet sealed job inside TDX RAM.
+/// - `leg_index == 0`: spends the initial `Shield` commitment after fail-closed PPOI clean-set check.
+///   Flagged/unattested deposits strictly execute `AbortedUnshieldToOrigin` (0 exit legs ever run).
+/// - `leg_index > 0`: deterministically chains off leg `leg_index - 1`'s private change UTXO
+///   (`commitment_out_0` looked up in `tree.levels[0]`), unshielding `leg.tranche_usdc` to `leg.exit_eoa`.
+#[allow(clippy::too_many_arguments)]
+pub fn process_sealed_job_leg(
+    pending: &PendingQueueJob,
+    leg_index: usize,
     keys: &EnclaveKeys,
     engine: &RoflProverEngine,
     tree: &PoseidonMerkleTree,
@@ -256,16 +317,20 @@ pub fn process_sealed_job(
         return Err("job_id_mismatch".to_string());
     }
 
-    // 2. Enforce hard enclave policy bounds
+    // 2. Enforce hard enclave policy bounds across all split legs
     let chain = validate_enclave_job_policy(&job, policy).map_err(|code| {
         logger.log(&job_id_hex, job.chain_id, "policy", code);
         code.to_string()
     })?;
+    let all_legs = job.resolve_exit_legs().map_err(|code| code.to_string())?;
+    let leg = all_legs
+        .get(leg_index)
+        .ok_or_else(|| "invalid_leg_index".to_string())?;
     logger.log(&job_id_hex, chain.chain_id(), "policy", "ok");
 
-    // 3. Enforce dwell (anchored strictly to `max(target_dwell, pending.not_before)` when anchored
-    //    to `shield_block_timestamp + 3600`) + deterministic multi-replica stagger (`replica_index * 15s`).
-    let anchored_dwell = job.target_dwell_unix.max(pending.not_before);
+    // 3. Enforce staggered per-leg dwell (anchored strictly to `max(leg.not_before, pending.not_before)`)
+    //    + deterministic multi-replica stagger (`replica_index * 15s`).
+    let anchored_dwell = leg.not_before.max(pending.not_before);
     let effective_due = anchored_dwell.saturating_add(replica_stagger_secs(replica_index));
     if now_unix < effective_due {
         logger.log(&job_id_hex, chain.chain_id(), "dwell", "waiting");
@@ -282,24 +347,52 @@ pub fn process_sealed_job(
     };
     let nullifying_key =
         Bn254Fr::from_str(&job.nullifying_key_dec).map_err(|_| "invalid_nullifying_key")?;
-    let random_in = Bn254Fr::from_str(&job.random_in_dec).map_err(|_| "invalid_random_in")?;
-    let random_change =
-        Bn254Fr::from_str(&job.random_change_dec).map_err(|_| "invalid_random_change")?;
+    let mpk = poseidon3(pub_key.x, pub_key.y, nullifying_key);
+    let token_addr = parse_evm_address(&job.token).map_err(|_| "invalid_token")?;
+    let token_fr = evm_address_to_fr(&token_addr);
 
-    // 5. Scan live `V2_PoseidonMerkle` shields in window for matching `npk`
+    // 5. Scan live `V2_PoseidonMerkle` shields in window for initial `npk`
     let shields = tree.shields_in_window(job.scan_window_start, job.scan_window_end);
-    let matched = shields
+    let matched_shield = shields
         .iter()
         .find(|s| s.npk == target_npk)
         .ok_or_else(|| {
             logger.log(&job_id_hex, chain.chain_id(), "scan", "shield_not_found");
             "shield_not_found".to_string()
         })?;
-    let leaf_index = matched.leaf_index;
-    let value_in = matched.value;
+    let shield_leaf_index = matched_shield.leaf_index;
     logger.log(&job_id_hex, chain.chain_id(), "scan", "matched");
 
-    // 6. Multi-replica deduplication: compute nullifier & verify NOT already spent on-chain!
+    // 6. Resolve exact input note for `leg_index` (shield note for leg 0; chained change note for leg k > 0)
+    let (leaf_index, value_in, random_in) = if leg_index == 0 {
+        let r_in = Bn254Fr::from_str(&job.random_in_dec).map_err(|_| "invalid_random_in")?;
+        (shield_leaf_index, matched_shield.value, r_in)
+    } else {
+        let mut cur_val = matched_shield.value;
+        for prev in &all_legs[..leg_index] {
+            let prev_gross = compute_gross_for_net_tranche(prev.tranche_usdc, live_unshield_fee_bps)
+                .map_err(|_| "fee_math_failed")?;
+            if cur_val < prev_gross {
+                logger.log(&job_id_hex, chain.chain_id(), "solvency", "chained_insufficient");
+                return Err("insufficient_value_in".to_string());
+            }
+            cur_val -= prev_gross;
+        }
+        let prev_rand = Bn254Fr::from_str(&all_legs[leg_index - 1].random_change_dec)
+            .map_err(|_| "invalid_prev_random_change")?;
+        let expected_npk = poseidon2(mpk, prev_rand);
+        let expected_commit = poseidon3(expected_npk, token_fr, Bn254Fr::from(cur_val));
+        let Some((&found_idx, _)) = tree.levels[0].iter().find(|(_, &h)| h == expected_commit)
+        else {
+            logger.log(&job_id_hex, chain.chain_id(), "scan", "waiting_change_commit");
+            return Ok(RoflJobOutcome::WaitingForChangeCommit);
+        };
+        (found_idx, cur_val, prev_rand)
+    };
+    let random_change =
+        Bn254Fr::from_str(&leg.random_change_dec).map_err(|_| "invalid_random_change")?;
+
+    // 7. Multi-replica deduplication: compute nullifier & verify NOT already spent on-chain!
     let nullifier = poseidon2(nullifying_key, Bn254Fr::from(leaf_index as u64));
     if let Some(rpc) = evm_rpc_for_nullifier_check {
         if is_nullifier_spent_on_chain(rpc, tree.tree_number, nullifier)? {
@@ -313,9 +406,9 @@ pub fn process_sealed_job(
         }
     }
 
-    // 7. HARD FAIL-CLOSED COMPLIANCE GATE — Mandatory Railgun PPOI Clean-Set Verification
-    let is_flagged = ppoi.flagged_leaf_indices.contains(&leaf_index);
-    let is_clean = !is_flagged && ppoi.clean_leaf_indices.contains(&leaf_index);
+    // 8. HARD FAIL-CLOSED COMPLIANCE GATE — Mandatory Railgun PPOI Clean-Set Verification (on initial shield)
+    let is_flagged = ppoi.flagged_leaf_indices.contains(&shield_leaf_index);
+    let is_clean = !is_flagged && ppoi.clean_leaf_indices.contains(&shield_leaf_index);
     let decision = evaluate_ppoi_gate(
         is_clean,
         is_flagged,
@@ -329,17 +422,13 @@ pub fn process_sealed_job(
         return Ok(RoflJobOutcome::PendingPpoiGrace);
     }
 
-    let token_addr = parse_evm_address(&job.token).map_err(|_| "invalid_token")?;
-    let token_fr = evm_address_to_fr(&token_addr);
-
     let (exit_mode, sapphire_final_status, unshield_recipient, gross_unshield, net_unshield, value_out_0) =
         match decision {
             PpoiGateDecision::CleanProceedExit => {
                 logger.log(&job_id_hex, chain.chain_id(), "ppoi_gate", "clean_pass");
-                let exit_eoa = parse_evm_address(&job.exit_eoa).map_err(|_| "invalid_exit_eoa")?;
-                let gross = compute_gross_for_net_tranche(job.tranche_usdc, live_unshield_fee_bps)
+                let gross = compute_gross_for_net_tranche(leg.tranche_usdc, live_unshield_fee_bps)
                     .map_err(|_| "fee_math_failed")?;
-                verify_railgun_unshield_fee(gross, job.tranche_usdc, live_unshield_fee_bps)
+                verify_railgun_unshield_fee(gross, leg.tranche_usdc, live_unshield_fee_bps)
                     .map_err(|_| "fee_verify_failed")?;
                 if value_in < gross {
                     logger.log(
@@ -353,9 +442,9 @@ pub fn process_sealed_job(
                 (
                     ExitMode::CleanModeB,
                     QUEUE_STATUS_COMPLETED,
-                    exit_eoa,
+                    leg.exit_eoa,
                     gross,
-                    job.tranche_usdc,
+                    leg.tranche_usdc,
                     value_in - gross,
                 )
             }
@@ -381,8 +470,7 @@ pub fn process_sealed_job(
             PpoiGateDecision::PendingWithinGraceWindow => unreachable!(),
         };
 
-    // 8. Build `01x02` commitments, Mode B vanilla `BoundParams` (`adaptContract = 0x0`), and BabyJubJub EdDSA signature
-    let mpk = poseidon3(pub_key.x, pub_key.y, nullifying_key);
+    // 9. Build `01x02` commitments, Mode B vanilla `BoundParams` (`adaptContract = 0x0`), and BabyJubJub EdDSA signature
     let npk_out_0 = poseidon2(mpk, random_change);
     let npk_out_1 = evm_address_to_fr(&unshield_recipient);
     let commitment_out_0 = poseidon3(npk_out_0, token_fr, Bn254Fr::from(value_out_0));
@@ -495,8 +583,9 @@ pub fn process_sealed_job(
 
     let transact_calldata = encode_transact_calldata(&json_proof, &task)?;
     let exit_router_calldata = match exit_mode {
-        ExitMode::CleanModeB => Some(build_clean_exit_router_calldata(
+        ExitMode::CleanModeB => Some(build_clean_exit_router_calldata_for_leg(
             &job,
+            leg,
             &job_id_hex,
             chain.chain_id(),
             logger,
@@ -528,44 +617,54 @@ pub fn process_sealed_job(
     })))
 }
 
-/// Build validated `NeatExitRouter.executeWithAuth(...)` calldata for a Clean Mode B job.
-/// Shared between primary `process_sealed_job` execution and multi-replica backup exit arming.
+/// Build validated `NeatExitRouter.executeWithAuth(...)` calldata for leg 0 of a Clean Mode B job.
 pub fn build_clean_exit_router_calldata(
     job: &crate::crypto::RoflJobPayload,
     job_id_hex: &str,
     chain_id: u64,
     logger: &AuditLogger,
 ) -> Result<Vec<u8>, String> {
+    let legs = job.resolve_exit_legs().map_err(|c| c.to_string())?;
+    let leg = legs.first().ok_or_else(|| "missing_leg_0".to_string())?;
+    build_clean_exit_router_calldata_for_leg(job, leg, job_id_hex, chain_id, logger)
+}
+
+/// Build validated `NeatExitRouter.executeWithAuth(...)` calldata for any resolved exit leg `0..N-1`.
+pub fn build_clean_exit_router_calldata_for_leg(
+    job: &crate::crypto::RoflJobPayload,
+    leg: &crate::crypto::ResolvedExitLeg,
+    job_id_hex: &str,
+    chain_id: u64,
+    logger: &AuditLogger,
+) -> Result<Vec<u8>, String> {
     if let Some(ref tb) = job.track_b_exit {
-        let exit_eoa_bytes = parse_evm_address(&job.exit_eoa).map_err(|_| "invalid_exit_eoa")?;
         let router_addr_bytes =
             parse_evm_address(&job.exit_params.exit_router_contract)
                 .map_err(|_| "invalid_router_addr")?;
         let origin_addr_bytes = parse_evm_address(&job.unshield_to_origin_addr)
             .map_err(|_| "invalid_origin_addr")?;
         let tb_params = TrackBExitParams {
-            dest_solana_wallet: parse_bytes32(&tb.dest_solana_wallet)
-                .map_err(|_| "invalid_dest_solana_wallet")?,
+            dest_solana_wallet: leg.dest_solana_wallet,
             exit_recovery_eoa: parse_evm_address(&tb.exit_recovery_eoa)
                 .map_err(|_| "invalid_exit_recovery_eoa")?,
             max_slippage_bps: tb.max_slippage_bps,
-            not_before: tb.not_before,
+            not_before: leg.not_before,
             auction_duration: tb.auction_duration,
             max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
             gas_drop_sol: tb.gas_drop_sol,
-            salt: parse_bytes32(&tb.salt).map_err(|_| "invalid_exit_salt")?,
+            salt: leg.intent_salt,
         };
         crate::policy::validate_track_b_exit_params(
             &tb_params,
             router_addr_bytes,
             origin_addr_bytes,
-            job.tranche_usdc,
+            leg.tranche_usdc,
         )
         .map_err(|code| {
             logger.log(job_id_hex, chain_id, "track_b_policy", code);
             code.to_string()
         })?;
-        if tb_params.exit_recovery_eoa == exit_eoa_bytes {
+        if tb_params.exit_recovery_eoa == leg.exit_eoa {
             logger.log(
                 job_id_hex,
                 chain_id,
@@ -575,26 +674,20 @@ pub fn build_clean_exit_router_calldata(
             return Err("exit_recovery_equals_exit_eoa".to_string());
         }
         let tb_auth = TrackBEip3009Auth {
-            valid_after: job.eip3009_auth.valid_after,
-            valid_before: job.eip3009_auth.valid_before,
-            nonce: parse_bytes32(&job.eip3009_auth.nonce).map_err(|_| "invalid_eip3009_nonce")?,
-            v: job.eip3009_auth.v,
-            r: parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_eip3009_r")?,
-            s: parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_eip3009_s")?,
+            valid_after: leg.auth_valid_after,
+            valid_before: leg.auth_valid_before,
+            nonce: leg.auth_nonce,
+            v: leg.auth_v,
+            r: leg.auth_r,
+            s: leg.auth_s,
         };
-        let intent_sig_bytes = hex::decode(
-            job.exit_intent_sig
-                .strip_prefix("0x")
-                .unwrap_or(&job.exit_intent_sig),
-        )
-        .map_err(|_| "invalid_exit_intent_sig_hex")?;
         encode_execute_with_auth_calldata(
             ExitMode::CleanModeB,
-            exit_eoa_bytes,
-            job.tranche_usdc,
+            leg.exit_eoa,
+            leg.tranche_usdc,
             &tb_params,
             &tb_auth,
-            &intent_sig_bytes,
+            &leg.exit_intent_sig,
         )
         .map_err(|e| e.to_string())
     } else {
@@ -786,6 +879,7 @@ pub async fn run_rofl_dry_run_fork(opts: &RoflDryRunForkOpts) -> Result<RoflDryR
             },
             shield_forwarder: None,
             track_b_exit: None,
+            split_legs_b64: None,
         };
         let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;
         Ok(PendingQueueJob {
@@ -1324,6 +1418,7 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
             gas_drop_sol: track_b_exit.gas_drop_sol,
             salt: format!("0x{}", hex::encode(track_b_exit.salt)),
         }),
+        split_legs_b64: None,
     };
 
     let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;

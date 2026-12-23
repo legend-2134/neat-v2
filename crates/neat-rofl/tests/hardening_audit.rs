@@ -112,6 +112,7 @@ fn base_valid_payload() -> (RoflJobPayload, [u8; 32]) {
             max_keeper_tip_usdc: 100_000,
         }),
         track_b_exit: None,
+        split_legs_b64: None,
     };
     (payload, init_hash)
 }

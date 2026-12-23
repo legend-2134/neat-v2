@@ -14,7 +14,7 @@ echo "clean (0 sorry, 0 admit, 0 custom axioms)"
 echo "== 2. lake build (warnings as errors) =="
 lake build -KwarningAsError=true 2>&1
 
-echo "== 3. #print axioms audit (12 required theorems) =="
+echo "== 3. #print axioms audit (17 required theorems) =="
 THEOREMS=(
   forwarder_tip_bounded
   forwarder_conserves_usdc
@@ -28,6 +28,11 @@ THEOREMS=(
   unshield_change_solvency
   ppoi_flagged_never_exits_to_router
   dwell_floor_and_key_isolation
+  chained_unshield_solvency
+  split_sum_exact_and_positive
+  staggered_schedule_monotone_and_above_dwell
+  multi_leg_ppoi_fail_closed
+  multi_leg_eoa_and_nonce_isolation
 )
 
 AUDIT=.lake/AxiomAudit.lean

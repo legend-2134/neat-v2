@@ -1528,6 +1528,15 @@ dialog details {
 #v2-route-panel .v2-tier-chips{display:flex;flex-wrap:wrap;gap:6px}
 #v2-route-panel .v2-tier-chips button{min-height:28px;padding:4px 9px;font-size:12px;border-radius:8px;background:#141820;border:1px solid rgba(255,255,255,.08);color:var(--muted)}
 #v2-route-panel .v2-tier-chips button:hover{color:var(--ink);border-color:rgba(255,255,255,.2)}
+#v2-route-panel .v2-dest-list{display:grid;gap:8px}
+#v2-route-panel .v2-dest-row{flex-wrap:nowrap;align-items:center;gap:6px}
+#v2-route-panel .v2-dest-row input{flex:1;min-width:0}
+#v2-route-panel .v2-share-badge{flex:none;font-size:12px;padding:6px 10px;white-space:nowrap}
+#v2-route-panel .v2-dest-remove{flex:none;min-height:32px;min-width:32px;padding:4px 8px;font-size:14px;border-radius:9px;background:transparent;border:1px solid rgba(255,255,255,.12);color:var(--muted)}
+#v2-route-panel .v2-dest-remove:hover{color:var(--ink);border-color:rgba(255,255,255,.28)}
+#v2-route-panel .v2-split-controls{justify-content:space-between;align-items:center;gap:8px}
+#v2-route-panel .v2-split-tools{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+#v2-route-panel #v2-reroll-split{min-height:28px;padding:4px 10px;font-size:12px;border-radius:8px;background:#141820;border:1px solid rgba(255,255,255,.12)}
 #v2-route-panel .v2-refund-drawer{margin-top:2px;font-size:12px}
 #v2-route-panel .v2-refund-drawer summary{color:var(--muted);cursor:pointer;font-size:12px}
 #v2-route-panel .v2-refund-drawer input{margin-top:8px;width:100%}

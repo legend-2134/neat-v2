@@ -506,20 +506,24 @@ export async function fetchNearIntentsSolUsdPrice(
 
 /**
  * Computes the lean standardized Leg 1 arrival target (and hard minimum solvent arrival) for
- * Deposit-Address mode (`FLEX_INPUT`). Keeps every concurrent user in a tier inside the exact same
- * tight post-shield anonymity band while slashing surplus change buffer from `1.25%` down to
- * `0.20%` (USDC) / `0.55%` (SOL) — guaranteed solvent (`minAmountOut >= minArrivalUsdc`) even at
- * worst-case slippage (`15 bps` USDC / `50 bps` SOL).
+ * Deposit-Address mode (`FLEX_INPUT`). Supports 1..8 chained multi-wallet split legs by summing
+ * exact per-leg `grossUnshieldForTranche(leg_i)` (matching Lean 4 Theorem 13 `chained_unshield_solvency`)
+ * while guaranteeing `minAmountOut >= minArrivalUsdc` even at worst-case slippage.
  */
 export function computeDepositTargetUsdc(
   trancheUsd: number,
   chain: V2ChainKey,
   inputAsset: V2InputAsset,
+  legAmountsUsdc?: readonly bigint[],
 ): { targetUsdc: bigint; minArrivalUsdc: bigint; slippageBps: number } {
   const trancheUsdc = BigInt(trancheUsd) * 1_000_000n;
   const keeperTipUsdc = chain === "ethereum" ? V2_ETH_MAX_KEEPER_TIP_USDC : V2_MAX_KEEPER_TIP_USDC;
-  const grossUnshieldUsdc = (trancheUsdc * 10_000n + 9_974n) / 9_975n;
-  const minPreShieldUsdc = (grossUnshieldUsdc * 10_000n + 9_974n) / 9_975n;
+  const legs = legAmountsUsdc && legAmountsUsdc.length > 0 ? legAmountsUsdc : [trancheUsdc];
+  let totalGrossUnshieldUsdc = 0n;
+  for (const leg of legs) {
+    totalGrossUnshieldUsdc += (leg * 10_000n + 9_974n) / 9_975n;
+  }
+  const minPreShieldUsdc = (totalGrossUnshieldUsdc * 10_000n + 9_974n) / 9_975n;
   const minArrivalUsdc = minPreShieldUsdc + keeperTipUsdc;
 
   const isUsdc = inputAsset === "USDC";

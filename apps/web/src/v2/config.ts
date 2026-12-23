@@ -470,3 +470,94 @@ export function samplePrivacyTimings(
     exitJitterSecs,
   };
 }
+
+export type V2SplitMode = "randomized" | "equal";
+
+/** Minimum USDC per individual split leg (covers Mayan SWIFT min + keeper tip cleanly). */
+export function minSplitLegUsdcForChain(chain: V2ChainKey): bigint {
+  return chain === "ethereum" ? 15_000_000n : 5_000_000n; // $15 Eth L1, $5 Arbitrum
+}
+
+/**
+ * Samples CSPRNG randomized weights (`[20..100]`) for `count` wallets (`1..=8`), returning
+ * normalized percentage integers + raw weights for `allocateRandomizedSplitUsdc`.
+ */
+export function sampleSplitWeights(count: number, mode: V2SplitMode = "randomized"): number[] {
+  const n = Math.max(1, Math.min(8, Math.floor(count)));
+  if (n === 1) return [100];
+  if (mode === "equal") return Array.from({ length: n }, () => 100);
+  // CSPRNG uneven weights in [20..100] so shares look naturally uneven without tiny dust legs
+  return Array.from({ length: n }, () => sampleCsprngInt(20, 100));
+}
+
+/**
+ * Exact floor-plus-remainder randomized weight allocator mirroring Lean 4 Theorem 14
+ * (`split_sum_exact_and_positive`):
+ * - `sum(result) === totalUsdc` (zero dust loss)
+ * - `every leg >= minLegUsdc`
+ * - `every leg <= totalUsdc`
+ */
+export function allocateRandomizedSplitUsdc(
+  totalUsdc: bigint,
+  weights: readonly number[],
+  minLegUsdc = 5_000_000n,
+): bigint[] {
+  const n = weights.length;
+  if (n === 0) throw new Error("At least 1 recipient is required.");
+  if (n === 1) {
+    if (totalUsdc < minLegUsdc) {
+      throw new Error(`Amount must be at least $${Number(minLegUsdc) / 1e6} USDC.`);
+    }
+    return [totalUsdc];
+  }
+  const baseTotal = minLegUsdc * BigInt(n);
+  if (totalUsdc < baseTotal) {
+    throw new Error(
+      `Splitting across ${n} wallets requires at least $${Number(baseTotal) / 1e6} USDC ($${Number(minLegUsdc) / 1e6}/wallet).`,
+    );
+  }
+  const wBig = weights.map((w) => BigInt(Math.max(1, Math.floor(w))));
+  let remWeight = wBig.reduce((acc, w) => acc + w, 0n);
+  let remDist = totalUsdc - baseTotal;
+  const out: bigint[] = [];
+  for (let i = 0; i < n; i++) {
+    if (i === n - 1) {
+      out.push(minLegUsdc + remDist);
+    } else {
+      const share = remWeight === 0n ? 0n : (remDist * wBig[i]) / remWeight;
+      out.push(minLegUsdc + share);
+      remDist -= share;
+      remWeight -= wBig[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * Generates a monotonically non-decreasing staggered exit schedule across `legCount` wallets
+ * mirroring Lean 4 Theorem 15 (`staggered_schedule_monotone_and_above_dwell`):
+ * - Every leg satisfies `notBeforeUnix >= nowUnix + 3600` (mandatory Railgun PPOI floor)
+ * - Inter-wallet delays are CSPRNG-sampled (`10–40m` Standard, `45–180m` Deep)
+ * - Every leg gets an independent CSPRNG `exitJitterSecs` in `[120, 900]`
+ */
+export function sampleStaggeredLegSchedule(
+  level: V2PrivacyLevel,
+  legCount: number,
+  nowUnix = Math.floor(Date.now() / 1000),
+): Array<{ notBeforeUnix: number; exitJitterSecs: number }> {
+  const n = Math.max(1, Math.min(8, Math.floor(legCount)));
+  const preset = V2_PRIVACY_PRESETS[level];
+  const base = samplePrivacyTimings(level, nowUnix);
+  const out: Array<{ notBeforeUnix: number; exitJitterSecs: number }> = [
+    { notBeforeUnix: base.targetDwellUnix, exitJitterSecs: base.exitJitterSecs },
+  ];
+  let cursor = base.targetDwellUnix;
+  const minStep = level === "deep" ? 2700 : 600; // 45m deep / 10m standard
+  const maxStep = level === "deep" ? 10_800 : 2400; // 3h deep / 40m standard
+  for (let i = 1; i < n; i++) {
+    cursor += sampleCsprngInt(minStep, maxStep);
+    const jitter = sampleCsprngInt(preset.minJitterSecs, preset.maxJitterSecs);
+    out.push({ notBeforeUnix: cursor, exitJitterSecs: jitter });
+  }
+  return out;
+}

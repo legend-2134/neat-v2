@@ -30,7 +30,7 @@ use crate::queue::{
 };
 use crate::router::query_erc20_balance;
 use crate::worker::{
-    compute_effective_dwell_unix, evaluate_ingress_shield_watcher, process_sealed_job,
+    compute_effective_dwell_unix, evaluate_ingress_shield_watcher, process_sealed_job_leg,
     sample_per_job_replica_stagger_secs, IngressWatchOutcome, RoflJobOutcome, RoflProverEngine,
 };
 use ark_bn254::Fr as Bn254Fr;
@@ -124,6 +124,8 @@ struct LiveShieldInfo {
 #[derive(Debug, Clone)]
 struct PendingExitState {
     chain_id: u64,
+    leg_index: usize,
+    total_legs: usize,
     read_rpc_url: String,
     submit_rpc_url: String,
     token_hex: String,
@@ -142,6 +144,7 @@ struct JobRuntimeState {
     per_job_stagger_secs: Option<u64>,
     first_seen_funded_unix: Option<u64>,
     shield: Option<LiveShieldInfo>,
+    current_leg_index: usize,
     pending_exit: Option<PendingExitState>,
 }
 
@@ -766,6 +769,14 @@ async fn tick_single_job(
             }
         }
 
+        if exit_st.leg_index + 1 < exit_st.total_legs {
+            let next_leg = exit_st.leg_index + 1;
+            logger.log(&job_id_hex, cid, "split_leg", "advanced_next_leg");
+            st.pending_exit = None;
+            st.current_leg_index = next_leg;
+            return Ok(false);
+        }
+
         finalize_sapphire_job_verified(
             &cfg.sapphire_rpc_url,
             &cfg.sapphire_job_queue,
@@ -961,9 +972,18 @@ async fn tick_single_job(
     }
 
     // Phase 2: Dwell + Live Tree Sync + Fail-Closed PPOI + Groth16 Prove + `RailgunSmartWallet.transact`
+    // Supports chained multi-wallet splits (`current_leg_index = 0..total_legs-1`) spending each prior change UTXO.
+    let all_legs = job.resolve_exit_legs().map_err(|c| c.to_string())?;
+    let total_legs = all_legs.len();
+    let leg_idx = st.current_leg_index;
+    let active_leg = all_legs
+        .get(leg_idx)
+        .ok_or_else(|| "invalid_leg_index".to_string())?
+        .clone();
+
     let shield_info = st.shield.clone().ok_or("missing_shield_state")?;
     let effective_dwell =
-        compute_effective_dwell_unix(job.target_dwell_unix, shield_info.block_timestamp);
+        compute_effective_dwell_unix(active_leg.not_before, shield_info.block_timestamp);
     let due_unix = effective_dwell.saturating_add(job_stagger);
     if now < due_unix {
         return Ok(false);
@@ -998,8 +1018,9 @@ async fn tick_single_job(
             npk_fr,
         )?;
         let live_fee_bps = fetch_live_unshield_fee_bps(&rpc_prove)?;
-        process_sealed_job(
+        process_sealed_job_leg(
             &anchored_pending,
+            leg_idx,
             &keys_c,
             &eng_c,
             &tree,
@@ -1020,9 +1041,11 @@ async fn tick_single_job(
     .map_err(|_| "prove_join_err".to_string())??;
 
     match outcome {
-        RoflJobOutcome::NotDueYet | RoflJobOutcome::PendingPpoiGrace => Ok(false),
+        RoflJobOutcome::NotDueYet
+        | RoflJobOutcome::PendingPpoiGrace
+        | RoflJobOutcome::WaitingForChangeCommit => Ok(false),
         RoflJobOutcome::AlreadyNullifiedByPeerReplica => {
-            let exit_eoa = parse_evm_address(&job.exit_eoa).map_err(|_| "bad_exit_eoa")?;
+            let exit_eoa = active_leg.exit_eoa;
             let read_rpc_chk = read_rpc_url.clone();
             let tok_chk = job.token.clone();
             let exit_eoa_bal = tokio::task::spawn_blocking(move || {
@@ -1031,11 +1054,15 @@ async fn tick_single_job(
             .await
             .map_err(|_| "peer_exit_bal_join_err".to_string())??;
 
-            match decide_peer_nullified_action(exit_eoa_bal, job.tranche_usdc, job.exit_jitter_secs)
-            {
+            match decide_peer_nullified_action(
+                exit_eoa_bal,
+                active_leg.tranche_usdc,
+                active_leg.exit_jitter_secs,
+            ) {
                 PeerNullifiedAction::ArmBackupExit { backup_delay_secs } => {
-                    let exit_cd = crate::worker::build_clean_exit_router_calldata(
+                    let exit_cd = crate::worker::build_clean_exit_router_calldata_for_leg(
                         &job,
+                        &active_leg,
                         &job_id_hex,
                         cid,
                         logger,
@@ -1046,6 +1073,8 @@ async fn tick_single_job(
                         encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
+                        leg_index: leg_idx,
+                        total_legs,
                         read_rpc_url: read_rpc_url.clone(),
                         submit_rpc_url: submit_rpc_url.clone(),
                         token_hex: job.token.clone(),
@@ -1062,6 +1091,11 @@ async fn tick_single_job(
                     Ok(false)
                 }
                 PeerNullifiedAction::FinalizeSapphire => {
+                    if leg_idx + 1 < total_legs {
+                        logger.log(&job_id_hex, cid, "split_leg", "peer_completed_leg");
+                        st.current_leg_index = leg_idx + 1;
+                        return Ok(false);
+                    }
                     let cd =
                         encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
                     finalize_sapphire_job_verified(
@@ -1123,15 +1157,16 @@ async fn tick_single_job(
                         .ok_or("missing_exit_router_calldata")?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
-                    let exit_eoa = parse_evm_address(&job.exit_eoa).map_err(|_| "bad_exit_eoa")?;
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
+                        leg_index: leg_idx,
+                        total_legs,
                         read_rpc_url: read_rpc_url.clone(),
                         submit_rpc_url: proved.private_rpc_url.clone(),
                         token_hex: job.token.clone(),
-                        exit_eoa,
+                        exit_eoa: active_leg.exit_eoa,
                         transact_confirmed_unix: now_unix(),
-                        exit_jitter_secs: job.exit_jitter_secs,
+                        exit_jitter_secs: active_leg.exit_jitter_secs,
                         exit_router_addr: router_addr,
                         exit_router_calldata: exit_cd,
                         exit_confirmed: false,
