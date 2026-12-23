@@ -28,11 +28,14 @@ import {
   validateDistinctRecipient,
 } from "../v2/compliance";
 import {
+  MAX_SEALED_PAYLOAD_BYTES,
   MAX_SPLIT_LEGS,
   computeNeatExitDomainSeparator,
+  decodeCompactSeededLegsBase64,
   decodeSplitLegsBase64,
   deriveSplitLegAuthNonce,
   deriveSplitLegIntentSalt,
+  encodeCompactSeededLegsBase64,
   encodeExecuteWithAuthCalldata,
   encodeSplitLegsBase64,
   hashExitIntent,
@@ -42,6 +45,7 @@ import {
   sealRoflJobPayload,
   signExitIntent,
   signUsdcTransferWithAuthorization,
+  type CompactSeededLegInput,
   type CompactSplitLegInput,
   type RoflJobPayloadWire,
 } from "../v2/crypto";
@@ -840,17 +844,17 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       }
     }
 
-    // Derive 8 isolated per-leg exitEOAs + pack 7 compact extra legs -> verify roundtrip + <= 4096B seal
-    const eph = await generateEphemeralV2TransferKeys(0, MAX_SPLIT_LEGS);
-    expect(eph.keys.splitLegKeys.length).toBe(MAX_SPLIT_LEGS);
+    // Derive 8 isolated per-leg exitEOAs + pack 7 legacy extra legs -> verify roundtrip
+    const eph = await generateEphemeralV2TransferKeys(0, 8);
+    expect(eph.keys.splitLegKeys.length).toBe(8);
     const eoaSet = new Set(eph.keys.splitLegKeys.map((k) => k.exitEoa.address.toLowerCase()));
-    expect(eoaSet.size).toBe(MAX_SPLIT_LEGS);
+    expect(eoaSet.size).toBe(8);
     expect(eoaSet.has(eph.keys.exitRecoveryEoa.address.toLowerCase())).toBe(false);
     expect(eoaSet.has(eph.keys.unshieldToOriginEoa.address.toLowerCase())).toBe(false);
 
     const jobIdHex = "0x" + "ab".repeat(32);
     const extra: CompactSplitLegInput[] = [];
-    for (let i = 1; i < MAX_SPLIT_LEGS; i++) {
+    for (let i = 1; i < 8; i++) {
       const k = eph.keys.splitLegKeys[i];
       const nonce = deriveSplitLegAuthNonce(jobIdHex, i);
       const salt = deriveSplitLegIntentSalt(jobIdHex, i);
@@ -871,13 +875,37 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     }
     const b64 = encodeSplitLegsBase64(extra);
     const decoded = decodeSplitLegsBase64(b64);
-    expect(decoded.length).toBe(MAX_SPLIT_LEGS - 1);
+    expect(decoded.length).toBe(7);
     expect(decoded[0].trancheUsdc).toBe(allocs[1]);
     expect(decoded[6].exitEoaAddress).toBe(eph.keys.splitLegKeys[7].exitEoa.address);
 
-    // Confirm multi-leg target stays solvent for all 8 legs combined
-    const multiTarget = computeDepositTargetUsdc(5000, "ethereum", "USDC", allocs);
-    const worstCase = (multiTarget.targetUsdc * BigInt(10_000 - multiTarget.slippageBps)) / 10_000n;
-    expect(worstCase >= multiTarget.minArrivalUsdc).toBe(true);
+    // 100-wallet randomized split + 44-byte compact seeded encoding + < 16 KiB seal (Lean Theorem 18)
+    expect(MAX_SPLIT_LEGS).toBe(100);
+    expect(MAX_SEALED_PAYLOAD_BYTES).toBe(16384);
+    const w100 = sampleSplitWeights(100, "randomized");
+    const allocs100 = allocateRandomizedSplitUsdc(50_000_000_000n, w100, 15_000_000n);
+    expect(allocs100.length).toBe(100);
+    expect(allocs100.reduce((a, b) => a + b, 0n)).toBe(50_000_000_000n);
+    const sched100 = sampleStaggeredLegSchedule("standard", 100, nowUnix);
+    expect(sched100.length).toBe(100);
+    const compact99: CompactSeededLegInput[] = [];
+    for (let i = 1; i < 100; i++) {
+      compact99.push({
+        destSolanaWalletHex: "0x" + i.toString(16).padStart(2, "0").repeat(32),
+        trancheUsdc: allocs100[i],
+        deltaDelaySecs: sched100[i].deltaDelaySecs,
+        exitJitterSecs: sched100[i].exitJitterSecs,
+      });
+    }
+    const cb64 = encodeCompactSeededLegsBase64(compact99);
+    const cdec = decodeCompactSeededLegsBase64(cb64);
+    expect(cdec.length).toBe(99);
+    expect(cb64.length).toBeLessThan(6000);
+    expect(cdec[98].trancheUsdc).toBe(allocs100[99]);
+
+    // Confirm multi-leg target stays solvent for all 100 legs combined
+    const multiTarget100 = computeDepositTargetUsdc(50_000, "ethereum", "USDC", allocs100);
+    const worstCase = (multiTarget100.targetUsdc * BigInt(10_000 - multiTarget100.slippageBps)) / 10_000n;
+    expect(worstCase >= multiTarget100.minArrivalUsdc).toBe(true);
   });
 });

@@ -120,6 +120,8 @@ export interface DerivedV2TransferKeys {
   shieldKeyHex: string;
   /** Per-transfer 0-ETH EVM signer for EIP-3009 + EIP-712 ExitIntent (leg 0). */
   exitEoa: Wallet;
+  /** 32-byte HKDF seed (`0x...`) for compact enclave-derived per-leg exitEOAs (up to 100 wallets). */
+  splitSeedHex: string;
   /** Isolated per-leg 0-ETH EVM signers + change randomness (`leg 0..N-1`), all strictly distinct. */
   splitLegKeys: DerivedSplitLegKey[];
   /** Isolated EVM signer strictly for Mayan SWIFT `refundAddress` (`!== exitEoa`). */
@@ -199,6 +201,7 @@ export function deriveV2TransferKeysFromSignature(
   const exitEoa = new Wallet(exitEoaKey);
   const exitRecoveryEoa = new Wallet(exitRecoveryKey);
   const unshieldToOriginEoa = new Wallet(originRecoveryKey);
+  const splitSeedHex = hexlify(deriveChild32(masterKey, `neat-v2:split-seed:${transferIndex}`));
 
   // Derive isolated per-leg exitEOA + change randomness (Lean Theorem 17: pairwise distinct & !== recovery/origin)
   const splitLegKeys: DerivedSplitLegKey[] = [
@@ -258,6 +261,7 @@ export function deriveV2TransferKeysFromSignature(
     shieldEncryptedBundle: [b0, b1, b2],
     shieldKeyHex,
     exitEoa,
+    splitSeedHex,
     splitLegKeys,
     exitRecoveryEoa,
     unshieldToOriginEoa,

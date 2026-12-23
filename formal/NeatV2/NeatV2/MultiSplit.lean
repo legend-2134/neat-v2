@@ -355,4 +355,26 @@ theorem multi_leg_eoa_and_nonce_isolation
       hNodupIdx (·.authNonce) hPairwiseNonce,
       hNodupIdx (·.intentDigest) hPairwiseDigest⟩
 
+/-- Maximum destination wallets supported per single shielded deposit (`100`). -/
+def MAX_MULTI_WALLETS : Nat := 100
+/-- Compact seeded leg binary width (`32B dest + 8B tranche + 2B deltaDelay + 2B jitter = 44B`). -/
+def COMPACT_SEEDED_LEG_BYTES : Nat := 44
+/-- Upper bound on base64 expansion of `k` 44-byte legs: `((k * 44 + 2) / 3) * 4`. -/
+def compactLegsBase64Len (extraLegs : Nat) : Nat :=
+  ((extraLegs * COMPACT_SEEDED_LEG_BYTES + 2) / 3) * 4
+/-- `NeatJobQueue.MAX_PAYLOAD_BYTES` (16 KiB). -/
+def QUEUE_MAX_PAYLOAD_BYTES : Nat := 16384
+/-- Conservative upper bound on base JSON payload + X25519/AES-GCM 61-byte overhead. -/
+def BASE_PAYLOAD_PLUS_AEAD_BOUND : Nat := 2400
+
+/-- Theorem 18 (100-Wallet Compact Seeded Payload Bound):
+    For any multi-wallet transfer with `1 ≤ n ≤ 100` destination wallets (`n - 1` extra compact
+    44-byte seeded legs), the total X25519-sealed ciphertext fits strictly within
+    `NeatJobQueue.MAX_PAYLOAD_BYTES` (`16,384` bytes), leaving `> 8,000` bytes of headroom. -/
+theorem compact_100_wallet_payload_bounded (n : Nat) (hRange : 1 ≤ n ∧ n ≤ MAX_MULTI_WALLETS) :
+    BASE_PAYLOAD_PLUS_AEAD_BOUND + compactLegsBase64Len (n - 1) ≤ QUEUE_MAX_PAYLOAD_BYTES := by
+  unfold BASE_PAYLOAD_PLUS_AEAD_BOUND compactLegsBase64Len COMPACT_SEEDED_LEG_BYTES
+    QUEUE_MAX_PAYLOAD_BYTES MAX_MULTI_WALLETS at *
+  omega
+
 end NeatV2

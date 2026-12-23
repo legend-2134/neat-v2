@@ -25,9 +25,9 @@ pub const QUEUE_STATUS_PENDING: u8 = 1;
 pub const QUEUE_STATUS_COMPLETED: u8 = 2;
 pub const QUEUE_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
 
-/// Gas limit for Oasis Sapphire `NeatJobQueue.claimAndComplete` (ample headroom over `submitJob`'s
-/// ~2.28M Sapphire confidential storage gas when deleting a 3.2 KB ciphertext + swap-and-pop).
-pub const SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT: u64 = 2_500_000;
+/// Gas limit for Oasis Sapphire `NeatJobQueue.claimAndComplete` (ample headroom up to 16 KiB
+/// 100-wallet confidential ciphertexts + `pendingIds` swap-and-pop; Sapphire block limit is 30M).
+pub const SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT: u64 = 10_000_000;
 
 /// Default stateless Hashcash PoW difficulty (`20` leading zero bits ≈ 50–150 ms in browser WebCrypto/WASM).
 pub const DEFAULT_POW_DIFFICULTY_BITS: u32 = 20;
@@ -576,9 +576,14 @@ async fn relay_submit_job_inner(
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
+        let submit_gas_limit = if ct.len() > 3500 {
+            10_000_000
+        } else {
+            2_500_000
+        };
         if let Err(code) = fwd
             .appd
-            .submit_authenticated_sapphire_tx(&fwd.queue_contract_hex, &cd_hex, 2_500_000)
+            .submit_authenticated_sapphire_tx(&fwd.queue_contract_hex, &cd_hex, submit_gas_limit)
             .await
         {
             if is_resync {

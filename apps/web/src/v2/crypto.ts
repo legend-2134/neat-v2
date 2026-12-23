@@ -28,7 +28,7 @@ const abi = AbiCoder.defaultAbiCoder();
 
 export const SEALED_ENVELOPE_VERSION = 1;
 export const SEALED_OVERHEAD_BYTES = 1 + 32 + 12 + 16;
-export const MAX_SEALED_PAYLOAD_BYTES = 4096;
+export const MAX_SEALED_PAYLOAD_BYTES = 16384;
 const HKDF_SEAL_SALT = toUtf8Bytes("neat-rofl-x25519-v2");
 
 const EIP712_DOMAIN_TYPEHASH = keccak256(
@@ -149,12 +149,68 @@ export interface RoflJobPayloadWire {
     gas_drop_sol: number;
     salt: string;
   };
-  /** Compact base64-encoded extra chained exit legs (leg 1..N-1, up to 8 wallets total). */
+  /** Legacy pre-signed extra chained exit legs (224B/leg). */
   split_legs_b64?: string;
+  /** 32-byte HKDF seed (`0x...`) for enclave-derived per-leg exitEOAs & EIP-3009/EIP-712 (up to 100 wallets). */
+  split_seed_hex?: string;
+  /** Ultra-compact 44-byte/leg base64 payload supporting up to 100 destination wallets inside 16 KiB. */
+  compact_legs_b64?: string;
 }
 
-export const MAX_SPLIT_LEGS = 8;
+export const MAX_SPLIT_LEGS = 100;
+export const COMPACT_SEEDED_LEG_BYTES = 44;
 export const COMPACT_SPLIT_LEG_BYTES = 224;
+
+export interface CompactSeededLegInput {
+  destSolanaWalletHex: string; // bytes32 hex
+  trancheUsdc: bigint;
+  deltaDelaySecs: number; // u16 cumulative delay after previous leg
+  exitJitterSecs: number; // u16 in [120, 900]
+}
+
+/** Packs up to 99 extra destination wallets (100 total) into 44-byte/leg standard base64 matching Rust `encode_compact_seeded_legs_b64`. */
+export function encodeCompactSeededLegsBase64(legs: readonly CompactSeededLegInput[]): string {
+  if (legs.length >= MAX_SPLIT_LEGS) {
+    throw new Error(`Maximum ${MAX_SPLIT_LEGS} destination wallets supported per job`);
+  }
+  const raw = new Uint8Array(legs.length * COMPACT_SEEDED_LEG_BYTES);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    const base = i * COMPACT_SEEDED_LEG_BYTES;
+    const dest = getBytes(leg.destSolanaWalletHex);
+    if (dest.length !== 32) throw new Error("destSolanaWallet must be 32 bytes");
+    const delta = Math.max(0, Math.min(65_535, Math.floor(leg.deltaDelaySecs)));
+    const jitter = Math.max(120, Math.min(900, Math.floor(leg.exitJitterSecs)));
+    raw.set(dest, base);
+    writeBigUint64BE(raw, base + 32, leg.trancheUsdc);
+    view.setUint16(base + 40, delta, false);
+    view.setUint16(base + 42, jitter, false);
+  }
+  return bytesToBase64(raw);
+}
+
+/** Decodes `compact_legs_b64` back into structured 44-byte legs. */
+export function decodeCompactSeededLegsBase64(b64: string): CompactSeededLegInput[] {
+  const raw = base64ToBytes(b64.trim());
+  if (raw.length === 0) return [];
+  if (raw.length % COMPACT_SEEDED_LEG_BYTES !== 0) {
+    throw new Error("Invalid compact seeded legs length");
+  }
+  const count = raw.length / COMPACT_SEEDED_LEG_BYTES;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out: CompactSeededLegInput[] = [];
+  for (let i = 0; i < count; i++) {
+    const base = i * COMPACT_SEEDED_LEG_BYTES;
+    out.push({
+      destSolanaWalletHex: hexlify(raw.slice(base, base + 32)),
+      trancheUsdc: view.getBigUint64(base + 32, false),
+      deltaDelaySecs: view.getUint16(base + 40, false),
+      exitJitterSecs: view.getUint16(base + 42, false),
+    });
+  }
+  return out;
+}
 
 export interface CompactSplitLegInput {
   destSolanaWalletHex: string; // bytes32 hex
@@ -561,7 +617,7 @@ export function sealBytesDeterministic(
   sealed.set(ct, 45);
 
   if (sealed.length > MAX_SEALED_PAYLOAD_BYTES) {
-    throw new Error(`Sealed payload ${sealed.length} exceeds 4096-byte NeatJobQueue cap`);
+    throw new Error(`Sealed payload ${sealed.length} exceeds ${MAX_SEALED_PAYLOAD_BYTES}-byte NeatJobQueue cap`);
   }
   return { sealed, ephemeralPubkey: ephPub, aeadKey };
 }

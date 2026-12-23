@@ -105,6 +105,8 @@ mod tests {
             shield_forwarder: None,
             track_b_exit: None,
             split_legs_b64: None,
+            split_seed_hex: None,
+            compact_legs_b64: None,
         };
         (p, job_id)
     }
@@ -822,9 +824,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_wallet_8_legs_fits_4096_and_policy_isolation() {
-        use crate::crypto::{
-            encode_split_legs_b64, CompactSplitLeg, MAX_SEALED_PAYLOAD_BYTES, MAX_SPLIT_LEGS,
-        };
+        use crate::crypto::{encode_split_legs_b64, CompactSplitLeg, MAX_SEALED_PAYLOAD_BYTES};
         let appd = RoflAppdClient::local_dev_mock("multi-split-8");
         let keys = appd.derive_enclave_keys().await.unwrap();
 
@@ -843,7 +843,7 @@ mod tests {
         });
 
         let mut extra = Vec::new();
-        for i in 1..MAX_SPLIT_LEGS {
+        for i in 1..8usize {
             let mut dest = [0u8; 32];
             dest[0] = (i as u8) + 1;
             dest[31] = 0x55;
@@ -876,7 +876,7 @@ mod tests {
         let opened = open_job_payload(&keys.x25519_secret(), &job_id, &sealed).unwrap();
         validate_enclave_job_policy(&opened, EnclavePolicy::default()).unwrap();
         let resolved = opened.resolve_exit_legs().unwrap();
-        assert_eq!(resolved.len(), MAX_SPLIT_LEGS);
+        assert_eq!(resolved.len(), 8);
 
         // 2. Reject duplicate exit_eoa across legs (Lean Theorem 17)
         let mut dup_extra = extra.clone();
@@ -1118,5 +1118,130 @@ mod tests {
         assert_eq!(ab.exit_mode, ExitMode::AbortedUnshieldToOrigin);
         assert!(ab.exit_router_calldata.is_none());
         assert_eq!(ab.task.gross_unshield_usdc, initial_shield_val);
+    }
+
+    #[tokio::test]
+    async fn test_100_wallet_compact_seeded_split_fits_16kb_and_signs_valid_intents() {
+        use crate::crypto::{
+            encode_compact_seeded_legs_b64, CompactSeededLeg, MAX_SEALED_PAYLOAD_BYTES,
+            MAX_SPLIT_LEGS,
+        };
+        use crate::router::{
+            hash_exit_intent, hash_exit_params, hash_usdc_transfer_with_authorization,
+            TrackBExitParams,
+        };
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+
+        let appd = RoflAppdClient::local_dev_mock("multi-split-100");
+        let keys = appd.derive_enclave_keys().await.unwrap();
+
+        let (mut p, job_id) = sample_payload();
+        p.tranche_usdc = 50_000_000;
+        p.eip3009_auth.value = 50_000_000;
+        p.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "aa".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: p.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 100_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "cc".repeat(32)),
+        });
+        p.split_seed_hex = Some(format!("0x{}", "77".repeat(32)));
+
+        let mut compact = Vec::with_capacity(MAX_SPLIT_LEGS - 1);
+        for i in 1..MAX_SPLIT_LEGS {
+            let mut dest = [0u8; 32];
+            dest[0] = (i as u8) + 1;
+            dest[15] = (i as u8).wrapping_mul(13);
+            dest[31] = 0x55;
+            compact.push(CompactSeededLeg {
+                dest_solana_wallet: dest,
+                tranche_usdc: 25_000_000 + (i as u128) * 1_000_000,
+                delta_delay_secs: 60 + (i as u16) * 5,
+                exit_jitter_secs: 180 + ((i as u16) % 600),
+            });
+        }
+        p.compact_legs_b64 = Some(encode_compact_seeded_legs_b64(&compact).unwrap());
+
+        // 1. Validate 100-wallet sealed payload fits strictly under 16,384 bytes (Lean Theorem 18)
+        let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &p).unwrap();
+        assert!(
+            sealed.len() <= MAX_SEALED_PAYLOAD_BYTES,
+            "100-wallet sealed payload {} exceeded 16384 bytes",
+            sealed.len()
+        );
+        assert!(
+            sealed.len() < 8_500,
+            "expected compact 100-wallet payload < 8.5 KB, got {}",
+            sealed.len()
+        );
+
+        let opened = open_job_payload(&keys.x25519_secret(), &job_id, &sealed).unwrap();
+        validate_enclave_job_policy(&opened, EnclavePolicy::default()).unwrap();
+        let resolved = opened.resolve_exit_legs().unwrap();
+        assert_eq!(resolved.len(), 100);
+
+        // 2. Cryptographically verify ecrecover on derived leg 99 for BOTH EIP-3009 and EIP-712 ExitIntent!
+        let leg99 = &resolved[99];
+        let token_addr = neat_coprover::config::parse_evm_address(&opened.token).unwrap();
+        let router_addr =
+            neat_coprover::config::parse_evm_address(&opened.exit_params.exit_router_contract)
+                .unwrap();
+        let auth_digest = hash_usdc_transfer_with_authorization(
+            opened.chain_id,
+            token_addr,
+            leg99.exit_eoa,
+            router_addr,
+            leg99.tranche_usdc,
+            leg99.auth_valid_after,
+            leg99.auth_valid_before,
+            leg99.auth_nonce,
+        );
+        let mut auth_rs = [0u8; 64];
+        auth_rs[0..32].copy_from_slice(&leg99.auth_r);
+        auth_rs[32..64].copy_from_slice(&leg99.auth_s);
+        let auth_sig = Signature::from_slice(&auth_rs).unwrap();
+        let auth_vk = VerifyingKey::recover_from_prehash(
+            &auth_digest,
+            &auth_sig,
+            RecoveryId::try_from(leg99.auth_v - 27).unwrap(),
+        )
+        .unwrap();
+        let auth_uncomp = auth_vk.to_encoded_point(false);
+        let auth_hash = neat_coprover::merkle::keccak256(&auth_uncomp.as_bytes()[1..65]);
+        assert_eq!(&auth_hash[12..32], &leg99.exit_eoa);
+
+        let tb_params = TrackBExitParams {
+            dest_solana_wallet: leg99.dest_solana_wallet,
+            exit_recovery_eoa: neat_coprover::config::parse_evm_address(
+                &opened.track_b_exit.as_ref().unwrap().exit_recovery_eoa,
+            )
+            .unwrap(),
+            max_slippage_bps: 300,
+            not_before: leg99.not_before,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 100_000,
+            gas_drop_sol: 0,
+            salt: leg99.intent_salt,
+        };
+        let intent_digest = hash_exit_intent(
+            opened.chain_id,
+            router_addr,
+            leg99.exit_eoa,
+            leg99.tranche_usdc,
+            hash_exit_params(&tb_params),
+        );
+        let intent_sig = Signature::from_slice(&leg99.exit_intent_sig[0..64]).unwrap();
+        let intent_vk = VerifyingKey::recover_from_prehash(
+            &intent_digest,
+            &intent_sig,
+            RecoveryId::try_from(leg99.exit_intent_sig[64] - 27).unwrap(),
+        )
+        .unwrap();
+        let intent_uncomp = intent_vk.to_encoded_point(false);
+        let intent_hash = neat_coprover::merkle::keccak256(&intent_uncomp.as_bytes()[1..65]);
+        assert_eq!(&intent_hash[12..32], &leg99.exit_eoa);
     }
 }

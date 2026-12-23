@@ -176,8 +176,8 @@ pub fn validate_enclave_job_policy(
     parse_bytes32(&job.eip3009_auth.r).map_err(|_| "invalid_auth_r")?;
     parse_bytes32(&job.eip3009_auth.s).map_err(|_| "invalid_auth_s")?;
 
-    // Validate multi-wallet split legs (if present): enforce Lean 4 Theorems 14, 15, and 17
-    if job.split_legs_b64.is_some() {
+    // Validate multi-wallet split legs (if present): enforce Lean 4 Theorems 14, 15, 17 & 18 (up to 100 wallets)
+    if job.split_legs_b64.is_some() || job.compact_legs_b64.is_some() {
         let legs = job.resolve_exit_legs()?;
         if legs.is_empty() || legs.len() > crate::crypto::MAX_SPLIT_LEGS {
             return Err("too_many_split_legs");

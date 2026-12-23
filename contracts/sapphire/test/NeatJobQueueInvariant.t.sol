@@ -77,7 +77,7 @@ contract NeatJobQueueHandler {
         } catch {}
 
         bytes32 jBig = keccak256(abi.encode("big", seed, seq));
-        bytes memory oversized = new bytes(4097);
+        bytes memory oversized = new bytes(16385);
         try queue.submitJob(jBig, 1_800_000_000, oversized) {
             duplicateOrBoundsBypassObserved = true;
         } catch {}

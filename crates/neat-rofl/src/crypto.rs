@@ -16,23 +16,78 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const SEALED_ENVELOPE_VERSION: u8 = 1;
 /// Overhead: 1B version + 32B ephemeral X25519 pubkey + 12B AES-GCM nonce + 16B tag = 61 bytes.
 pub const SEALED_OVERHEAD_BYTES: usize = 1 + 32 + 12 + 16;
-/// Matches `NeatJobQueue.MAX_PAYLOAD_BYTES`.
-pub const MAX_SEALED_PAYLOAD_BYTES: usize = 4096;
-/// Maximum destination wallets per single shielded deposit (`1` primary leg + up to `7` compact
-/// chained legs, fitting cleanly inside `MAX_SEALED_PAYLOAD_BYTES = 4096` with zero contract changes).
-pub const MAX_SPLIT_LEGS: usize = 8;
-/// Fixed binary byte length of one compact extra split leg (`split_legs_b64`).
-/// Layout (big-endian):
-/// - `[0..32]`   `dest_solana_wallet` (`bytes32`)
-/// - `[32..40]`  `tranche_usdc` (`u64`)
-/// - `[40..48]`  `min_out_lamports` (`u64`)
-/// - `[48..56]`  `not_before` (`u64`, staggered Unix timestamp)
-/// - `[56..58]`  `exit_jitter_secs` (`u16`, in `[120, 900]`)
-/// - `[58..78]`  `exit_eoa` (`[u8; 20]`, unique per-leg 0-ETH EOA)
-/// - `[78..94]`  `random_change` (`u128`, 128-bit Railgun change UTXO randomness)
-/// - `[94..159]` `eip3009_sig` (`r[32] || s[32] || v[1]`)
-/// - `[159..224]` `exit_intent_sig` (`r[32] || s[32] || v[1]`)
+/// Matches `NeatJobQueue.MAX_PAYLOAD_BYTES` (16 KiB — supports up to 100 destination wallets).
+pub const MAX_SEALED_PAYLOAD_BYTES: usize = 16384;
+/// Maximum destination wallets per single shielded deposit (`100` wallets via 44-byte compact seeded legs).
+pub const MAX_SPLIT_LEGS: usize = 100;
+/// Fixed binary byte length of one compact seeded split leg (`compact_legs_b64`, 44 bytes/leg):
+/// - `[0..32]`  `dest_solana_wallet` (`bytes32`)
+/// - `[32..40]` `tranche_usdc` (`u64` big-endian)
+/// - `[40..42]` `delta_delay_secs` (`u16` big-endian, cumulative delay after previous leg)
+/// - `[42..44]` `exit_jitter_secs` (`u16` big-endian, in `[120, 900]`)
+pub const COMPACT_SEEDED_LEG_BYTES: usize = 44;
+/// Fixed binary byte length of one legacy pre-signed split leg (`split_legs_b64`, 224 bytes/leg).
 pub const COMPACT_SPLIT_LEG_BYTES: usize = 224;
+
+/// Decoded ultra-compact seeded split leg (`leg_index = 1..=99`) stored inside `compact_legs_b64`.
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct CompactSeededLeg {
+    pub dest_solana_wallet: [u8; 32],
+    pub tranche_usdc: u128,
+    pub delta_delay_secs: u16,
+    pub exit_jitter_secs: u16,
+}
+
+/// Pack ultra-compact seeded split legs (`1..=MAX_SPLIT_LEGS-1`) into standard base64 (44 bytes/leg).
+pub fn encode_compact_seeded_legs_b64(legs: &[CompactSeededLeg]) -> Result<String, &'static str> {
+    if legs.len() >= MAX_SPLIT_LEGS {
+        return Err("too_many_split_legs");
+    }
+    let mut raw = Vec::with_capacity(legs.len() * COMPACT_SEEDED_LEG_BYTES);
+    for leg in legs {
+        let tranche_u64 = u64::try_from(leg.tranche_usdc).map_err(|_| "split_tranche_overflow")?;
+        raw.extend_from_slice(&leg.dest_solana_wallet);
+        raw.extend_from_slice(&tranche_u64.to_be_bytes());
+        raw.extend_from_slice(&leg.delta_delay_secs.to_be_bytes());
+        raw.extend_from_slice(&leg.exit_jitter_secs.to_be_bytes());
+    }
+    let encoded = encode_base64_std(&raw);
+    raw.zeroize();
+    Ok(encoded)
+}
+
+/// Decode ultra-compact seeded split legs (`compact_legs_b64`) into `Vec<CompactSeededLeg>`.
+pub fn decode_compact_seeded_legs_b64(b64: &str) -> Result<Vec<CompactSeededLeg>, &'static str> {
+    let mut raw = decode_base64_std(b64.trim())?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !raw.len().is_multiple_of(COMPACT_SEEDED_LEG_BYTES) {
+        raw.zeroize();
+        return Err("invalid_compact_legs_length");
+    }
+    let count = raw.len() / COMPACT_SEEDED_LEG_BYTES;
+    if count >= MAX_SPLIT_LEGS {
+        raw.zeroize();
+        return Err("too_many_split_legs");
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.as_chunks::<COMPACT_SEEDED_LEG_BYTES>().0 {
+        let mut dest = [0u8; 32];
+        dest.copy_from_slice(&chunk[0..32]);
+        let tranche_u64 = u64::from_be_bytes(chunk[32..40].try_into().unwrap());
+        let delta_delay_secs = u16::from_be_bytes(chunk[40..42].try_into().unwrap());
+        let exit_jitter_secs = u16::from_be_bytes(chunk[42..44].try_into().unwrap());
+        out.push(CompactSeededLeg {
+            dest_solana_wallet: dest,
+            tranche_usdc: tranche_u64 as u128,
+            delta_delay_secs,
+            exit_jitter_secs,
+        });
+    }
+    raw.zeroize();
+    Ok(out)
+}
 
 /// Decoded compact split leg (`leg_index >= 1`) stored inside `RoflJobPayload.split_legs_b64`.
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -313,10 +368,17 @@ pub struct RoflJobPayload {
     /// Live Track B `NeatExitRouter.executeWithAuth` EIP-712 `ExitParams` payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_b_exit: Option<TrackBExitJob>,
-    /// Optional compact base64-encoded extra chained exit legs (`leg_index = 1..N-1`, up to 8 total wallets)
-    /// for 1-deposit -> N-wallet randomized multi-recipient splits inside `MAX_SEALED_PAYLOAD_BYTES`.
+    /// Optional compact base64-encoded extra chained exit legs (legacy pre-signed 224B/leg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_legs_b64: Option<String>,
+    /// Optional 32-byte HKDF split seed (`0x...`) used inside TDX RAM to derive isolated per-leg
+    /// 0-ETH `exitEOA`s + change randomness and sign EIP-3009/EIP-712 for up to 100 wallets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_seed_hex: Option<String>,
+    /// Optional ultra-compact 44-byte/leg base64 payload supporting up to 100 destination wallets
+    /// (`leg 1..=99`) strictly inside `NeatJobQueue.MAX_PAYLOAD_BYTES = 16384`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_legs_b64: Option<String>,
 }
 
 impl RoflJobPayload {
@@ -369,7 +431,112 @@ impl RoflJobPayload {
             exit_intent_sig: leg0_sig,
         });
 
-        if let Some(ref b64) = self.split_legs_b64 {
+        if let Some(ref cb64) = self.compact_legs_b64 {
+            let compact = decode_compact_seeded_legs_b64(cb64)?;
+            if !compact.is_empty() {
+                let tb = self
+                    .track_b_exit
+                    .as_ref()
+                    .ok_or("split_legs_require_track_b_exit")?;
+                let seed_hex = self
+                    .split_seed_hex
+                    .as_deref()
+                    .ok_or("compact_legs_require_split_seed")?;
+                let mut split_seed = neat_coprover::config::parse_bytes32(seed_hex)
+                    .map_err(|_| "invalid_split_seed")?;
+                let token_addr = neat_coprover::config::parse_evm_address(&self.token)
+                    .map_err(|_| "invalid_token_address")?;
+                let router_addr =
+                    neat_coprover::config::parse_evm_address(&self.exit_params.exit_router_contract)
+                        .map_err(|_| "invalid_exit_router")?;
+                let recovery_addr =
+                    neat_coprover::config::parse_evm_address(&tb.exit_recovery_eoa)
+                        .map_err(|_| "invalid_exit_recovery_eoa")?;
+
+                let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), &split_seed);
+                let job_low = self.job_id.to_lowercase();
+                let mut cursor_ts = legs[0].not_before;
+
+                for (idx0, cleg) in compact.into_iter().enumerate() {
+                    let leg_index = idx0 + 1;
+                    cursor_ts = cursor_ts.saturating_add(cleg.delta_delay_secs as u64);
+
+                    let mut sk_bytes = [0u8; 32];
+                    let eoa_info = format!("eoa:{job_low}:{leg_index}");
+                    hk.expand(eoa_info.as_bytes(), &mut sk_bytes)
+                        .map_err(|_| "hkdf_expand_err")?;
+                    let sk = k256::ecdsa::SigningKey::from_bytes((&sk_bytes).into())
+                        .map_err(|_| "invalid_derived_leg_sk")?;
+                    let leg_eoa = crate::router::evm_address_from_signing_key(&sk);
+
+                    let mut rand_bytes = [0u8; 16];
+                    let rand_info = format!("rand:{job_low}:{leg_index}");
+                    hk.expand(rand_info.as_bytes(), &mut rand_bytes)
+                        .map_err(|_| "hkdf_expand_err")?;
+                    let rand_u128 = u128::from_be_bytes(rand_bytes).max(1);
+
+                    let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
+                    let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
+                    let auth_valid_before = cursor_ts.saturating_add(86_400);
+
+                    let auth_digest = crate::router::hash_usdc_transfer_with_authorization(
+                        self.chain_id,
+                        token_addr,
+                        leg_eoa,
+                        router_addr,
+                        cleg.tranche_usdc,
+                        0,
+                        auth_valid_before,
+                        auth_nonce,
+                    );
+                    let auth_sig =
+                        crate::router::sign_eip712_digest_k256(&sk, auth_digest)?;
+
+                    let tb_params = crate::router::TrackBExitParams {
+                        dest_solana_wallet: cleg.dest_solana_wallet,
+                        exit_recovery_eoa: recovery_addr,
+                        max_slippage_bps: tb.max_slippage_bps,
+                        not_before: cursor_ts,
+                        auction_duration: tb.auction_duration,
+                        max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
+                        gas_drop_sol: tb.gas_drop_sol,
+                        salt: intent_salt,
+                    };
+                    let params_hash = crate::router::hash_exit_params(&tb_params);
+                    let intent_digest = crate::router::hash_exit_intent(
+                        self.chain_id,
+                        router_addr,
+                        leg_eoa,
+                        cleg.tranche_usdc,
+                        params_hash,
+                    );
+                    let intent_sig =
+                        crate::router::sign_eip712_digest_k256(&sk, intent_digest)?;
+                    sk_bytes.zeroize();
+                    rand_bytes.zeroize();
+
+                    legs.push(ResolvedExitLeg {
+                        leg_index,
+                        dest_solana_wallet: cleg.dest_solana_wallet,
+                        tranche_usdc: cleg.tranche_usdc,
+                        min_out_lamports: 1,
+                        not_before: cursor_ts,
+                        exit_jitter_secs: cleg.exit_jitter_secs as u64,
+                        exit_eoa: leg_eoa,
+                        random_change_dec: rand_u128.to_string(),
+                        auth_valid_after: 0,
+                        auth_valid_before,
+                        auth_nonce,
+                        auth_v: auth_sig.v,
+                        auth_r: auth_sig.r,
+                        auth_s: auth_sig.s,
+                        intent_salt,
+                        exit_intent_sig: intent_sig.sig65.to_vec(),
+                    });
+                }
+                split_seed.zeroize();
+            }
+        } else if let Some(ref b64) = self.split_legs_b64 {
             let extra = decode_split_legs_b64(b64)?;
             if !extra.is_empty() && self.track_b_exit.is_none() {
                 return Err("split_legs_require_track_b_exit");
@@ -449,7 +616,7 @@ pub fn seal_bytes_deterministic(
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
     if out.len() > MAX_SEALED_PAYLOAD_BYTES {
-        return Err("sealed_payload_exceeds_4096_bytes".to_string());
+        return Err("sealed_payload_exceeds_max_bytes".to_string());
     }
     Ok(DeterministicSealResult {
         sealed: out,

@@ -880,6 +880,8 @@ pub async fn run_rofl_dry_run_fork(opts: &RoflDryRunForkOpts) -> Result<RoflDryR
             shield_forwarder: None,
             track_b_exit: None,
             split_legs_b64: None,
+            split_seed_hex: None,
+            compact_legs_b64: None,
         };
         let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;
         Ok(PendingQueueJob {
@@ -1419,6 +1421,8 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
             salt: format!("0x{}", hex::encode(track_b_exit.salt)),
         }),
         split_legs_b64: None,
+        split_seed_hex: None,
+        compact_legs_b64: None,
     };
 
     let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;

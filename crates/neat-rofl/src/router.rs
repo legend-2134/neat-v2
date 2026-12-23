@@ -298,3 +298,90 @@ pub fn query_predict_forwarder_address(
     addr.copy_from_slice(&raw[12..32]);
     Ok(addr)
 }
+
+/// Compute Native USDC EIP-712 `DOMAIN_SEPARATOR()` (`name = "USD Coin"`, `version = "2"`).
+pub fn compute_usdc_domain_separator(chain_id: u64, usdc_address: [u8; 20]) -> [u8; 32] {
+    let domain_typehash = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
+    let name_hash = keccak256(b"USD Coin");
+    let version_hash = keccak256(b"2");
+    let mut buf = Vec::with_capacity(5 * 32);
+    buf.extend_from_slice(&domain_typehash);
+    buf.extend_from_slice(&name_hash);
+    buf.extend_from_slice(&version_hash);
+    push_u256_u64(&mut buf, chain_id);
+    push_address(&mut buf, &usdc_address);
+    keccak256(&buf)
+}
+
+/// Compute Native USDC EIP-3009 `TransferWithAuthorization` EIP-712 signing digest.
+#[allow(clippy::too_many_arguments)]
+pub fn hash_usdc_transfer_with_authorization(
+    chain_id: u64,
+    usdc_address: [u8; 20],
+    from: [u8; 20],
+    to: [u8; 20],
+    value: u128,
+    valid_after: u64,
+    valid_before: u64,
+    nonce: [u8; 32],
+) -> [u8; 32] {
+    let typehash = keccak256(
+        b"TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)",
+    );
+    let mut struct_buf = Vec::with_capacity(7 * 32);
+    struct_buf.extend_from_slice(&typehash);
+    push_address(&mut struct_buf, &from);
+    push_address(&mut struct_buf, &to);
+    push_u256_u128(&mut struct_buf, value);
+    push_u256_u64(&mut struct_buf, valid_after);
+    push_u256_u64(&mut struct_buf, valid_before);
+    struct_buf.extend_from_slice(&nonce);
+    let struct_hash = keccak256(&struct_buf);
+
+    let domain_sep = compute_usdc_domain_separator(chain_id, usdc_address);
+    let mut digest_buf = Vec::with_capacity(2 + 32 + 32);
+    digest_buf.extend_from_slice(&[0x19, 0x01]);
+    digest_buf.extend_from_slice(&domain_sep);
+    digest_buf.extend_from_slice(&struct_hash);
+    keccak256(&digest_buf)
+}
+
+/// Derive 20-byte EVM address from a `k256::ecdsa::SigningKey`.
+pub fn evm_address_from_signing_key(sk: &k256::ecdsa::SigningKey) -> [u8; 20] {
+    let uncompressed = sk.verifying_key().to_encoded_point(false);
+    let hash = keccak256(&uncompressed.as_bytes()[1..65]);
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&hash[12..32]);
+    addr
+}
+
+/// Secp256k1 recoverable EIP-712 signature components `(r, s, v_27_or_28, sig65)`.
+pub struct Eip712SigParts {
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+    pub v: u8,
+    pub sig65: [u8; 65],
+}
+
+/// Sign a 32-byte EIP-712 digest with `k256` returning `(r, s, v_27_or_28, sig65)`.
+pub fn sign_eip712_digest_k256(
+    sk: &k256::ecdsa::SigningKey,
+    digest: [u8; 32],
+) -> Result<Eip712SigParts, &'static str> {
+    let (sig, recid) = sk
+        .sign_prehash_recoverable(&digest)
+        .map_err(|_| "eip712_sign_failed")?;
+    let rs = sig.to_bytes();
+    let mut r = [0u8; 32];
+    let mut s = [0u8; 32];
+    r.copy_from_slice(&rs[0..32]);
+    s.copy_from_slice(&rs[32..64]);
+    let v = 27u8 + recid.to_byte();
+    let mut sig65 = [0u8; 65];
+    sig65[0..32].copy_from_slice(&r);
+    sig65[32..64].copy_from_slice(&s);
+    sig65[64] = v;
+    Ok(Eip712SigParts { r, s, v, sig65 })
+}

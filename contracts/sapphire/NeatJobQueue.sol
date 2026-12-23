@@ -9,8 +9,8 @@ import {SapphireSubcall} from "./SapphireSubcall.sol";
 ///      Job ciphertexts are X25519-sealed client-side to the enclave's Sapphire-published pubkey and
 ///      deleted on finalization. Only attested instances of `ROFL_APP_ID` may finalize jobs.
 contract NeatJobQueue {
-    /// @notice Maximum allowed X25519-sealed job payload size (4 KiB).
-    uint256 public constant MAX_PAYLOAD_BYTES = 4096;
+    /// @notice Maximum allowed X25519-sealed job payload size (16 KiB — supports up to 100 split wallets).
+    uint256 public constant MAX_PAYLOAD_BYTES = 16384;
 
     uint8 public constant STATUS_NONE = 0;
     uint8 public constant STATUS_PENDING = 1;

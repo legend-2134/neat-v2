@@ -1356,7 +1356,7 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
-                    assert!(req.contains("\"gas_limit\":2500000"));
+                    assert!(req.contains(&format!("\"gas_limit\":{SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT}")));
                     r#"{"data":"a1626f6b40"}"#.to_string()
                 } else {
                     let abi = encode_job_status_abi(1, 1_800_003_600);
@@ -1412,7 +1412,7 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
-                    assert!(req.contains("\"gas_limit\":2500000"));
+                    assert!(req.contains(&format!("\"gas_limit\":{SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT}")));
                     r#"{"data":"a1626f6b40"}"#.to_string()
                 } else {
                     let st = if idx == 0 { 1 } else { QUEUE_STATUS_COMPLETED };

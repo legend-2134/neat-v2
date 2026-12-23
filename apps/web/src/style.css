@@ -1528,7 +1528,10 @@ dialog details {
 #v2-route-panel .v2-tier-chips{display:flex;flex-wrap:wrap;gap:6px}
 #v2-route-panel .v2-tier-chips button{min-height:28px;padding:4px 9px;font-size:12px;border-radius:8px;background:#141820;border:1px solid rgba(255,255,255,.08);color:var(--muted)}
 #v2-route-panel .v2-tier-chips button:hover{color:var(--ink);border-color:rgba(255,255,255,.2)}
-#v2-route-panel .v2-dest-list{display:grid;gap:8px}
+#v2-route-panel .v2-dest-list{display:grid;gap:8px;max-height:260px;overflow-y:auto;padding-right:2px}
+#v2-route-panel .v2-split-actions{display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap}
+#v2-route-panel .v2-bulk-box{display:grid;gap:8px;padding:10px;border-radius:12px;background:#0e1117;border:1px solid rgba(255,255,255,.08)}
+#v2-route-panel .v2-bulk-box textarea{width:100%;font-family:var(--mono);font-size:12px;resize:vertical}
 #v2-route-panel .v2-dest-row{flex-wrap:nowrap;align-items:center;gap:6px}
 #v2-route-panel .v2-dest-row input{flex:1;min-width:0}
 #v2-route-panel .v2-share-badge{flex:none;font-size:12px;padding:6px 10px;white-space:nowrap}

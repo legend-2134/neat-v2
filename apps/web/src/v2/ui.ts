@@ -40,15 +40,13 @@ import {
 } from "./compliance";
 import {
   MAX_SPLIT_LEGS,
-  deriveSplitLegAuthNonce,
-  deriveSplitLegIntentSalt,
+  encodeCompactSeededLegsBase64,
   encodeEmergencyRefundCalldata,
-  encodeSplitLegsBase64,
   sealRoflJobPayload,
   signExitIntent,
   signUsdcTransferWithAuthorization,
   solanaPubkeyToBytes32Hex,
-  type CompactSplitLegInput,
+  type CompactSeededLegInput,
   type RoflJobPayloadWire,
   type TrackBExitParams,
   type TrackBShieldParams,
@@ -302,7 +300,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     $("v2-split-equal")?.setAttribute("aria-pressed", String(splitMode === "equal"));
   }
 
-  function addRecipientRow() {
+  function addRecipientRow(initialValue = "") {
     const list = $("v2-dest-list");
     if (!list) return;
     const cur = getRecipientInputs().length;
@@ -317,6 +315,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     inp.autocomplete = "off";
     inp.spellcheck = false;
     inp.placeholder = `Destination Solana wallet #${cur + 1}`;
+    if (initialValue) inp.value = initialValue;
     inp.addEventListener("input", () => {
       validateRecipientInput();
     });
@@ -343,6 +342,35 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     splitWeights = sampleSplitWeights(cur + 1, splitMode);
     syncSplitUi();
     validateRecipientInput();
+  }
+
+  function applyBulkRecipientPaste(rawText: string) {
+    const list = $("v2-dest-list");
+    if (!list) return;
+    const tokens = rawText
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const deduped = Array.from(new Set(tokens)).slice(0, MAX_SPLIT_LEGS);
+    if (!deduped.length) {
+      setDestHint("Paste at least one Solana address (one per line or comma-separated).", true);
+      return;
+    }
+
+    // Reset extra rows while keeping primary `#v2-dest` input intact
+    const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-v2-dest-row]"));
+    for (let i = 1; i < rows.length; i++) rows[i].remove();
+    const firstInput = $<HTMLInputElement>("v2-dest");
+    if (firstInput) firstInput.value = deduped[0];
+
+    for (let i = 1; i < deduped.length; i++) {
+      addRecipientRow(deduped[i]);
+    }
+    splitWeights = sampleSplitWeights(deduped.length, splitMode);
+    syncSplitUi();
+    validateRecipientInput();
+    const bulkBox = $("v2-bulk-box");
+    if (bulkBox) bulkBox.hidden = true;
   }
 
   function collectAndValidateRecipients(
@@ -752,14 +780,18 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     return meta;
   }
 
-  /** Shared helper: builds, seals, solves PoW, and submits the 1..8 wallet enclave job to Sapphire ROFL. */
+  /** Shared helper: builds, seals, solves PoW, and submits the 1..100 wallet enclave job to Sapphire ROFL. */
   async function registerEnclaveJob(params: {
     keys: DerivedV2TransferKeys;
     quote: V2AllInQuote;
     enclave: RoflEnclaveMetadata;
     recipients: readonly string[];
     legAmountsUsdc: readonly bigint[];
-    legSchedule: ReadonlyArray<{ notBeforeUnix: number; exitJitterSecs: number }>;
+    legSchedule: ReadonlyArray<{
+      notBeforeUnix: number;
+      deltaDelaySecs: number;
+      exitJitterSecs: number;
+    }>;
     predictedForwarder: string;
     liveTreeNumber: number;
     shieldParams: TrackBShieldParams;
@@ -816,61 +848,21 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       return Math.max(1, Math.floor(params.quote.estimatedNetSolOut * shareRatio * 0.96 * 1e9));
     };
 
-    // Pack extra legs 1..N-1 into compact 224-byte/leg base64 (fits up to 8 wallets in 4,096B NeatJobQueue!)
-    let splitLegsB64: string | undefined;
+    // Pack extra legs 1..N-1 into ultra-compact 44-byte/leg seeded base64 (fits up to 100 wallets in < 8 KB!)
+    let compactLegsB64: string | undefined;
+    let splitSeedHex: string | undefined;
     if (params.recipients.length > 1) {
-      const extraLegs: CompactSplitLegInput[] = [];
+      const compactLegs: CompactSeededLegInput[] = [];
       for (let i = 1; i < params.recipients.length; i++) {
-        const legKey = params.keys.splitLegKeys[i];
-        const legAmt = params.legAmountsUsdc[i];
-        const sched = params.legSchedule[i];
-        const destHex = solanaPubkeyToBytes32Hex(params.recipients[i]);
-        const legNonce = deriveSplitLegAuthNonce(jobIdHex, i);
-        const legSalt = deriveSplitLegIntentSalt(jobIdHex, i);
-        const legExitParams: TrackBExitParams = {
-          destSolanaWallet: destHex,
-          exitRecoveryEoa: params.keys.exitRecoveryEoa.address,
-          maxSlippageBps: 300,
-          notBefore: sched.notBeforeUnix,
-          auctionDuration: 300,
-          maxKeeperTipUsdc: params.quote.selection.keeperTipUsdc,
-          gasDropSol: 0n,
-          salt: legSalt,
-        };
-        const legAuth = signUsdcTransferWithAuthorization({
-          exitEoaWallet: legKey.exitEoa,
-          chainId: chainCfg.chainId,
-          usdcAddress: chainCfg.usdcAddress,
-          toRouterAddress: chainCfg.exitRouterAddress,
-          valueUsdc: legAmt,
-          validAfter: 0,
-          validBefore: sched.notBeforeUnix + 86_400,
-          nonceHex: legNonce,
-          domainName: chainCfg.usdcDomainName,
-          domainVersion: chainCfg.usdcDomainVersion,
-        });
-        const legIntent = signExitIntent(
-          legKey.exitEoa,
-          chainCfg.chainId,
-          chainCfg.exitRouterAddress,
-          legAmt,
-          legExitParams,
-        );
-        extraLegs.push({
-          destSolanaWalletHex: destHex,
-          trancheUsdc: legAmt,
-          minOutLamports: BigInt(calcMinOutLamports(legAmt)),
-          notBefore: sched.notBeforeUnix,
-          exitJitterSecs: sched.exitJitterSecs,
-          exitEoaAddress: legKey.exitEoa.address,
-          randomChange: legKey.randomChange,
-          eip3009RHex: legAuth.r,
-          eip3009SHex: legAuth.s,
-          eip3009V: legAuth.v,
-          exitIntentSigHex: legIntent.signatureHex,
+        compactLegs.push({
+          destSolanaWalletHex: solanaPubkeyToBytes32Hex(params.recipients[i]),
+          trancheUsdc: params.legAmountsUsdc[i],
+          deltaDelaySecs: params.legSchedule[i].deltaDelaySecs,
+          exitJitterSecs: params.legSchedule[i].exitJitterSecs,
         });
       }
-      splitLegsB64 = encodeSplitLegsBase64(extraLegs);
+      compactLegsB64 = encodeCompactSeededLegsBase64(compactLegs);
+      splitSeedHex = params.keys.splitSeedHex;
     }
 
     const payload: RoflJobPayloadWire = {
@@ -933,7 +925,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         gas_drop_sol: Number(exitParams.gasDropSol),
         salt: exitParams.salt,
       },
-      ...(splitLegsB64 ? { split_legs_b64: splitLegsB64 } : {}),
+      ...(splitSeedHex && compactLegsB64
+        ? { split_seed_hex: splitSeedHex, compact_legs_b64: compactLegsB64 }
+        : {}),
     };
 
     setStatus("Sealing encrypted enclave job & solving anti-spam PoW…");
@@ -1026,7 +1020,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
 
       setStatus("Generating isolated ephemeral keys in RAM (0 TVL, no wallet popup)…");
       const transferIndex = nextV2TransferIndex();
-      const ephemeral = await generateEphemeralV2TransferKeys(transferIndex, recipients.length);
+      const ephemeral = await generateEphemeralV2TransferKeys(transferIndex, 1);
       const effectiveRefundSol = refundInput || ephemeral.ephemeralRefundSolAddress;
 
       const nowUnix = Math.floor(Date.now() / 1000);
@@ -1241,7 +1235,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         wallet,
         account,
         transferIndex,
-        recipients.length,
+        1,
       );
 
       const nowUnix = Math.floor(Date.now() / 1000);
@@ -1448,6 +1442,18 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     validateRecipientInput();
   });
   $("v2-add-dest")?.addEventListener("click", () => addRecipientRow());
+  $("v2-bulk-toggle")?.addEventListener("click", () => {
+    const box = $("v2-bulk-box");
+    if (box) box.hidden = !box.hidden;
+  });
+  $("v2-bulk-apply")?.addEventListener("click", () => {
+    const ta = $<HTMLTextAreaElement>("v2-bulk-textarea");
+    if (ta) applyBulkRecipientPaste(ta.value);
+  });
+  $("v2-bulk-cancel")?.addEventListener("click", () => {
+    const box = $("v2-bulk-box");
+    if (box) box.hidden = true;
+  });
   $("v2-split-rand")?.addEventListener("click", () => {
     splitMode = "randomized";
     splitWeights = sampleSplitWeights(Math.max(1, getRecipientInputs().length), splitMode);

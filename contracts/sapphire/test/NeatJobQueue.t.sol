@@ -87,16 +87,16 @@ contract NeatJobQueueTest {
         queue.submitJob(j0, 1_800_000_000, "");
 
         bytes32 jBig = keccak256("too-big");
-        bytes memory oversized = new bytes(4097);
+        bytes memory oversized = new bytes(16385);
         vm.expectRevert(
-            abi.encodeWithSelector(NeatJobQueue.PayloadTooLarge.selector, 4097, 4096)
+            abi.encodeWithSelector(NeatJobQueue.PayloadTooLarge.selector, 16385, 16384)
         );
         queue.submitJob(jBig, 1_800_000_000, oversized);
 
-        // Exact 4096-byte payload succeeds
-        bytes memory exactMax = new bytes(4096);
+        // Exact 16384-byte payload succeeds
+        bytes memory exactMax = new bytes(16384);
         queue.submitJob(jBig, 1_800_000_000, exactMax);
-        require(queue.pendingCount() == 1, "4096B should pass");
+        require(queue.pendingCount() == 1, "16384B should pass");
     }
 
     function testUnauthorizedOriginRevertsClaimAndComplete() public {
@@ -184,5 +184,36 @@ contract NeatJobQueueTest {
         NeatJobQueue.PendingJob[] memory remaining = queue.getPendingJobs(0, 10);
         require(remaining.length == 1 && remaining[0].jobId == j2, "swap-and-pop left wrong job");
         require(claimGasUsed < 2_500_000, "claimAndComplete exceeded 2.5M gas budget");
+    }
+
+    /// @notice Measures exact gas cost of `submitJob` + `claimAndComplete` for a realistic 100-wallet
+    ///         ~8,000-byte confidential ciphertext with swap-and-pop.
+    function testClaimAndCompleteGas8000Byte100WalletPayload() public {
+        bytes32 j1 = keccak256("100-wallet-8000b-job-1");
+        bytes32 j2 = keccak256("100-wallet-8000b-job-2");
+        bytes memory ct1 = new bytes(8000);
+        bytes memory ct2 = new bytes(8000);
+        for (uint256 i = 0; i < 8000; ++i) {
+            ct1[i] = bytes1(uint8((i * 31 + 7) | 1));
+            ct2[i] = bytes1(uint8((i * 17 + 13) | 1));
+        }
+
+        uint256 submitBefore = gasleft();
+        queue.submitJob(j1, 1_800_003_600, ct1);
+        uint256 submitUsed = submitBefore - gasleft();
+        emit LogGas("submitJob_8000B_100wallets", submitUsed);
+
+        queue.submitJob(j2, 1_800_007_200, ct2);
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
+
+        uint256 claimBefore = gasleft();
+        queue.claimAndComplete(j1, 2);
+        uint256 claimUsed = claimBefore - gasleft();
+        emit LogGas("claimAndComplete_8000B_100wallets", claimUsed);
+
+        (uint8 st1,) = queue.getJobStatus(j1);
+        require(st1 == 2, "expected COMPLETED");
+        require(submitUsed < 10_000_000, "submitJob 8KB exceeded 10M gas");
+        require(claimUsed < 10_000_000, "claimAndComplete 8KB exceeded 10M gas");
     }
 }

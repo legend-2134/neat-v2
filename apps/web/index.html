@@ -122,13 +122,28 @@
                 </div>
               </div>
               <div class="row v2-split-controls">
-                <button id="v2-add-dest" class="link" type="button">+ Add recipient (up to 8)</button>
+                <div class="v2-split-actions">
+                  <button id="v2-add-dest" class="link" type="button">+ Add recipient (1/100)</button>
+                  <button id="v2-bulk-toggle" class="link" type="button">Bulk paste (up to 100)</button>
+                </div>
                 <div id="v2-split-tools" class="v2-split-tools" hidden>
                   <div class="v2-asset-toggle" role="group" aria-label="Split mode">
                     <button id="v2-split-rand" type="button" aria-pressed="true">Randomized %</button>
                     <button id="v2-split-equal" type="button" aria-pressed="false">Equal</button>
                   </div>
                   <button id="v2-reroll-split" type="button">Re-roll %</button>
+                </div>
+              </div>
+              <div id="v2-bulk-box" class="v2-bulk-box" hidden>
+                <textarea
+                  id="v2-bulk-textarea"
+                  rows="4"
+                  spellcheck="false"
+                  placeholder="Paste up to 100 Solana addresses (one per line or comma-separated)"
+                ></textarea>
+                <div class="row">
+                  <button id="v2-bulk-apply" type="button">Load addresses</button>
+                  <button id="v2-bulk-cancel" type="button">Cancel</button>
                 </div>
               </div>
               <p id="v2-dest-hint" class="small">

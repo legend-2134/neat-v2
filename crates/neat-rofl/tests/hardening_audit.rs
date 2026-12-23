@@ -113,6 +113,8 @@ fn base_valid_payload() -> (RoflJobPayload, [u8; 32]) {
         }),
         track_b_exit: None,
         split_legs_b64: None,
+        split_seed_hex: None,
+        compact_legs_b64: None,
     };
     (payload, init_hash)
 }

@@ -28,8 +28,8 @@ export const RAILGUN_PROXY_V2 = "0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9";
 export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
-/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (uncapped v2.1, `rofl.IsAuthorizedOrigin`, Sourcify exact_match). */
-export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x28c5815413919dddfe398f724B2a31B03E9131dd";
+/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (16 KiB, up to 100 wallets, `rofl.IsAuthorizedOrigin`). */
+export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x4Ab0301473E1eCa85bbD138414B17d1F974ABCCE";
 export const DEFAULT_LEG1_APP_FEE_BPS = 15;
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;
@@ -479,11 +479,11 @@ export function minSplitLegUsdcForChain(chain: V2ChainKey): bigint {
 }
 
 /**
- * Samples CSPRNG randomized weights (`[20..100]`) for `count` wallets (`1..=8`), returning
- * normalized percentage integers + raw weights for `allocateRandomizedSplitUsdc`.
+ * Samples CSPRNG randomized weights (`[20..100]`) for `count` wallets (`1..=100`), returning
+ * weights for `allocateRandomizedSplitUsdc`.
  */
 export function sampleSplitWeights(count: number, mode: V2SplitMode = "randomized"): number[] {
-  const n = Math.max(1, Math.min(8, Math.floor(count)));
+  const n = Math.max(1, Math.min(100, Math.floor(count)));
   if (n === 1) return [100];
   if (mode === "equal") return Array.from({ length: n }, () => 100);
   // CSPRNG uneven weights in [20..100] so shares look naturally uneven without tiny dust legs
@@ -534,30 +534,43 @@ export function allocateRandomizedSplitUsdc(
 }
 
 /**
- * Generates a monotonically non-decreasing staggered exit schedule across `legCount` wallets
+ * Generates a monotonically non-decreasing staggered exit schedule across `legCount` wallets (`1..=100`)
  * mirroring Lean 4 Theorem 15 (`staggered_schedule_monotone_and_above_dwell`):
  * - Every leg satisfies `notBeforeUnix >= nowUnix + 3600` (mandatory Railgun PPOI floor)
- * - Inter-wallet delays are CSPRNG-sampled (`10–40m` Standard, `45–180m` Deep)
+ * - Scales inter-wallet spacing cleanly for large batches (up to 100 wallets) so all exits settle
+ *   within a natural staggered window without taking weeks
  * - Every leg gets an independent CSPRNG `exitJitterSecs` in `[120, 900]`
  */
 export function sampleStaggeredLegSchedule(
   level: V2PrivacyLevel,
   legCount: number,
   nowUnix = Math.floor(Date.now() / 1000),
-): Array<{ notBeforeUnix: number; exitJitterSecs: number }> {
-  const n = Math.max(1, Math.min(8, Math.floor(legCount)));
+): Array<{ notBeforeUnix: number; deltaDelaySecs: number; exitJitterSecs: number }> {
+  const n = Math.max(1, Math.min(100, Math.floor(legCount)));
   const preset = V2_PRIVACY_PRESETS[level];
   const base = samplePrivacyTimings(level, nowUnix);
-  const out: Array<{ notBeforeUnix: number; exitJitterSecs: number }> = [
-    { notBeforeUnix: base.targetDwellUnix, exitJitterSecs: base.exitJitterSecs },
+  const out: Array<{ notBeforeUnix: number; deltaDelaySecs: number; exitJitterSecs: number }> = [
+    { notBeforeUnix: base.targetDwellUnix, deltaDelaySecs: 0, exitJitterSecs: base.exitJitterSecs },
   ];
   let cursor = base.targetDwellUnix;
-  const minStep = level === "deep" ? 2700 : 600; // 45m deep / 10m standard
-  const maxStep = level === "deep" ? 10_800 : 2400; // 3h deep / 40m standard
+  const [minStep, maxStep] =
+    n <= 8
+      ? level === "deep"
+        ? [2700, 10_800] // 45m–3h per hop
+        : [600, 2400] // 10–40m per hop
+      : n <= 25
+        ? level === "deep"
+          ? [600, 2400] // 10–40m per hop
+          : [120, 480] // 2–8m per hop
+        : level === "deep"
+          ? [180, 720] // 3–12m per hop (~12h total for 100 wallets)
+          : [30, 150]; // 30s–2.5m per hop (~2.5h total for 100 wallets)
+
   for (let i = 1; i < n; i++) {
-    cursor += sampleCsprngInt(minStep, maxStep);
+    const delta = sampleCsprngInt(minStep, maxStep);
+    cursor += delta;
     const jitter = sampleCsprngInt(preset.minJitterSecs, preset.maxJitterSecs);
-    out.push({ notBeforeUnix: cursor, exitJitterSecs: jitter });
+    out.push({ notBeforeUnix: cursor, deltaDelaySecs: delta, exitJitterSecs: jitter });
   }
   return out;
 }
