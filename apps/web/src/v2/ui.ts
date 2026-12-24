@@ -537,7 +537,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const feeEl = $("v2-fee-summary");
     const detailEl = $("v2-fee-breakdown");
     const depositEl = $("v2-quote-deposit");
+    const depositUsdcEl = $("v2-quote-deposit-usdc");
     const receiveEl = $("v2-quote-receive");
+    const receiveUsdcEl = $("v2-quote-receive-usdc");
     const feePillEl = $("v2-quote-fee-pill");
     const autoStaggerNote = $("v2-auto-stagger-note");
 
@@ -557,7 +559,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (trancheEl) trancheEl.textContent = "—";
       if (chainEl) chainEl.textContent = "Adjust amount";
       if (depositEl) depositEl.textContent = "—";
+      if (depositUsdcEl) depositUsdcEl.textContent = "—";
       if (receiveEl) receiveEl.textContent = "—";
+      if (receiveUsdcEl) receiveUsdcEl.textContent = "—";
       if (feePillEl) feePillEl.textContent = "Adjust amount";
       if (autoStaggerNote) autoStaggerNote.hidden = true;
       if (feeEl) feeEl.textContent = errMsg;
@@ -570,7 +574,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (trancheEl) trancheEl.textContent = "Estimating…";
       if (chainEl) chainEl.textContent = "Auto Arbitrum / Ethereum";
       if (depositEl) depositEl.textContent = "—";
+      if (depositUsdcEl) depositUsdcEl.textContent = "—";
       if (receiveEl) receiveEl.textContent = "Estimating…";
+      if (receiveUsdcEl) receiveUsdcEl.textContent = "—";
       if (feePillEl) feePillEl.textContent = "Live quote";
       if (autoStaggerNote) autoStaggerNote.hidden = true;
       if (feeEl) feeEl.textContent = "Fetching live quote…";
@@ -583,10 +589,20 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const exactDepositStr = formatDepositForInput(q.depositAmountFormatted, q.inputAsset);
     const sendDisplay = `${exactDepositStr} ${q.inputAsset}`;
     const recvDisplay = `~${q.estimatedNetSolOut.toFixed(4)} SOL`;
+    const fmtUsd = (n: number) =>
+      `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC`;
+    const sendSubDisplay =
+      q.inputAsset === "SOL"
+        ? `≈ ${fmtUsd(q.inputUsd)}`
+        : q.solUsdPrice > 0
+          ? `≈ ${(q.inputUsd / q.solUsdPrice).toFixed(4)} SOL`
+          : fmtUsd(q.inputUsd);
+    const recvUsd = q.solUsdPrice > 0 ? q.estimatedNetSolOut * q.solUsdPrice : 0;
+    const recvSubDisplay = recvUsd > 0 ? `≈ ${fmtUsd(recvUsd)}` : "—";
     const splitCount = Math.max(1, getRecipientInputs().length);
 
     if (trancheEl) {
-      trancheEl.textContent = `~$${q.inputUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })} exact · 0 dust`;
+      trancheEl.textContent = `≈ ${fmtUsd(q.inputUsd)} · 0 dust`;
     }
     if (chainEl) {
       chainEl.textContent =
@@ -599,8 +615,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (depositEl) {
       depositEl.textContent = sendDisplay;
     }
+    if (depositUsdcEl) {
+      depositUsdcEl.textContent = sendSubDisplay;
+    }
     if (receiveEl) {
       receiveEl.textContent = recvDisplay;
+    }
+    if (receiveUsdcEl) {
+      receiveUsdcEl.textContent = recvSubDisplay;
     }
     if (feePillEl) {
       feePillEl.textContent = `~${totalPct}% all-in`;
