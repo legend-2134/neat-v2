@@ -57,7 +57,10 @@ h1 {
 }
 h1 svg {
   width: 32px;
-  color: var(--orange);
+  height: 32px;
+  border-radius: 7px;
+  color: #ecece4;
+  border: 1px solid rgba(236, 236, 228, 0.14);
 }
 h2 {
   font-size: 19px;
@@ -779,6 +782,7 @@ dialog details {
   }
   h1 svg {
     width: 26px;
+    height: 26px;
   }
   main {
     margin-top: 20px;
