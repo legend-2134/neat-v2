@@ -169,6 +169,112 @@ pub fn encode_execute_with_auth_calldata(
     Ok(out)
 }
 
+/// Build & sign gasless `NeatExitRouter.executeWithAuth(...)` calldata strictly for returning
+/// compliance-aborted USDC from `origin_recovery_eoa` straight back to the sender's actual
+/// on-chain Solana origin wallet via MayanSwift V2.
+///
+/// **HARD COMPLIANCE INVARIANT (Lean Theorem 22):**
+/// - Strictly requires `origin_sol_dest != [0u8; 32]`.
+/// - Strictly rejects if `origin_sol_dest` matches ANY destination `Wallet B` in `forbidden_wallet_b_set`
+///   (flagged funds can NEVER be routed to any destination recipient!).
+/// - Strictly enforces `origin_recovery_eoa == expected_origin_eoa` and `!= normal_exit_eoa`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_compliance_refund_to_origin_solana_calldata(
+    chain_id: u64,
+    usdc_address: [u8; 20],
+    router_address: [u8; 20],
+    job_id: &[u8; 32],
+    origin_recovery_sk: &k256::ecdsa::SigningKey,
+    expected_origin_eoa: [u8; 20],
+    normal_exit_eoa: [u8; 20],
+    origin_usdc_amount: u128,
+    max_keeper_tip_usdc: u128,
+    origin_sol_dest: [u8; 32],
+    forbidden_wallet_b_set: &[[u8; 32]],
+    now_unix: u64,
+) -> Result<Vec<u8>, &'static str> {
+    if origin_sol_dest == [0u8; 32] {
+        return Err("refund_zero_solana_origin");
+    }
+    if forbidden_wallet_b_set.contains(&origin_sol_dest) {
+        return Err("refund_dest_collides_wallet_b");
+    }
+    let derived_origin = evm_address_from_signing_key(origin_recovery_sk);
+    if derived_origin != expected_origin_eoa {
+        return Err("origin_recovery_key_mismatch");
+    }
+    if derived_origin == normal_exit_eoa {
+        return Err("origin_eoa_equals_exit_eoa");
+    }
+    // Cap keeper tip safely at <= 5% of amount so NeatExitRouter never reverts
+    let safe_tip = max_keeper_tip_usdc.min(origin_usdc_amount / 20);
+    if origin_usdc_amount <= safe_tip {
+        return Err("refund_amount_below_minimum");
+    }
+
+    let mut auth_nonce_pre = Vec::with_capacity(64);
+    auth_nonce_pre.extend_from_slice(b"neat-v2-compliance-refund-auth:");
+    auth_nonce_pre.extend_from_slice(job_id);
+    let auth_nonce = keccak256(&auth_nonce_pre);
+
+    let mut salt_pre = Vec::with_capacity(64);
+    salt_pre.extend_from_slice(b"neat-v2-compliance-refund-salt:");
+    salt_pre.extend_from_slice(job_id);
+    let intent_salt = keccak256(&salt_pre);
+
+    let valid_before = now_unix.saturating_add(86_400);
+    let auth_digest = hash_usdc_transfer_with_authorization(
+        chain_id,
+        usdc_address,
+        derived_origin,
+        router_address,
+        origin_usdc_amount,
+        0,
+        valid_before,
+        auth_nonce,
+    );
+    let auth_sig = sign_eip712_digest_k256(origin_recovery_sk, auth_digest)?;
+
+    let exit_params = TrackBExitParams {
+        dest_solana_wallet: origin_sol_dest,
+        exit_recovery_eoa: derived_origin,
+        max_slippage_bps: 500, // 5% slippage allowance to absorb 24h SOL/USD volatility on refund
+        not_before: 0,         // immediate transparent return back to origin Solana wallet
+        auction_duration: 300,
+        max_keeper_tip_usdc: safe_tip,
+        gas_drop_sol: 0,
+        salt: intent_salt,
+    };
+    let exit_params_hash = hash_exit_params(&exit_params);
+    let intent_digest = hash_exit_intent(
+        chain_id,
+        router_address,
+        derived_origin,
+        origin_usdc_amount,
+        exit_params_hash,
+    );
+    let intent_sig = sign_eip712_digest_k256(origin_recovery_sk, intent_digest)?;
+
+    let auth = TrackBEip3009Auth {
+        valid_after: 0,
+        valid_before,
+        nonce: auth_nonce,
+        v: auth_sig.v,
+        r: auth_sig.r,
+        s: auth_sig.s,
+    };
+
+    // Reuse exact ABI encoder for `NeatExitRouter.executeWithAuth` after passing all origin-refund guards
+    encode_execute_with_auth_calldata(
+        ExitMode::CleanModeB,
+        derived_origin,
+        origin_usdc_amount,
+        &exit_params,
+        &auth,
+        &intent_sig.sig65,
+    )
+}
+
 /// Exact Rust mirror of `ShieldForwarderFactory.ShieldParams`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShieldParamsAbi {

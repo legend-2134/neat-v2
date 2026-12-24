@@ -391,7 +391,66 @@ pub struct RoflJobPayload {
     pub solana_source_wallet: Option<String>,
 }
 
+/// Deterministically derive the job's isolated `unshieldToOrigin` EVM recovery signing key from
+/// `split_seed_hex` (`HKDF-SHA256(ikm = split_seed, salt = "neat-v2-origin-recovery-salt", info = "neat-v2-origin-recovery-eoa")`).
+/// Strictly matches `apps/web/src/v2/keys.ts` bit-for-bit. Used inside TDX RAM ONLY to
+/// automatically bridge compliance-aborted USDC refunds straight back to the sender's actual
+/// on-chain Solana origin wallet via `NeatExitRouter.executeWithAuth` (NEVER to `Wallet B`).
+pub fn derive_origin_recovery_signing_key(
+    split_seed_hex: &str,
+) -> Result<(k256::ecdsa::SigningKey, [u8; 20]), &'static str> {
+    let mut seed = neat_coprover::config::parse_bytes32(split_seed_hex)
+        .map_err(|_| "invalid_split_seed_hex")?;
+    let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-origin-recovery-salt"), &seed);
+    let mut sk_bytes = [0u8; 32];
+    hk.expand(b"neat-v2-origin-recovery-eoa", &mut sk_bytes)
+        .map_err(|_| "hkdf_origin_recovery_failed")?;
+    seed.zeroize();
+    let sk = k256::ecdsa::SigningKey::from_bytes(&sk_bytes.into())
+        .map_err(|_| "invalid_origin_recovery_sk")?;
+    sk_bytes.zeroize();
+    let addr = crate::router::evm_address_from_signing_key(&sk);
+    Ok((sk, addr))
+}
+
 impl RoflJobPayload {
+    /// Collect all destination Solana recipient pubkeys (`Wallet B` leg 0 + all multi-wallet legs)
+    /// so compliance refund routing can enforce `refund_dest_solana ∉ destination_wallets`.
+    pub fn all_destination_solana_wallets_bytes32(&self) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
+        if let Some(ref tb) = self.track_b_exit {
+            if let Ok(d) = neat_coprover::config::parse_bytes32(&tb.dest_solana_wallet) {
+                if d != [0u8; 32] {
+                    out.push(d);
+                }
+            }
+        }
+        if let Ok(d) = crate::solana_screen::decode_solana_address_bytes32(&self.exit_params.wallet_b_solana) {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+        if let Some(ref cb64) = self.compact_legs_b64 {
+            if let Ok(legs) = decode_compact_seeded_legs_b64(cb64) {
+                for l in legs {
+                    if l.dest_solana_wallet != [0u8; 32] && !out.contains(&l.dest_solana_wallet) {
+                        out.push(l.dest_solana_wallet);
+                    }
+                }
+            }
+        }
+        if let Some(ref sb64) = self.split_legs_b64 {
+            if let Ok(legs) = decode_split_legs_b64(sb64) {
+                for l in legs {
+                    if l.dest_solana_wallet != [0u8; 32] && !out.contains(&l.dest_solana_wallet) {
+                        out.push(l.dest_solana_wallet);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Resolve all exit legs (`leg 0` from top-level fields + optional `legs 1..N-1` from `split_legs_b64`).
     /// Single-wallet jobs return a 1-element vector identically to v2.1.
     pub fn resolve_exit_legs(&self) -> Result<Vec<ResolvedExitLeg>, &'static str> {

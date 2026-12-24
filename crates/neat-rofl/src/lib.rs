@@ -1570,4 +1570,89 @@ mod tests {
             "100.00% of odd shielded note exited with 0 stranded 0zk dust"
         );
     }
+
+    #[test]
+    fn test_origin_recovery_hkdf_and_compliance_refund_to_solana_origin_never_wallet_b() {
+        use crate::crypto::derive_origin_recovery_signing_key;
+        use crate::router::{
+            build_compliance_refund_to_origin_solana_calldata, ARBITRUM_NEAT_EXIT_ROUTER_HEX,
+        };
+        use crate::solana_screen::decode_solana_address_bytes32;
+
+        // Deterministic HKDF vector matching `apps/web/src/v2/keys.ts` bit-for-bit
+        let seed_hex = format!("0x{}", "11".repeat(32));
+        let (origin_sk, origin_eoa) = derive_origin_recovery_signing_key(&seed_hex).unwrap();
+        let (_, origin_eoa_2) = derive_origin_recovery_signing_key(&seed_hex).unwrap();
+        assert_eq!(origin_eoa, origin_eoa_2);
+        assert_eq!(
+            format!("0x{}", hex::encode(origin_eoa)),
+            "0x264a06d038d3408c5f3c5716edc9bcdb29807d03",
+            "Rust HKDF origin recovery EOA must match TypeScript keys.ts bit-for-bit"
+        );
+
+        let router_addr = parse_evm_address(ARBITRUM_NEAT_EXIT_ROUTER_HEX).unwrap();
+        let usdc_addr = parse_evm_address("0xaf88d065e77c8cC2239327C5EDb3A432268e5831").unwrap();
+        let normal_exit_eoa = [0xAAu8; 20];
+        let job_id = [0x55u8; 32];
+        let actual_sender_sol =
+            decode_solana_address_bytes32("Htp9MGP8Tig923ZFY7Qf2zzbMUmYneFRAhSp7vSg4wxV").unwrap();
+        let wallet_b_sol =
+            decode_solana_address_bytes32("2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg").unwrap();
+
+        // 1. Valid compliance refund back to actual_sender_sol succeeds and embeds exact origin Solana bytes32
+        let cd = build_compliance_refund_to_origin_solana_calldata(
+            CHAIN_ID_ARBITRUM,
+            usdc_addr,
+            router_addr,
+            &job_id,
+            &origin_sk,
+            origin_eoa,
+            normal_exit_eoa,
+            24_586_370,
+            100_000,
+            actual_sender_sol,
+            &[wallet_b_sol],
+            1_800_000_000,
+        )
+        .expect("compliance refund to actual Solana sender must succeed");
+        // executeWithAuth calldata layout: 4B selector + 32B exitEOA + 32B usdcAmount + 32B destSolanaWallet
+        assert_eq!(&cd[4 + 12..4 + 32], &origin_eoa);
+        assert_eq!(&cd[4 + 64..4 + 96], &actual_sender_sol);
+
+        // 2. HARD GUARD: refund destination colliding with ANY Wallet B MUST be rejected!
+        let err_wb = build_compliance_refund_to_origin_solana_calldata(
+            CHAIN_ID_ARBITRUM,
+            usdc_addr,
+            router_addr,
+            &job_id,
+            &origin_sk,
+            origin_eoa,
+            normal_exit_eoa,
+            24_586_370,
+            100_000,
+            wallet_b_sol,
+            &[wallet_b_sol],
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(err_wb, "refund_dest_collides_wallet_b");
+
+        // 3. Mismatched origin recovery EOA MUST be rejected!
+        let err_mismatch = build_compliance_refund_to_origin_solana_calldata(
+            CHAIN_ID_ARBITRUM,
+            usdc_addr,
+            router_addr,
+            &job_id,
+            &origin_sk,
+            [0xBBu8; 20],
+            normal_exit_eoa,
+            24_586_370,
+            100_000,
+            actual_sender_sol,
+            &[wallet_b_sol],
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(err_mismatch, "origin_recovery_key_mismatch");
+    }
 }

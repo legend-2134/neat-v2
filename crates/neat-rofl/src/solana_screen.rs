@@ -83,11 +83,11 @@ const OFAC_MAX_STALE_SECS: u64 = 24 * 3600;
 const MAX_1HOP_INBOUND_TXS_PER_FUNDER: usize = 5;
 const MAX_TOTAL_ORIGIN_ADDRESSES: usize = 12;
 
-/// Strict base58 check for a 32-byte Solana Ed25519 public key (zero extra crate deps).
-pub fn is_valid_solana_address(addr: &str) -> bool {
+/// Strict base58 decoder for a 32-byte Solana Ed25519 public key (zero extra crate deps).
+pub fn decode_solana_address_bytes32(addr: &str) -> Result<[u8; 32], &'static str> {
     let s = addr.trim();
     if s.len() < 32 || s.len() > 44 {
-        return false;
+        return Err("invalid_solana_address");
     }
     let mut bytes = [0u8; 32];
     for ch in s.bytes() {
@@ -98,7 +98,7 @@ pub fn is_valid_solana_address(addr: &str) -> bool {
             b'P'..=b'Z' => (ch - b'P' + 22) as u32,
             b'a'..=b'k' => (ch - b'a' + 33) as u32,
             b'm'..=b'z' => (ch - b'm' + 44) as u32,
-            _ => return false,
+            _ => return Err("invalid_solana_address"),
         };
         let mut carry = val;
         for b in bytes.iter_mut().rev() {
@@ -107,12 +107,20 @@ pub fn is_valid_solana_address(addr: &str) -> bool {
             carry >>= 8;
         }
         if carry != 0 {
-            return false;
+            return Err("invalid_solana_address");
         }
     }
     let leading_ones = s.bytes().take_while(|&b| b == b'1').count();
     let leading_zeros = bytes.iter().take_while(|&&b| b == 0).count();
-    leading_zeros >= leading_ones && bytes.iter().any(|&b| b != 0)
+    if leading_zeros < leading_ones || !bytes.iter().any(|&b| b != 0) {
+        return Err("invalid_solana_address");
+    }
+    Ok(bytes)
+}
+
+/// Strict base58 check for a 32-byte Solana Ed25519 public key.
+pub fn is_valid_solana_address(addr: &str) -> bool {
+    decode_solana_address_bytes32(addr).is_ok()
 }
 
 /// Configuration for the enclave's Solana origin resolution & multi-layer KYT/sanctions engine.
@@ -206,8 +214,13 @@ pub enum SolanaOriginDecision {
     /// Every resolved 0-hop & 1-hop Solana origin address passed OFAC + GoPlus (+ optional KYT).
     Clean,
     /// One or more resolved Solana origins matched OFAC SDN, hack/drainer, or KYT blocklist.
-    /// Enclave MUST refuse to call `deployAndShield` and execute `emergencyRefund` at `refund_after`.
-    BlockedFlagged { reason_code: &'static str },
+    /// Enclave MUST refuse to call `deployAndShield`, execute `emergencyRefund` at `refund_after`,
+    /// and automatically bridge the refunded USDC straight back to `return_solana_wallet` via
+    /// `NeatExitRouter.executeWithAuth` (NEVER to `Wallet B`).
+    BlockedFlagged {
+        reason_code: &'static str,
+        return_solana_wallet: Option<String>,
+    },
     /// Fail-closed transient error (Solana RPC / GoPlus / OFAC / KYT temporarily unreachable or
     /// deposit tx not yet indexed on Solana RPC). Enclave MUST NOT shield; retry on next poll tick.
     TransientUnavailable { reason_code: &'static str },
@@ -342,6 +355,34 @@ impl SolanaScreeningEngine {
         AddressScreenVerdict::clean()
     }
 
+    /// Resolve the actual on-chain 0-hop Solana sender wallet to return compliance-aborted funds to.
+    /// Prefers the direct on-chain funder of `solana_deposit_address`; falls back to `solana_source_wallet`.
+    pub fn resolve_primary_solana_sender(
+        &self,
+        solana_deposit_address: Option<&str>,
+        solana_source_wallet: Option<&str>,
+    ) -> Option<String> {
+        if let Some(dep) = solana_deposit_address.map(str::trim).filter(|s| is_valid_solana_address(s)) {
+            let mut rpc_urls =
+                crate::evm_tx::parse_rpc_urls(&self.cfg.solana_rpc_url, SOLANA_MAINNET_RPC_FALLBACKS);
+            if rpc_urls.is_empty() {
+                rpc_urls = SOLANA_MAINNET_RPC_FALLBACKS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            }
+            if let Ok((hop0, _)) = fetch_inbound_funders_for_account(&rpc_urls, dep, 10) {
+                if let Some(first) = hop0.into_iter().find(|a| is_valid_solana_address(a)) {
+                    return Some(first);
+                }
+            }
+        }
+        solana_source_wallet
+            .map(str::trim)
+            .filter(|s| is_valid_solana_address(s))
+            .map(|s| s.to_string())
+    }
+
     /// Full enclave pre-shield gate:
     /// 1. Require a valid `solana_deposit_address` (or `solana_source_wallet`) — fail-closed if absent!
     /// 2. Resolve actual on-chain 0-hop & 1-hop Solana funders of `solana_deposit_address` via Solana RPC.
@@ -352,13 +393,16 @@ impl SolanaScreeningEngine {
         solana_source_wallet: Option<&str>,
     ) -> SolanaOriginDecision {
         let mut to_screen: BTreeSet<String> = BTreeSet::new();
+        let mut primary_sender: Option<String> = None;
 
         if let Some(src) = solana_source_wallet.map(str::trim).filter(|s| !s.is_empty()) {
             if !is_valid_solana_address(src) {
                 return SolanaOriginDecision::BlockedFlagged {
                     reason_code: "invalid_solana_source_wallet",
+                    return_solana_wallet: None,
                 };
             }
+            primary_sender = Some(src.to_string());
             to_screen.insert(src.to_string());
         }
 
@@ -366,10 +410,11 @@ impl SolanaScreeningEngine {
             if !is_valid_solana_address(dep) {
                 return SolanaOriginDecision::BlockedFlagged {
                     reason_code: "invalid_solana_deposit_address",
+                    return_solana_wallet: primary_sender,
                 };
             }
-            let resolved = match resolve_solana_origin_addresses(&self.cfg.solana_rpc_url, dep) {
-                Ok(addrs) if !addrs.is_empty() => addrs,
+            let (hop0, resolved) = match resolve_solana_origin_addresses_with_hop0(&self.cfg.solana_rpc_url, dep) {
+                Ok((h0, addrs)) if !addrs.is_empty() => (h0, addrs),
                 Ok(_) => {
                     return SolanaOriginDecision::TransientUnavailable {
                         reason_code: "solana_deposit_origin_not_indexed",
@@ -379,6 +424,10 @@ impl SolanaScreeningEngine {
                     return SolanaOriginDecision::TransientUnavailable { reason_code: code };
                 }
             };
+            if let Some(direct_funder) = hop0.into_iter().find(|a| is_valid_solana_address(a)) {
+                // On-chain 0-hop funder takes precedence as the authoritative return Solana wallet
+                primary_sender = Some(direct_funder);
+            }
             for a in resolved {
                 to_screen.insert(a);
                 if to_screen.len() >= MAX_TOTAL_ORIGIN_ADDRESSES {
@@ -418,10 +467,19 @@ impl SolanaScreeningEngine {
             // and a valid Solana source wallet so attackers cannot bypass screening.
             return SolanaOriginDecision::BlockedFlagged {
                 reason_code: "missing_solana_deposit_address",
+                return_solana_wallet: None,
             };
         }
 
-        evaluate_origin_set_verdicts(&to_screen, |addr| self.screen_address(addr))
+        match evaluate_origin_set_verdicts(&to_screen, |addr| self.screen_address(addr)) {
+            SolanaOriginDecision::BlockedFlagged { reason_code, .. } => {
+                SolanaOriginDecision::BlockedFlagged {
+                    reason_code,
+                    return_solana_wallet: primary_sender,
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -447,11 +505,13 @@ where
         if v.sanctioned {
             return SolanaOriginDecision::BlockedFlagged {
                 reason_code: "solana_origin_sanctioned",
+                return_solana_wallet: None,
             };
         }
         if v.flagged {
             return SolanaOriginDecision::BlockedFlagged {
                 reason_code: "solana_origin_malicious",
+                return_solana_wallet: None,
             };
         }
         if !v.allowed {
@@ -801,12 +861,11 @@ fn fetch_inbound_funders_for_account(
     Ok((funders.into_iter().collect(), total_sigs))
 }
 
-/// Resolve 0-hop (direct deposit funders) + 1-hop (upstream funders of low-history/burner wallets)
-/// for a Solana one-time deposit address.
-pub fn resolve_solana_origin_addresses(
+/// Resolve `(hop0_direct_funders, all_0hop_and_1hop_addresses)` for a Solana deposit address.
+pub fn resolve_solana_origin_addresses_with_hop0(
     configured_rpc_url: &str,
     deposit_address: &str,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<(Vec<String>, Vec<String>), &'static str> {
     let mut rpc_urls = crate::evm_tx::parse_rpc_urls(configured_rpc_url, SOLANA_MAINNET_RPC_FALLBACKS);
     if rpc_urls.is_empty() {
         rpc_urls = SOLANA_MAINNET_RPC_FALLBACKS
@@ -817,7 +876,7 @@ pub fn resolve_solana_origin_addresses(
 
     let (hop0, _) = fetch_inbound_funders_for_account(&rpc_urls, deposit_address, 10)?;
     if hop0.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut all = BTreeSet::new();
@@ -848,7 +907,17 @@ pub fn resolve_solana_origin_addresses(
         }
     }
 
-    Ok(all.into_iter().collect())
+    Ok((hop0, all.into_iter().collect()))
+}
+
+/// Resolve 0-hop (direct deposit funders) + 1-hop (upstream funders of low-history/burner wallets)
+/// for a Solana one-time deposit address.
+pub fn resolve_solana_origin_addresses(
+    configured_rpc_url: &str,
+    deposit_address: &str,
+) -> Result<Vec<String>, &'static str> {
+    resolve_solana_origin_addresses_with_hop0(configured_rpc_url, deposit_address)
+        .map(|(_, all)| all)
 }
 
 #[cfg(test)]
@@ -952,7 +1021,8 @@ mod tests {
         assert_eq!(
             decision,
             SolanaOriginDecision::BlockedFlagged {
-                reason_code: "solana_origin_malicious"
+                reason_code: "solana_origin_malicious",
+                return_solana_wallet: None,
             }
         );
 
@@ -961,7 +1031,8 @@ mod tests {
         assert_eq!(
             eng.screen_deposit_origin(None, None),
             SolanaOriginDecision::BlockedFlagged {
-                reason_code: "missing_solana_deposit_address"
+                reason_code: "missing_solana_deposit_address",
+                return_solana_wallet: None,
             }
         );
     }

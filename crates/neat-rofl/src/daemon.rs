@@ -16,7 +16,9 @@
 //! Zero-PII invariant: every log line passes through `AuditLogger` (8-hex-char job prefix + static code).
 
 use crate::appd::{EnclaveKeys, RoflAppdClient};
-use crate::crypto::{open_job_payload, RoflJobPayload};
+use crate::crypto::{
+    derive_origin_recovery_signing_key, open_job_payload, RoflJobPayload,
+};
 use crate::evm_tx::{
     evm_rpc_call, parse_rpc_urls, select_healthy_rpc_url, send_signed_eip1559_tx_split_rpc,
 };
@@ -29,9 +31,12 @@ use crate::queue::{
     QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
 };
 use crate::router::{
-    encode_emergency_refund_calldata, query_erc20_balance, ShieldParamsAbi,
+    build_compliance_refund_to_origin_solana_calldata, encode_emergency_refund_calldata,
+    query_erc20_balance, ShieldParamsAbi,
 };
-use crate::solana_screen::{SolanaOriginDecision, SolanaScreeningEngine};
+use crate::solana_screen::{
+    decode_solana_address_bytes32, SolanaOriginDecision, SolanaScreeningEngine,
+};
 use crate::worker::{
     compute_effective_dwell_unix, evaluate_ingress_shield_watcher, process_sealed_job_leg,
     sample_per_job_replica_stagger_secs, IngressWatchOutcome, RoflJobOutcome, RoflProverEngine,
@@ -149,6 +154,7 @@ struct JobRuntimeState {
     first_seen_funded_unix: Option<u64>,
     shield: Option<LiveShieldInfo>,
     solana_origin_blocked: bool,
+    blocked_return_solana_wallet: Option<String>,
     current_leg_index: usize,
     pending_exit: Option<PendingExitState>,
 }
@@ -781,6 +787,121 @@ fn parse_shield_params_abi_for_refund(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn bridge_origin_recovery_usdc_back_to_solana(
+    job: &RoflJobPayload,
+    job_id: &[u8; 32],
+    cid: u64,
+    read_rpc_url: &str,
+    submit_rpc_url: &str,
+    keys: &Arc<EnclaveKeys>,
+    solana_screen: &Arc<SolanaScreeningEngine>,
+    cached_return_solana_wallet: Option<&str>,
+    job_id_hex: &str,
+    logger: &AuditLogger,
+) -> Result<(), String> {
+    let origin_eoa =
+        parse_evm_address(&job.unshield_to_origin_addr).map_err(|_| "bad_origin_eoa".to_string())?;
+    let normal_exit_eoa =
+        parse_evm_address(&job.exit_eoa).map_err(|_| "bad_exit_eoa".to_string())?;
+    let token_addr = parse_evm_address(&job.token).map_err(|_| "bad_token_addr".to_string())?;
+    let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
+        .map_err(|_| "bad_router_addr".to_string())?;
+
+    let read_rpc_bal = read_rpc_url.to_string();
+    let tok_bal = job.token.clone();
+    let origin_bal = tokio::task::spawn_blocking(move || {
+        query_erc20_balance(&read_rpc_bal, &tok_bal, origin_eoa)
+    })
+    .await
+    .map_err(|_| "origin_bal_join_err".to_string())??;
+
+    if origin_bal == 0 {
+        return Ok(());
+    }
+
+    // Resolve the actual on-chain Solana sender wallet to return the funds to
+    let return_sol = if let Some(cached) = cached_return_solana_wallet {
+        cached.to_string()
+    } else {
+        let eng = solana_screen.clone();
+        let dep = job.solana_deposit_address.clone();
+        let src = job.solana_source_wallet.clone();
+        tokio::task::spawn_blocking(move || {
+            eng.resolve_primary_solana_sender(dep.as_deref(), src.as_deref())
+        })
+        .await
+        .map_err(|_| "origin_sol_resolve_join_err".to_string())?
+        .ok_or_else(|| "missing_return_solana_wallet".to_string())?
+    };
+
+    let origin_sol_bytes32 =
+        decode_solana_address_bytes32(&return_sol).map_err(|e| e.to_string())?;
+    let split_seed = job
+        .split_seed_hex
+        .as_deref()
+        .ok_or_else(|| "missing_split_seed_for_refund".to_string())?;
+    let (origin_sk, _) =
+        derive_origin_recovery_signing_key(split_seed).map_err(|e| e.to_string())?;
+    let forbidden_dests = job.all_destination_solana_wallets_bytes32();
+    let max_tip = job
+        .shield_forwarder
+        .as_ref()
+        .map(|sf| sf.max_keeper_tip_usdc)
+        .unwrap_or(job.exit_params.keeper_tip_usdc);
+    let now = now_unix();
+
+    let refund_bridge_cd = build_compliance_refund_to_origin_solana_calldata(
+        cid,
+        token_addr,
+        router_addr,
+        job_id,
+        &origin_sk,
+        origin_eoa,
+        normal_exit_eoa,
+        origin_bal,
+        max_tip,
+        origin_sol_bytes32,
+        &forbidden_dests,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let read_rpc_tx = read_rpc_url.to_string();
+    let submit_rpc_tx = submit_rpc_url.to_string();
+    let tok_recheck = job.token.clone();
+    // Use `ingress_submitter` for transparent origin refunds (keeps `egress_submitter` strictly
+    // isolated for clean Railgun privacy exits).
+    let sk = keys.ingress_submitter_signing_key()?;
+    let sender = keys.ingress_submitter_evm_address;
+    logger.log(job_id_hex, cid, "refund_to_solana", "broadcast");
+    let bridged = tokio::task::spawn_blocking(move || {
+        if query_erc20_balance(&read_rpc_tx, &tok_recheck, origin_eoa)? == 0 {
+            return Ok::<bool, String>(false);
+        }
+        send_signed_eip1559_tx_split_rpc(
+            &read_rpc_tx,
+            &submit_rpc_tx,
+            cid,
+            &sk,
+            sender,
+            router_addr,
+            refund_bridge_cd,
+            500_000,
+        )?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "refund_bridge_join_err".to_string())??;
+
+    if bridged {
+        logger.log(job_id_hex, cid, "refund_to_solana", "confirmed");
+    } else {
+        logger.log(job_id_hex, cid, "refund_to_solana", "peer_already_refunded");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn maybe_broadcast_emergency_refund(
     sf: &crate::crypto::ShieldForwarderJob,
     obs_bal: u128,
@@ -997,8 +1118,10 @@ async fn tick_single_job(
             }
 
             // If this job's Solana origin was already flagged, NEVER shield into Railgun.
-            // Once `sf.refund_after` elapses, autonomously execute `emergencyRefund` back to
-            // `sf.recovery_addr` and finalize on Sapphire as `ABORTED_TO_ORIGIN`.
+            // Once `sf.refund_after` elapses, autonomously execute `emergencyRefund` to
+            // `originRecoveryEoa`, immediately bridge 100% of USDC straight back to the
+            // sender's original Solana wallet via `NeatExitRouter.executeWithAuth`, and
+            // finalize on Sapphire as `ABORTED_TO_ORIGIN`.
             if st.solana_origin_blocked {
                 if now >= sf.refund_after {
                     maybe_broadcast_emergency_refund(
@@ -1010,6 +1133,19 @@ async fn tick_single_job(
                         &job.token,
                         fwd_addr,
                         keys,
+                        &job_id_hex,
+                        logger,
+                    )
+                    .await?;
+                    bridge_origin_recovery_usdc_back_to_solana(
+                        &job,
+                        &pending.job_id,
+                        cid,
+                        &read_rpc_url,
+                        &submit_rpc_url,
+                        keys,
+                        solana_screen,
+                        st.blocked_return_solana_wallet.as_deref(),
                         &job_id_hex,
                         logger,
                     )
@@ -1026,7 +1162,7 @@ async fn tick_single_job(
                         cid,
                         &claim_cd,
                         QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                        "blocked_origin_refunded",
+                        "blocked_origin_refunded_to_solana",
                         logger,
                     )
                     .await?;
@@ -1091,6 +1227,23 @@ async fn tick_single_job(
                         logger,
                     )
                     .await?;
+                    // If USDC was refunded to originRecoveryEoa, bridge it straight back to the
+                    // sender's original Solana wallet (best-effort if deposit had a Solana origin).
+                    if obs_bal > 0 {
+                        bridge_origin_recovery_usdc_back_to_solana(
+                            &job,
+                            &pending.job_id,
+                            cid,
+                            &read_rpc_url,
+                            &submit_rpc_url,
+                            keys,
+                            solana_screen,
+                            st.blocked_return_solana_wallet.as_deref(),
+                            &job_id_hex,
+                            logger,
+                        )
+                        .await?;
+                    }
                     finalize_sapphire_job_verified(
                         &cfg.sapphire_rpc_url,
                         &cfg.sapphire_job_queue,
@@ -1129,9 +1282,13 @@ async fn tick_single_job(
                         SolanaOriginDecision::Clean => {
                             logger.log(&job_id_hex, cid, "solana_origin_screen", "clean_pass");
                         }
-                        SolanaOriginDecision::BlockedFlagged { reason_code } => {
+                        SolanaOriginDecision::BlockedFlagged {
+                            reason_code,
+                            return_solana_wallet,
+                        } => {
                             logger.log(&job_id_hex, cid, "solana_origin_screen", reason_code);
                             st.solana_origin_blocked = true;
+                            st.blocked_return_solana_wallet = return_solana_wallet;
                             if now >= sf.refund_after {
                                 maybe_broadcast_emergency_refund(
                                     sf,
@@ -1142,6 +1299,19 @@ async fn tick_single_job(
                                     &job.token,
                                     fwd_addr,
                                     keys,
+                                    &job_id_hex,
+                                    logger,
+                                )
+                                .await?;
+                                bridge_origin_recovery_usdc_back_to_solana(
+                                    &job,
+                                    &pending.job_id,
+                                    cid,
+                                    &read_rpc_url,
+                                    &submit_rpc_url,
+                                    keys,
+                                    solana_screen,
+                                    st.blocked_return_solana_wallet.as_deref(),
                                     &job_id_hex,
                                     logger,
                                 )
@@ -1158,7 +1328,7 @@ async fn tick_single_job(
                                     cid,
                                     &claim_cd,
                                     QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                                    "blocked_origin_refunded",
+                                    "blocked_origin_refunded_to_solana",
                                     logger,
                                 )
                                 .await?;
@@ -1444,6 +1614,21 @@ async fn tick_single_job(
                     Ok(false)
                 }
                 ExitMode::AbortedUnshieldToOrigin => {
+                    // Gate 2 (Railgun PPOI flagged): USDC was just unshielded to `originRecoveryEoa`;
+                    // automatically bridge 100% of it straight back to the sender's actual Solana wallet!
+                    bridge_origin_recovery_usdc_back_to_solana(
+                        &job,
+                        &pending.job_id,
+                        cid,
+                        &read_rpc_url,
+                        &submit_rpc_url,
+                        keys,
+                        solana_screen,
+                        st.blocked_return_solana_wallet.as_deref(),
+                        &job_id_hex,
+                        logger,
+                    )
+                    .await?;
                     let cd = encode_claim_and_complete_calldata(
                         &pending.job_id,
                         QUEUE_STATUS_ABORTED_TO_ORIGIN,
@@ -1456,7 +1641,7 @@ async fn tick_single_job(
                         cid,
                         &cd,
                         QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                        "aborted_to_origin",
+                        "aborted_to_origin_solana",
                         logger,
                     )
                     .await?;

@@ -194,14 +194,26 @@ export function deriveV2TransferKeysFromSignature(
   const exitRecoveryKey = hexlify(
     deriveChild32(masterKey, `neat-v2:evm:exit-recovery-eoa:${transferIndex}`),
   );
+  const splitSeedBytes = deriveChild32(masterKey, `neat-v2:split-seed:${transferIndex}`);
+  const splitSeedHex = hexlify(splitSeedBytes);
+  // Derive `unshieldToOriginEoa` deterministically from `splitSeedBytes` (bit-for-bit match to Rust
+  // `derive_origin_recovery_signing_key`) so the attested TDX enclave can automatically bridge
+  // compliance-aborted USDC refunds straight back to the sender's original Solana wallet via
+  // `NeatExitRouter.executeWithAuth` while the user retains full self-sweep recovery sovereignty.
   const originRecoveryKey = hexlify(
-    deriveChild32(masterKey, `neat-v2:evm:unshield-origin-eoa:${transferIndex}`),
+    hkdf(
+      sha256,
+      splitSeedBytes,
+      toUtf8Bytes("neat-v2-origin-recovery-salt"),
+      toUtf8Bytes("neat-v2-origin-recovery-eoa"),
+      32,
+    ),
   );
 
   const exitEoa = new Wallet(exitEoaKey);
   const exitRecoveryEoa = new Wallet(exitRecoveryKey);
   const unshieldToOriginEoa = new Wallet(originRecoveryKey);
-  const splitSeedHex = hexlify(deriveChild32(masterKey, `neat-v2:split-seed:${transferIndex}`));
+  splitSeedBytes.fill(0);
 
   // Derive isolated per-leg exitEOA + change randomness (Lean Theorem 17: pairwise distinct & !== recovery/origin)
   const splitLegKeys: DerivedSplitLegKey[] = [

@@ -228,4 +228,31 @@ theorem solana_origin_screen_fail_closed_blocks_shield
     subst hBlocked
     simp [decidePreShieldAction, hTime]
 
+/-- Guarded destination selector for automatic compliance refund back to the sender's Solana wallet.
+    Returns `some originSol` ONLY when `originSol ≠ 0` and `originSol ∉ walletBs`. -/
+def selectComplianceRefundSolanaDest (originSol : Nat) (walletBs : List Nat) : Option Nat :=
+  if originSol = 0 then none
+  else if originSol ∈ walletBs then none
+  else some originSol
+
+/-- Theorem 22: Compliance Refund Strictly Returns to Sender's Solana Origin Wallet, Never Wallet B.
+    Whenever `selectComplianceRefundSolanaDest originSol walletBs = some dest`, `dest` equals the
+    sender's non-zero Solana origin wallet `originSol` and is guaranteed disjoint from every
+    destination recipient `wb ∈ walletBs`. -/
+theorem compliance_refund_returns_to_solana_origin
+    (originSol : Nat) (walletBs : List Nat) (dest : Nat)
+    (h : selectComplianceRefundSolanaDest originSol walletBs = some dest) :
+    dest = originSol ∧ dest ≠ 0 ∧ ∀ wb, wb ∈ walletBs → dest ≠ wb := by
+  unfold selectComplianceRefundSolanaDest at h
+  by_cases hZero : originSol = 0
+  · simp [hZero] at h
+  · by_cases hMem : originSol ∈ walletBs
+    · simp [hZero, hMem] at h
+    · simp [hZero, hMem] at h
+      subst h
+      refine ⟨rfl, hZero, ?_⟩
+      intro wb hWb hEq
+      subst hEq
+      exact hMem hWb
+
 end NeatV2
