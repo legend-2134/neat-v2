@@ -90,11 +90,36 @@ const headers = {
   "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
 };
 
+// OFAC comprehensively sanctioned ISO-3166-1 alpha-2 country codes & sanctioned Ukraine regions
+// (43 = Crimea, 40 = Sevastopol, 14 = Donetsk, 09 = Luhansk). Rewrites to `/api/blocked` (HTTP 451)
+// at the Vercel Edge with zero cold-start overhead for non-restricted visitors.
+export const GEOBLOCK_COUNTRY_REGEX = "(?i)^(CU|IR|KP|SY|RU|BY)$";
+export const GEOBLOCK_UA_REGION_REGEX = "(?i)^(43|40|14|09)$";
+
 if (process.argv[1]?.endsWith("headers.mjs")) {
   mkdirSync("public", { recursive: true });
   writeFileSync("public/_headers", "/*\n" + Object.entries(headers).map(([k, v]) => `  ${k}: ${v}`).join("\n") + "\n");
+  const geoRewrites = [
+    {
+      source: "/((?!api/blocked).*)",
+      has: [{ type: "header", key: "x-vercel-ip-country", value: GEOBLOCK_COUNTRY_REGEX }],
+      destination: "/api/blocked",
+    },
+    {
+      source: "/((?!api/blocked).*)",
+      has: [
+        { type: "header", key: "x-vercel-ip-country", value: "(?i)^UA$" },
+        { type: "header", key: "x-vercel-ip-country-region", value: GEOBLOCK_UA_REGION_REGEX },
+      ],
+      destination: "/api/blocked",
+    },
+  ];
+  const rewrites = [
+    ...geoRewrites,
+    ...(otcRewriteDest ? [{ source: "/api/otc/:path*", destination: `${otcRewriteDest}/api/otc/:path*` }] : []),
+  ];
   const vercelCfg = {
-    ...(otcRewriteDest ? { rewrites: [{ source: "/api/otc/:path*", destination: `${otcRewriteDest}/api/otc/:path*` }] } : {}),
+    rewrites,
     headers: [{ source: "/(.*)", headers: Object.entries(headers).map(([key, value]) => ({ key, value })) }],
   };
   writeFileSync("vercel.json", JSON.stringify(vercelCfg, null, 2) + "\n");

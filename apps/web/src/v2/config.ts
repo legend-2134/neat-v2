@@ -29,7 +29,7 @@ export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
 /** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (16 KiB, up to 100 wallets, `rofl.IsAuthorizedOrigin`). */
-export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x4Ab0301473E1eCa85bbD138414B17d1F974ABCCE";
+export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x0571Bb4F988412E3d574df5f98E171a155ef84dd";
 export const DEFAULT_LEG1_APP_FEE_BPS = 15;
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;

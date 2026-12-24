@@ -1,15 +1,15 @@
-# Oasis ROFL Application Manifest Template (Sapphire Mainnet v2.3.1 — Permanently Immutable)
+# Oasis ROFL Application Manifest Template (Sapphire Mainnet v2.4.2 — Permanently Immutable)
 # Copy to `rofl.yaml` to reproduce and cryptographically verify the live Intel TDX enclave
 # measurements against Oasis Sapphire Mainnet in ~60 seconds:
 #
 #   cd deploy/rofl
 #   cp rofl.yaml.template rofl.yaml
-#   oasis rofl build --deployment mainnet-v21 --verify
-#   oasis rofl show --deployment mainnet-v21
+#   oasis rofl build --deployment mainnet-v24 --verify
+#   oasis rofl show --deployment mainnet-v24
 #
-# App admin on `rofl1qqyhjakmn89puycxd394zrz8u9l3ekp7a5ctlg62` is permanently burned to
+# App admin on `rofl1qzevs8rx9syapufr4zuc88c24xsxx6ltfu4fe840` is permanently burned to
 # `0x0000000000000000000000000000000000000000` (`oasis1qq2v39p9fqk997vk6742axrzqyu9v2ncyuqt8uek`,
-# Sapphire Mainnet Round 17220788, tx dbfabd19940ac201c6e50e8a25ed3df605f8af12d1d3f137c1d2aaceb44d2323).
+# Sapphire Mainnet Round 17234979, tx 783b513a5a45b69ae69361d7ddb6a9fcf752e5a5515c890880fbf6caa6dbd2f4).
 
 name: neat-rofl
 version: 0.1.0
@@ -32,16 +32,16 @@ artifacts:
     compose: compose.yaml
 
 deployments:
-  mainnet-v21:
+  mainnet-v24:
     default: true
-    app_id: rofl1qqyhjakmn89puycxd394zrz8u9l3ekp7a5ctlg62
+    app_id: rofl1qzevs8rx9syapufr4zuc88c24xsxx6ltfu4fe840
     network: mainnet
     paratime: sapphire
     admin: oasis1qq2v39p9fqk997vk6742axrzqyu9v2ncyuqt8uek
-    oci_repository: ghcr.io/legend-2134/neat-rofl:orc-mainnet-v21
+    oci_repository: ghcr.io/legend-2134/neat-rofl:orc-mainnet-v24
     trust_root:
-      height: 33288434
-      hash: 06a16b5bf8552b91513c9d9d1c472c344a3c1f3ee57c3803f23d70a1cf96e78c
+      height: 33303871
+      hash: 8022fea6f612a65c4f1d932f7163dae4ab18f64670cd6a8eadc95b28a6afc229
     policy:
       quotes:
         pcs:
@@ -49,8 +49,8 @@ deployments:
           min_tcb_evaluation_data_number: 22
           tdx: {}
       enclaves:
-        - id: YMeN4ygkgg8vX0j/AkYRCGluXzSF/K2ZRQqY+wnBa8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
-        - id: QD5FMbKtzTRe+P+UTaLSiI7E1XKuuGiqpbR5/kwpIKgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: i3aMBcRgZNjhaprOMMwS3uPE66m2C4Sgwhxyzq9pwHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: KvIjvJvQN0z6BWknDJ65wzRt5+ojyQhDzYKPHZlXMLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
         - any: {}
       fees: endorsing_node
