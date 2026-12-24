@@ -44,7 +44,7 @@
         <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
       </div>
       <nav aria-label="Accounts and preferences">
-        <button data-panel="wallet-card" id="wallet-open">
+        <button data-panel="wallet-card" id="wallet-open" hidden>
           <i data-icon="vault"></i><span id="private-label">Private Vault</span><span hidden id="vault-label">Create XMR Vault</span>
         </button>
         <button id="connect" type="button">
@@ -53,14 +53,14 @@
         <button data-panel="journal-card" id="activity" aria-label="Activity">
           <i data-icon="activity"></i><span>Activity</span><b id="count" hidden></b>
         </button>
-        <button data-panel="settings-card" id="settings" aria-label="Settings">
+        <button data-panel="settings-card" id="settings" aria-label="Settings" hidden>
           <i data-icon="settings"></i>
         </button>
       </nav>
     </header>
     <main>
       <article>
-        <div role="tablist" aria-label="Terminal">
+        <div role="tablist" aria-label="Terminal" hidden>
           <button role="tab" aria-controls="route-card" aria-selected="true" id="route-tab">
             <i data-icon="route"></i>Private Route
           </button>
@@ -72,7 +72,7 @@
           </button>
         </div>
         <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
-          <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail">
+          <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail" hidden>
             <button id="rail-opt-v2" aria-pressed="true" type="button">
               <strong>One-Click</strong>
             </button>
