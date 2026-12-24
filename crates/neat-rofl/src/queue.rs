@@ -5,9 +5,10 @@
 use crate::appd::RoflAppdClient;
 use crate::crypto::{MAX_SEALED_PAYLOAD_BYTES, SEALED_ENVELOPE_VERSION, SEALED_OVERHEAD_BYTES};
 use crate::logging::AuditLogger;
+use crate::solana_screen::{AddressScreenVerdict, SolanaScreeningEngine};
 use ark_bn254::Fr as Bn254Fr;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, options, post},
@@ -391,6 +392,9 @@ pub struct RelayApiState {
     /// When configured in production ROFL daemon mode, forwards `NeatJobQueue.submitJob(...)`
     /// to Oasis Sapphire via `rofl-appd` BEFORE returning HTTP 201 Created.
     pub sapphire_relay: Option<SapphireRelayForwarder>,
+    /// Enclave-backed Solana origin screening engine (OFAC SDN + GoPlus + optional external KYT)
+    /// exposed via `GET /v1/screen?chain=solana&address=...` with strict zero-PII logging.
+    pub solana_screen: Option<Arc<SolanaScreeningEngine>>,
 }
 
 #[derive(Serialize)]
@@ -436,9 +440,91 @@ async fn relay_preflight() -> Response {
 pub fn build_relay_router(state: RelayApiState) -> Router {
     Router::new()
         .route("/health", get(relay_health).options(relay_preflight))
+        .route("/v1/screen", get(relay_screen_solana).options(relay_preflight))
         .route("/v1/jobs", post(relay_submit_job).options(relay_preflight))
         .route("/v1/jobs/", options(relay_preflight))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct ScreenQuery {
+    chain: Option<String>,
+    address: Option<String>,
+}
+
+async fn relay_screen_solana(
+    State(st): State<RelayApiState>,
+    headers: HeaderMap,
+    Query(q): Query<ScreenQuery>,
+) -> Response {
+    with_cors(relay_screen_solana_inner(st, headers, q).await)
+}
+
+async fn relay_screen_solana_inner(
+    st: RelayApiState,
+    headers: HeaderMap,
+    q: ScreenQuery,
+) -> Response {
+    let client_key = extract_client_key(&headers);
+    let allowed = st
+        .rate_limiter
+        .lock()
+        .expect("rate limiter lock")
+        .allow(&client_key);
+    if !allowed {
+        st.logger.log("0x00000000", 0, "screen_rate_limit", "rejected");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(AddressScreenVerdict::unavailable("rate_limited")),
+        )
+            .into_response();
+    }
+
+    let chain = q.chain.unwrap_or_else(|| "solana".to_string());
+    if !chain.eq_ignore_ascii_case("solana") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(AddressScreenVerdict::unavailable("unsupported_chain")),
+        )
+            .into_response();
+    }
+    let addr = match q.address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(a) => a,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(AddressScreenVerdict::unavailable("missing_address")),
+            )
+                .into_response();
+        }
+    };
+    let Some(engine) = st.solana_screen.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(AddressScreenVerdict::unavailable("screening_not_configured")),
+        )
+            .into_response();
+    };
+    let verdict = match tokio::task::spawn_blocking(move || engine.screen_address(&addr)).await {
+        Ok(v) => v,
+        Err(_) => AddressScreenVerdict::unavailable("screen_worker_error"),
+    };
+    let code = if verdict.allowed {
+        "clean"
+    } else if verdict.sanctioned {
+        "blocked_sanctioned"
+    } else if verdict.flagged {
+        "blocked_malicious"
+    } else {
+        "unavailable"
+    };
+    st.logger.log("0x00000000", 0, "http_screen", code);
+    let status = if verdict.risk == "unavailable" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(verdict)).into_response()
 }
 
 async fn relay_health(State(st): State<RelayApiState>) -> Response {

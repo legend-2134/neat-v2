@@ -1,9 +1,9 @@
-# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.4.0 True Any-Amount + 1->1 Auto-Stagger + 100-Wallet Splits).
+# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.4.1 True Any-Amount + Dual-Gate Solana Origin KYT + 1->1 Auto-Stagger + 100-Wallet Splits).
 # Pinned immutable linux/amd64 SHA-256 digest — never use `:latest` tags in TDX enclaves.
 
 services:
   neat-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:0e9964c34fb3e1a09ebe4a87c9a27cb0b72f802c198cf4c8f28066e72e756ae5"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:944ebada62a0456eebcb025226706b22aaaa5672a1b62b87c52d7cacbf7e9515"
     platform: linux/amd64
     # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
     # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,
@@ -31,6 +31,7 @@ services:
       - ARB_RPC_URL=https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com,https://arbitrum.drpc.org,https://1rpc.io/arb
       - ETH_RPC_URL=https://ethereum-rpc.publicnode.com,https://eth.drpc.org,https://1rpc.io/eth,https://eth.llamarpc.com
       - ETH_PRIVATE_RPC_URL=https://rpc.flashbots.net/fast,https://rpc.mevblocker.io/fast,https://ethereum-rpc.publicnode.com
+      - SOLANA_RPC_URL=https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com
       - ARB_SHIELD_FACTORY=0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF
       - ARB_EXIT_ROUTER=0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4
       - ETH_SHIELD_FACTORY=0x9a233b1b15f0457D05838d232aD84208874175B1

@@ -183,4 +183,49 @@ theorem auto_stagger_1to1_breaks_amount_match_and_conserves
   have hLt := hOtherPos _ hAllocLen hSplit.2.1 g hg
   omega
 
+/-- Outcome of the enclave pre-shield Solana origin screening gate (OFAC SDN + GoPlus + KYT). -/
+inductive SolanaOriginGate where
+  | clean
+  | blockedFlagged
+  | transientUnavailable
+  deriving DecidableEq, Repr
+
+/-- Enclave pre-shield action decided from `SolanaOriginGate` and `refundAfter` timelock. -/
+inductive PreShieldAction where
+  | deployAndShield
+  | waitForRetry
+  | holdUntilRefundAfter
+  | executeEmergencyRefund
+  deriving DecidableEq, Repr
+
+def decidePreShieldAction (gate : SolanaOriginGate) (nowUnix refundAfter : Nat) : PreShieldAction :=
+  match gate with
+  | .clean => .deployAndShield
+  | .transientUnavailable => .waitForRetry
+  | .blockedFlagged =>
+      if nowUnix ≥ refundAfter then .executeEmergencyRefund else .holdUntilRefundAfter
+
+/-- Theorem 21: Fail-Closed Solana Origin Screening Blocks Railgun Shielding.
+    Whenever the enclave's Solana origin screening gate is NOT explicitly `.clean` (either
+    `.blockedFlagged` on OFAC/hack/drainer exposure or `.transientUnavailable` on provider error),
+    the enclave NEVER executes `.deployAndShield`; and once `nowUnix ≥ refundAfter`, a blocked
+    deposit deterministically executes `.executeEmergencyRefund` back to the origin recovery address. -/
+theorem solana_origin_screen_fail_closed_blocks_shield
+    (gate : SolanaOriginGate) (nowUnix refundAfter : Nat) :
+    (gate ≠ .clean → decidePreShieldAction gate nowUnix refundAfter ≠ .deployAndShield) ∧
+    (gate = .blockedFlagged → nowUnix ≥ refundAfter →
+      decidePreShieldAction gate nowUnix refundAfter = .executeEmergencyRefund) := by
+  constructor
+  · intro hNotClean
+    cases gate with
+    | clean => exact False.elim (hNotClean rfl)
+    | transientUnavailable =>
+        simp [decidePreShieldAction]
+    | blockedFlagged =>
+        simp only [decidePreShieldAction]
+        split <;> simp
+  · intro hBlocked hTime
+    subst hBlocked
+    simp [decidePreShieldAction, hTime]
+
 end NeatV2

@@ -155,6 +155,10 @@ export interface RoflJobPayloadWire {
   split_seed_hex?: string;
   /** Ultra-compact 44-byte/leg base64 payload supporting up to 100 destination wallets inside 16 KiB. */
   compact_legs_b64?: string;
+  /** One-time Solana deposit address resolved on-chain by the enclave for 0-hop + 1-hop KYT screening. */
+  solana_deposit_address?: string;
+  /** Connected Solana source wallet (Wallet Connect mode) screened inside the enclave before shielding. */
+  solana_source_wallet?: string;
 }
 
 export const MAX_SPLIT_LEGS = 100;

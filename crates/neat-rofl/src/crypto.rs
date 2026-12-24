@@ -381,6 +381,14 @@ pub struct RoflJobPayload {
     /// (`leg 1..=99`) strictly inside `NeatJobQueue.MAX_PAYLOAD_BYTES = 16384`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_legs_b64: Option<String>,
+    /// One-time Solana deposit address (NEAR Intents 1Click) resolved on-chain by the enclave
+    /// to identify and screen the actual 0-hop & 1-hop Solana origin wallet(s) before shielding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_deposit_address: Option<String>,
+    /// Optional connected Solana source wallet (Wallet Connect mode) screened alongside the
+    /// on-chain resolved deposit funder(s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_source_wallet: Option<String>,
 }
 
 impl RoflJobPayload {

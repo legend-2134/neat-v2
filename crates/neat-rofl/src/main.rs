@@ -10,6 +10,10 @@ use neat_rofl::queue::{
     build_relay_router, IpRateLimiter, RelayApiState, SapphireRelayForwarder,
     DEFAULT_POW_DIFFICULTY_BITS, DEFAULT_RATE_LIMIT_BURST, DEFAULT_RATE_LIMIT_REFILL_SECS,
 };
+use neat_rofl::solana_screen::{
+    SolanaScreenConfig, SolanaScreeningEngine, DEFAULT_GOPLUS_SOLANA_API_BASE,
+    DEFAULT_OFAC_SOLANA_FEED_URL, SOLANA_MAINNET_RPC_FALLBACKS,
+};
 use neat_rofl::worker::{
     run_full_arbitrum_pipeline_fork_e2e, run_rofl_dry_run_fork, RoflDryRunForkOpts,
     RoflProverEngine,
@@ -92,6 +96,18 @@ struct Cli {
     /// Railgun PPOI aggregator URL (fail-closed compliance gate).
     #[arg(long, env = "PPOI_URL", default_value = DEFAULT_PPOI_AGGREGATOR_URL)]
     ppoi_url: String,
+
+    /// Solana Mainnet RPC URL(s) (comma-separated) for enclave 0-hop + 1-hop deposit origin resolution.
+    #[arg(long, env = "SOLANA_RPC_URL", default_value = SOLANA_MAINNET_RPC_FALLBACKS[0])]
+    solana_rpc_url: String,
+
+    /// Optional external Solana KYT API URL (e.g., Range Risk API, TRM Labs, Chainalysis, or gateway).
+    #[arg(long, env = "SOLANA_KYT_URL")]
+    solana_kyt_url: Option<String>,
+
+    /// Optional `X-API-KEY` header sent to `SOLANA_KYT_URL`.
+    #[arg(long, env = "SOLANA_KYT_API_KEY")]
+    solana_kyt_api_key: Option<String>,
 }
 
 #[tokio::main]
@@ -264,6 +280,13 @@ async fn main() -> ExitCode {
     logger.log("0x00000000", 0, "boot", "ready");
     let keys = Arc::new(keys);
     let relayed_jobs = Arc::new(Mutex::new(Vec::new()));
+    let solana_screen = Arc::new(SolanaScreeningEngine::new(SolanaScreenConfig {
+        solana_rpc_url: cli.solana_rpc_url.clone(),
+        goplus_api_base: DEFAULT_GOPLUS_SOLANA_API_BASE.to_string(),
+        ofac_feed_url: DEFAULT_OFAC_SOLANA_FEED_URL.to_string(),
+        external_kyt_url: cli.solana_kyt_url.clone(),
+        external_kyt_api_key: cli.solana_kyt_api_key.clone(),
+    }));
 
     let sapphire_relay = cli
         .sapphire_job_queue
@@ -300,6 +323,7 @@ async fn main() -> ExitCode {
                     appd.clone(),
                     keys.clone(),
                     Arc::new(engine),
+                    solana_screen.clone(),
                     relayed_jobs.clone(),
                     logger.clone(),
                 );
@@ -325,6 +349,7 @@ async fn main() -> ExitCode {
         logger: logger.clone(),
         relayed_jobs,
         sapphire_relay,
+        solana_screen: Some(solana_screen),
     });
 
     let listener = match tokio::net::TcpListener::bind(&cli.http_bind).await {

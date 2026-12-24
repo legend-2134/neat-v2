@@ -261,7 +261,6 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     const seenUrls: string[] = [];
     const failClosedRes = await screenIngressWalletA(cleanWalletA, {
       complianceApiUrl: "https://risk.example/v1/screen",
-      failClosedOnApiError: true,
       fetchImpl: (async (url: string | URL | Request) => {
         seenUrls.push(String(url));
         return new Response("err", { status: 500 });
@@ -281,7 +280,47 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
         })) as typeof fetch,
     });
     expect(flaggedRes.allowed).toBe(false);
-    expect(flaggedRes.reason).toContain("OFAC");
+    expect(flaggedRes.reason).toContain("blocked");
+    expect((await screenIngressWalletA(cleanWalletA)).allowed).toBe(false);
+    // Real U.S. Treasury OFAC SDN Solana address MUST be blocked immediately locally
+    expect((await screenIngressWalletA("42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi")).allowed).toBe(false);
+    // Multi-replica enclave `/v1/screen` failover: replica 0 down -> replica 1 clean passes; explicit block never retries
+    let calls = 0;
+    const failoverOk = await screenIngressWalletA(cleanWalletA, {
+      fallbackComplianceApiUrls: [
+        "https://r0.rofl.app/v1/screen",
+        "https://r1.rofl.app/v1/screen",
+      ],
+      fetchImpl: (async (url: string | URL | Request) => {
+        calls++;
+        if (String(url).startsWith("https://r0.rofl.app")) return new Response("down", { status: 503 });
+        return Response.json({ allowed: true, sanctioned: false, flagged: false, risk: "clean" });
+      }) as typeof fetch,
+    });
+    expect(failoverOk.allowed).toBe(true);
+    expect(calls).toBe(2);
+    let blockCalls = 0;
+    const blockNoBypass = await screenIngressWalletA(cleanWalletA, {
+      fallbackComplianceApiUrls: [
+        "https://r0.rofl.app/v1/screen",
+        "https://r1.rofl.app/v1/screen",
+      ],
+      fetchImpl: (async () => {
+        blockCalls++;
+        return Response.json({ allowed: false, sanctioned: false, flagged: true, risk: "high" });
+      }) as typeof fetch,
+    });
+    expect(blockNoBypass.allowed).toBe(false);
+    expect(blockCalls).toBe(1);
+    for (const body of [null, {}, [], { allowed: "true" }, { allowed: true, error: "offline" },
+      { allowed: true, risk: "high" }, { allowed: true, sanctioned: true },
+      { allowed: true, flagged: "false" }]) {
+      const result = await screenIngressWalletA(cleanWalletA, {
+        complianceApiUrl: "https://risk.example/screen",
+        fetchImpl: async () => Response.json(body),
+      });
+      expect(result.allowed).toBe(false);
+    }
   });
 
   it("selects rounded Native USDC tranches, routes < $500 strictly to Arbitrum & >= $500 to Eth L1 with dynamic L1 tips, and enforces $5,000 beta cap", () => {
@@ -406,7 +445,7 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       }),
     ).rejects.toThrow(/Solana funds were NOT sent/i);
 
-    const receipt = buildComplianceReceipt({
+    const transfer = {
       jobId: "0x" + "22".repeat(32),
       transferIndex: 0,
       chain: "arbitrum",
@@ -433,11 +472,17 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       leg1BridgeLabel: "LI.FI (Across · Arbitrum USDC)",
       leg1TxSignature: "5TESTSIG",
       status: "queued",
-    });
-    expect(receipt.compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(true);
+    } as const;
+    const receipt = buildComplianceReceipt(transfer);
+    const checked = { ...transfer, fundingMode: "wallet_connect" as const, screenedWalletA: transfer.walletA };
+    expect(buildComplianceReceipt(checked).compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(true);
+    expect(buildComplianceReceipt({ ...checked, walletA: "changed" }).compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(false);
+    expect(buildComplianceReceipt({ ...checked, fundingMode: "deposit_address" }).compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(false);
+    expect(receipt.compliance_gates.gate_1_pre_ingress_wallet_a_screened).toBe(false);
+    expect(receipt).not.toHaveProperty("local_self_sweep_recovery");
     expect(receipt.compliance_gates.gate_2_railgun_ppoi_mandatory).toBe(true);
     expect(receipt.egress.mayan_referrer_tag).toBe("0x0000000000000000000000000000000000000000");
-    expect(formatComplianceReceiptSummary(receipt)).toContain("NEAT v2 — CLIENT-SIDE COMPLIANCE & TAX PROOF");
+    expect(formatComplianceReceiptSummary(receipt)).toContain("NEAT v2 — CLIENT-SIDE TRANSFER SUMMARY");
   });
 
   it("contains zero innerHTML/outerHTML/eval usage across apps/web/src/v2", () => {

@@ -32,6 +32,7 @@ import {
 import {
   buildComplianceReceipt,
   downloadComplianceReceipt,
+  downloadPrivateBackup,
   formatComplianceReceiptSummary,
   screenIngressWalletA,
   validateDistinctRecipient,
@@ -706,6 +707,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       }
     }
 
+    const backup = $("v2-private-backup");
+    if (backup) backup.hidden = !activeEphemeralRecovery || activeTransfer?.fundingMode !== "deposit_address";
     const summaryPre = $("v2-receipt-pre");
     if (summaryPre && !summaryPre.hidden) {
       summaryPre.textContent = formatComplianceReceiptSummary(buildComplianceReceipt(activeTransfer));
@@ -868,6 +871,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     liveTreeNumber: number;
     shieldParams: TrackBShieldParams;
     nowUnix: number;
+    solanaDepositAddress?: string;
+    solanaSourceWallet?: string;
   }): Promise<{ jobIdHex: string }> {
     const chainCfg = cfg.chains[params.quote.selection.chain];
     const jobIdBytes = new Uint8Array(32);
@@ -1001,6 +1006,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       // + automatic 2–3 leg staggered 1->1 exits (and 1->N multi-wallet proportional scaling).
       split_seed_hex: splitSeedHex || params.keys.splitSeedHex,
       ...(compactLegsB64 ? { compact_legs_b64: compactLegsB64 } : {}),
+      ...(params.solanaDepositAddress ? { solana_deposit_address: params.solanaDepositAddress } : {}),
+      ...(params.solanaSourceWallet ? { solana_source_wallet: params.solanaSourceWallet } : {}),
     };
 
     setStatus("Sealing encrypted enclave job & solving anti-spam PoW…");
@@ -1115,21 +1122,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         queryRailgunTreeNumber(chainCfg),
       ]);
 
-      // Register sealed multi-wallet job with Oasis ROFL BEFORE generating deposit address
-      const { jobIdHex } = await registerEnclaveJob({
-        keys: ephemeral.keys,
-        quote: previewQuote,
-        enclave,
-        recipients,
-        legAmountsUsdc,
-        legSchedule,
-        predictedForwarder,
-        liveTreeNumber,
-        shieldParams,
-        nowUnix,
-      });
-
-      // Mint unique one-time Solana deposit address for the user's EXACT typed deposit amount (v2.4.0 True Any-Amount)
+      // Mint unique one-time Solana deposit address FIRST so we can seal it inside the encrypted
+      // ROFL job payload for enclave-enforced 0-hop + 1-hop Solana origin screening before shielding.
       setStatus("Generating one-time Solana deposit address (valid 60 minutes)…");
       const depositQuote = await fetchNearIntentsExactInputQuote({
         dry: false,
@@ -1141,7 +1135,22 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         validitySecs: V2_DEPOSIT_QUOTE_VALIDITY_SECS,
       });
 
-      // Keep recovery private keys strictly in RAM (only exported if user downloads receipt JSON)
+      // Register sealed multi-wallet job (with bound solana_deposit_address) BEFORE showing deposit address
+      const { jobIdHex } = await registerEnclaveJob({
+        keys: ephemeral.keys,
+        quote: previewQuote,
+        enclave,
+        recipients,
+        legAmountsUsdc,
+        legSchedule,
+        predictedForwarder,
+        liveTreeNumber,
+        shieldParams,
+        nowUnix,
+        solanaDepositAddress: depositQuote.depositAddress,
+      });
+
+      // Keep recovery private keys strictly in RAM (only exported if user downloads a private backup)
       activeEphemeralRecovery = {
         ephemeral_seed_hex: ephemeral.ephemeralSeedHex,
         origin_recovery_eoa_address: ephemeral.keys.unshieldToOriginEoa.address,
@@ -1204,7 +1213,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       renderConfirmationCard();
       setStatus(
         recipients.length === 1
-          ? "One-time deposit address ready — send exact amount within 60 minutes (save your recovery receipt)."
+          ? "One-time deposit address ready — send exact amount within 60 minutes (save your private backup before closing)."
           : `One-time deposit address ready for ${recipients.length} staggered wallets — send within 60 minutes.`,
       );
     } catch (e) {
@@ -1257,9 +1266,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
 
     try {
       setStatus("Running pre-ingress compliance check on Wallet A…");
-      const screening = await screenIngressWalletA(account.address, {
+      const screenedWalletA = account.address;
+      const enclaveScreenUrls = cfg.roflRelayUrls.map((u) => `${u.replace(/\/+$/, "")}/v1/screen`);
+      const screening = await screenIngressWalletA(screenedWalletA, {
         complianceApiUrl: cfg.complianceApiUrl,
-        failClosedOnApiError: true,
+        fallbackComplianceApiUrls: enclaveScreenUrls,
       });
       if (!screening.allowed) {
         throw new Error(screening.reason || "Transfer blocked by pre-ingress compliance check.");
@@ -1347,6 +1358,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         liveTreeNumber,
         shieldParams,
         nowUnix,
+        solanaSourceWallet: account.address,
       });
 
       setStatus(`Enclave accepted job! Approve ${inputAsset} transfer in ${wallet.name || "your wallet"}…`);
@@ -1374,6 +1386,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         solAmountIn: parsed.rawText,
         inputAsset,
         fundingMode: "wallet_connect",
+        screenedWalletA,
         walletA: account.address,
         walletB: walletBLabel,
         privacyLevel,
@@ -1559,7 +1572,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   // Bind Confirmation card & Compliance Receipt actions
   $("v2-download-receipt")?.addEventListener("click", () => {
     if (!activeTransfer) return;
-    downloadComplianceReceipt(activeTransfer, activeEphemeralRecovery);
+    downloadComplianceReceipt(activeTransfer);
+  });
+  $("v2-private-backup")?.addEventListener("click", () => {
+    if (activeTransfer && activeEphemeralRecovery) downloadPrivateBackup(activeTransfer, activeEphemeralRecovery);
   });
   $("v2-toggle-summary")?.addEventListener("click", () => {
     const pre = $("v2-receipt-pre");

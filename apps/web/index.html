@@ -7,7 +7,7 @@
     <title>Neat — Private Solana routing · Zero custody</title>
     <meta
       name="description"
-      content="Zero-custody private Solana transfers with 1-to-100 randomized multi-wallet splits, 18 Lean 4 proofs, and burned-admin Intel TDX enclaves."
+      content="Zero-custody private Solana transfers with 1-to-100 randomized multi-wallet splits, 20 Lean 4 model proofs, and burned-admin Intel TDX enclaves."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/src/style.css" />
@@ -157,7 +157,7 @@
                   placeholder="Optional Solana refund address (leave blank for isolated ephemeral key)"
                 />
                 <p class="small">
-                  Never uses your Recipient address. If blank, a one-time refund key is saved in your receipt.
+                  Never uses your Recipient address. If blank, a one-time refund key is included in the private backup.
                 </p>
               </details>
             </div>
@@ -201,7 +201,7 @@
                     <span class="v2-inline-meta">Zero custody · 24h escape hatch</span>
                   </div>
                   <p class="small">
-                    For Wallet Connect transfers, re-derive recovery EOAs via <code>signMessage</code>. For Deposit Address transfers, use the recovery keys in your downloaded JSON receipt.
+                    For Wallet Connect transfers, re-derive recovery EOAs via <code>signMessage</code>. For Deposit Address transfers, use the recovery keys in your private backup.
                   </p>
                   <div class="row">
                     <label
@@ -264,8 +264,9 @@
               </div>
               <p id="v2-confirm-meta" class="small"></p>
               <div class="row">
-                <button id="v2-download-receipt" type="button">Download Recovery &amp; Compliance Receipt (.json)</button>
-                <button id="v2-toggle-summary" type="button">Tax Summary</button>
+                <button id="v2-download-receipt" type="button">Download transfer summary (.json)</button>
+                <button id="v2-private-backup" type="button" hidden>Save private backup before closing · Contains secret keys · Never share</button>
+                <button id="v2-toggle-summary" type="button">View summary</button>
                 <button id="v2-refresh-status" type="button">Refresh</button>
               </div>
               <pre id="v2-receipt-pre" hidden></pre>
@@ -577,7 +578,7 @@
         <section role="tabpanel" id="book-card" aria-labelledby="book-tab" hidden>
           <div class="row">
             <h2>Signed offers</h2>
-            <span class="badge">Lean 4 verified</span>
+            <span class="badge">Lean 4 model proofs</span>
           </div>
           <p>Sell XMR for SOL through xmr-ptlc escrow. SOL goes to your connected wallet.</p>
           <div class="row">
@@ -620,7 +621,7 @@
         <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
         ><span id="banner-legs"></span>
       </button>
-      <footer><i data-icon="shield"></i>Zero custody · Burned-admin Intel TDX · 20 Lean 4 proofs</footer>
+      <footer><i data-icon="shield"></i>Zero custody · Intel TDX Enclave · Dual-Gate Screening · 21 Lean 4 model proofs</footer>
     </main>
     <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
       <div id="vault-bar">

@@ -12,9 +12,9 @@ fi
 echo "clean (0 sorry, 0 admit, 0 custom axioms)"
 
 echo "== 2. lake build (warnings as errors) =="
-lake build -KwarningAsError=true 2>&1
+lake --wfail build 2>&1
 
-echo "== 3. #print axioms audit (20 required theorems) =="
+echo "== 3. #print axioms audit (21 required theorems) =="
 THEOREMS=(
   forwarder_tip_bounded
   forwarder_conserves_usdc
@@ -36,9 +36,15 @@ THEOREMS=(
   compact_100_wallet_payload_bounded
   proportional_any_amount_zero_dust_conservation
   auto_stagger_1to1_breaks_amount_match_and_conserves
+  solana_origin_screen_fail_closed_blocks_shield
 )
 
-AUDIT=.lake/AxiomAudit.lean
+# Keep the required list and the public declarations in sync.
+diff -u <(printf '%s\n' "${THEOREMS[@]}" | LC_ALL=C sort) \
+  <(awk '/^[[:space:]]*(theorem|lemma)[[:space:]]/ {print $2}' NeatV2.lean NeatV2/*.lean | LC_ALL=C sort)
+
+AUDIT=$(mktemp .lake/AxiomAuditXXXXXX.lean)
+trap 'rm -f "$AUDIT"' EXIT
 {
   echo "import NeatV2"
   echo "open NeatV2"
@@ -47,8 +53,7 @@ AUDIT=.lake/AxiomAudit.lean
   done
 } > "$AUDIT"
 
-OUT=$(lake env lean "$AUDIT" 2>&1)
-rm -f "$AUDIT"
+OUT=$(lake env lean -DwarningAsError=true "$AUDIT" 2>&1) || { echo "$OUT" >&2; exit 1; }
 echo "$OUT"
 
 COUNT=${#THEOREMS[@]}
@@ -58,16 +63,14 @@ if [ "$COUNT" != "$REPORTED" ]; then
   exit 1
 fi
 
-BAD=$(echo "$OUT" \
-  | grep -oE "depends on axioms: \[[^]]*\]" \
-  | sed -E 's/.*\[(.*)\]/\1/' \
-  | tr ',' '\n' \
-  | sed 's/ //g' \
-  | grep -vE '^(propext|Classical\.choice|Quot\.sound)$' \
-  | grep -v '^$' || true)
-if [ -n "$BAD" ]; then
-  echo "FAIL: non-standard axioms detected: $BAD" >&2
-  exit 1
-fi
+# Reject unfamiliar output, including truncated or wrapped axiom lists.
+standard='(propext|Classical\.choice|Quot\.sound)'
+for t in "${THEOREMS[@]}"; do
+  pattern="^'NeatV2[.]${t}' (does not depend on any axioms|depends on axioms: \[$standard(, $standard)*\])$"
+  if ! grep -Eq "$pattern" <<< "$OUT"; then
+    echo "FAIL: missing or unexpected axiom report for $t" >&2
+    exit 1
+  fi
+done
 
 echo "PASS: all $COUNT NeatV2 theorems verified with 0 sorry and standard axioms only."

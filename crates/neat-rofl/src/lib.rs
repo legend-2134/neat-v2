@@ -8,6 +8,7 @@ pub mod logging;
 pub mod policy;
 pub mod queue;
 pub mod router;
+pub mod solana_screen;
 pub mod witness;
 pub mod worker;
 pub mod zkey;
@@ -107,6 +108,8 @@ mod tests {
             split_legs_b64: None,
             split_seed_hex: None,
             compact_legs_b64: None,
+            solana_deposit_address: None,
+            solana_source_wallet: None,
         };
         (p, job_id)
     }
@@ -281,6 +284,7 @@ mod tests {
             logger: logger.clone(),
             relayed_jobs: Arc::new(Mutex::new(Vec::new())),
             sapphire_relay: None,
+            solana_screen: None,
         });
         let mut ct_bytes = vec![0x01u8];
         ct_bytes.extend_from_slice(&[0xAAu8; 64]);

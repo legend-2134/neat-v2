@@ -115,6 +115,8 @@ fn base_valid_payload() -> (RoflJobPayload, [u8; 32]) {
         split_legs_b64: None,
         split_seed_hex: None,
         compact_legs_b64: None,
+        solana_deposit_address: None,
+        solana_source_wallet: None,
     };
     (payload, init_hash)
 }
@@ -244,6 +246,7 @@ async fn adversarial_http_relay_abuse_aead_tamper_and_zero_pii_logs() {
         logger: logger.clone(),
         relayed_jobs: Arc::new(Mutex::new(Vec::new())),
         sapphire_relay: None,
+        solana_screen: None,
     });
 
     let mut all_http_bodies = Vec::new();

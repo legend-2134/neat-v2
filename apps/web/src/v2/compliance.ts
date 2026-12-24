@@ -1,21 +1,26 @@
-// Dual-Gate Pre-Ingress Compliance Screening (Wallet A) + 1-Click Compliance & Tax Proof Export.
+// Dual-Gate Pre-Ingress Compliance Screening (Wallet A) + 1-Click Transfer Summary Export.
 //
 // Privacy & Compliance Invariants:
 // - Pre-ingress screening inspects ONLY `Wallet A` (ingress source). It NEVER transmits `Wallet B`,
-//   transfer amounts, or job IDs to any external screening API (zero Wallet A <-> Wallet B linkability).
+//   transfer amounts, or job IDs to any external screening API (screening request scope only).
 // - Fail-closed: flagged addresses on the local OFAC/sanctions list or risk API are hard-blocked
 //   before any key derivation, ROFL submission, or Solana transfer occurs.
-// - Compliance & Tax Proof export is generated 100% client-side in the browser.
+// - Transfer Summary export is generated 100% client-side in the browser.
 
 import { validateAssetAddress } from "../thor-assets";
 import type { V2ChainKey, V2PrivacyLevel } from "./config";
 
 /**
- * Bundled OFAC / sanctioned Solana addresses (publicly designated lists + canonical test vector).
+ * Supplementary local denylist. Provenance and update date are unverified.
  * Checked locally in O(1) before any network request.
  */
 export const LOCAL_SANCTIONED_SOLANA_ADDRESSES: ReadonlySet<string> = new Set([
-  // Publicly documented sanctioned / high-risk Solana addresses (OFAC SDN / Lazarus exploit clusters)
+  // Official U.S. Treasury OFAC SDN Solana addresses (baseline floor; live enclave pulls daily feed)
+  "42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi",
+  "6wjqWWra8ombzaw6VHrG5xpQ972jCYF6bbHiFCbWmr4U",
+  "Fc1EwQUZyTEagaDvA1utHXCcZNyG1x2PLt2DfNu1cJdH",
+  "FuCC7GoYwt5TsNTjWL23Xx9UKCvC18chjMEFPL3vJDCC",
+  // Supplementary project-supplied denylist entries
   "85gCKy8F5n12v57Q83J338xP4pG48eQ3vP5h1w5t5u5v",
   "3yFwqXBfZY4jBVUafQ1YEXw189y2dN3V5KQq9uzBDycu",
   "4xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
@@ -31,8 +36,8 @@ export interface ScreeningResult {
 
 export interface ScreenOptions {
   complianceApiUrl?: string;
-  /** Default `true`: if a compliance API URL is configured and fails/times out, fail closed. */
-  failClosedOnApiError?: boolean;
+  /** Optional ordered fallback screening URLs (e.g. attested ROFL enclave `/v1/screen` replicas). */
+  fallbackComplianceApiUrls?: readonly string[];
   fetchImpl?: typeof fetch;
   extraSanctionedSet?: ReadonlySet<string>;
 }
@@ -55,66 +60,68 @@ export async function screenIngressWalletA(
     return {
       allowed: false,
       source: "local_ofac",
-      reason: "Ingress wallet is blocked by pre-ingress OFAC/sanctions screening.",
+      reason: "Ingress wallet is blocked by the local denylist.",
     };
   }
 
-  const apiUrl = (opts.complianceApiUrl ?? "").trim();
-  if (!apiUrl) {
-    return { allowed: true, source: "clean" };
+  const candidates: string[] = [];
+  const primary = (opts.complianceApiUrl ?? "").trim();
+  if (primary) candidates.push(primary);
+  for (const fb of opts.fallbackComplianceApiUrls ?? []) {
+    const t = fb.trim();
+    if (t && !candidates.includes(t)) candidates.push(t);
   }
+  const unavailable = (reason: string): ScreeningResult => ({
+    allowed: false, source: "risk_api", reason,
+  });
+  if (candidates.length === 0) return unavailable("Compliance screening is not configured.");
 
-  const failClosed = opts.failClosedOnApiError ?? true;
-  const fetcher = opts.fetchImpl ?? fetch;
-  try {
-    const url = new URL(apiUrl);
-    url.searchParams.set("chain", "solana");
-    url.searchParams.set("address", clean);
-    const res = await fetcher(url.toString(), {
-      method: "GET",
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) {
-      if (failClosed) {
-        return {
-          allowed: false,
-          source: "risk_api",
-          reason: `Compliance screening unavailable (HTTP ${res.status}); fail-closed active.`,
-        };
+  let lastReason = "Compliance screening unavailable.";
+  for (const apiUrl of candidates) {
+    try {
+      const url = new URL(apiUrl);
+      if (url.protocol !== "https:" || url.username || url.password) {
+        lastReason = "Invalid compliance endpoint.";
+        continue;
       }
-      return { allowed: true, source: "clean" };
+      url.searchParams.set("chain", "solana");
+      url.searchParams.set("address", clean);
+      const res = await (opts.fetchImpl ?? fetch)(url.toString(), {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+        redirect: "error",
+        cache: "no-store",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+      });
+      if (res.status !== 200) {
+        lastReason = "Compliance screening unavailable.";
+        continue;
+      }
+      const body: unknown = await res.json();
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        lastReason = "Invalid screening response.";
+        continue;
+      }
+      const decision = body as Record<string, unknown>;
+      // Explicit block verdict is authoritative — never retry fallbacks to bypass a block!
+      if (decision.flagged === true || decision.sanctioned === true || decision.allowed === false) {
+        return unavailable("Ingress wallet blocked by screening provider.");
+      }
+      if (decision.allowed !== true ||
+          (decision.flagged !== undefined && decision.flagged !== false) ||
+          (decision.sanctioned !== undefined && decision.sanctioned !== false) ||
+          (decision.risk !== undefined && decision.risk !== "low" && decision.risk !== "clean") ||
+          "error" in decision) {
+        lastReason = "Missing or inconsistent screening approval.";
+        continue;
+      }
+      return { allowed: true, source: "risk_api" };
+    } catch {
+      lastReason = "Compliance screening failed or timed out.";
     }
-    const body = (await res.json()) as {
-      allowed?: boolean;
-      sanctioned?: boolean;
-      flagged?: boolean;
-      risk?: string;
-      reason?: string;
-    };
-    const isFlagged =
-      body.allowed === false ||
-      body.sanctioned === true ||
-      body.flagged === true ||
-      body.risk === "severe" ||
-      body.risk === "sanctioned";
-    if (isFlagged) {
-      return {
-        allowed: false,
-        source: "risk_api",
-        reason: body.reason || "Ingress wallet flagged by pre-ingress compliance screening.",
-      };
-    }
-    return { allowed: true, source: "risk_api" };
-  } catch (e) {
-    if (failClosed) {
-      return {
-        allowed: false,
-        source: "risk_api",
-        reason: `Compliance screening check failed (${e instanceof Error ? e.message : "network error"}); fail-closed active.`,
-      };
-    }
-    return { allowed: true, source: "clean" };
   }
+  return unavailable(lastReason);
 }
 
 /**
@@ -155,6 +162,8 @@ export interface V2TransferRecord {
   inputAsset?: "SOL" | "USDC";
   /** Funding mode: `deposit_address` (zero wallet connect) or `wallet_connect`. */
   fundingMode?: "deposit_address" | "wallet_connect";
+  /** Client-side approval marker only. */
+  screenedWalletA?: string;
   /** One-time NEAR Intents Solana deposit address (deposit_address mode only). */
   depositAddress?: string;
   /** Exact formatted deposit amount expected at `depositAddress`. */
@@ -228,7 +237,7 @@ export interface NeatComplianceReceipt {
   compliance_gates: {
     gate_1_pre_ingress_wallet_a_screened: boolean;
     gate_2_railgun_ppoi_mandatory: true;
-    ppoi_policy: "Clean-set verified inside attested enclave prior to Mode B exit; flagged deposits strictly aborted via unshieldToOrigin.";
+    ppoi_policy: "Policy requires a clean PPOI result before exit. This record does not attest the outcome.";
   };
   ingress: {
     source_chain: "solana-mainnet";
@@ -259,16 +268,13 @@ export interface NeatComplianceReceipt {
     mayan_referrer_tag: "0x0000000000000000000000000000000000000000";
     status: V2TransferRecord["status"];
   };
-  /** Included ONLY in user-downloaded recovery receipt JSON for deposit-address mode (never sent over network or persisted in localStorage). */
-  local_self_sweep_recovery?: EphemeralRecoveryExport;
 }
 
 /**
- * Generates a self-contained client-side Compliance & Tax Proof JSON receipt.
+ * Generates a self-contained client-side Transfer Summary JSON receipt.
  */
 export function buildComplianceReceipt(
   transfer: V2TransferRecord,
-  ephemeralRecovery?: EphemeralRecoveryExport,
 ): NeatComplianceReceipt {
   const mode = transfer.fundingMode ?? "wallet_connect";
   const inputAsset = transfer.inputAsset ?? "SOL";
@@ -287,10 +293,10 @@ export function buildComplianceReceipt(
       enclave_x25519_pubkey: transfer.enclaveX25519Pubkey,
     },
     compliance_gates: {
-      gate_1_pre_ingress_wallet_a_screened: mode === "wallet_connect",
+      gate_1_pre_ingress_wallet_a_screened: mode === "wallet_connect" && !!transfer.walletA && transfer.screenedWalletA === transfer.walletA,
       gate_2_railgun_ppoi_mandatory: true,
       ppoi_policy:
-        "Clean-set verified inside attested enclave prior to Mode B exit; flagged deposits strictly aborted via unshieldToOrigin.",
+        "Policy requires a clean PPOI result before exit. This record does not attest the outcome.",
     },
     ingress: {
       source_chain: "solana-mainnet",
@@ -323,7 +329,6 @@ export function buildComplianceReceipt(
       mayan_referrer_tag: "0x0000000000000000000000000000000000000000",
       status: transfer.status,
     },
-    ...(ephemeralRecovery ? { local_self_sweep_recovery: ephemeralRecovery } : {}),
   };
 }
 
@@ -331,7 +336,7 @@ export function buildComplianceReceipt(
 export function formatComplianceReceiptSummary(r: NeatComplianceReceipt): string {
   const asset = r.ingress.input_asset || "SOL";
   return [
-    "NEAT v2 — CLIENT-SIDE COMPLIANCE & TAX PROOF",
+    "NEAT v2 — CLIENT-SIDE TRANSFER SUMMARY",
     "============================================",
     `Job ID          : ${r.transfer_id_job_hash}`,
     `Generated       : ${r.generated_at_iso}`,
@@ -339,7 +344,8 @@ export function formatComplianceReceiptSummary(r: NeatComplianceReceipt): string
     `Funding Mode    : ${r.ingress.funding_mode === "deposit_address" ? "One-Time Deposit Address" : "Wallet Connect"}`,
     `Enclave         : ${r.prover_attestation.enclave_platform}`,
     `ROFL App ID     : ${r.prover_attestation.rofl_app_id}`,
-    `Compliance      : Mandatory Railgun PPOI Clean-Set`,
+    `Wallet check    : ${r.compliance_gates.gate_1_pre_ingress_wallet_a_screened ? "Client recorded approval" : "No approval recorded"}`,
+    r.compliance_gates.ppoi_policy,
     "",
     "INGRESS (SOLANA)",
     `  Source/Refund : ${r.ingress.source_wallet_a || "One-time ephemeral deposit"}`,
@@ -365,18 +371,29 @@ export function formatComplianceReceiptSummary(r: NeatComplianceReceipt): string
 /** Triggers a 100% client-side JSON file download (`neat-compliance-receipt-<jobId>.json`). */
 export function downloadComplianceReceipt(
   transfer: V2TransferRecord,
-  ephemeralRecovery?: EphemeralRecoveryExport,
 ): NeatComplianceReceipt {
-  const receipt = buildComplianceReceipt(transfer, ephemeralRecovery);
-  const blob = new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json" });
+  const receipt = buildComplianceReceipt(transfer);
+  downloadJson(transfer.jobId, "compliance-receipt", receipt);
+  return receipt;
+}
+
+export function downloadPrivateBackup(transfer: V2TransferRecord, recovery: EphemeralRecoveryExport) {
+  if (transfer.fundingMode !== "deposit_address") return;
+  downloadJson(transfer.jobId, "PRIVATE-recovery", {
+    ...buildComplianceReceipt(transfer),
+    local_self_sweep_recovery: recovery,
+  });
+}
+
+function downloadJson(jobId: string, label: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  const shortId = transfer.jobId.replace(/^0x/, "").slice(0, 12);
+  const shortId = jobId.replace(/^0x/, "").slice(0, 12);
   a.href = url;
-  a.download = `neat-compliance-receipt-${shortId}.json`;
+  a.download = `neat-${label}-${shortId}.json`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return receipt;
 }

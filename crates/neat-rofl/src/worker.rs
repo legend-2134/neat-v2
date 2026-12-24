@@ -908,6 +908,8 @@ pub async fn run_rofl_dry_run_fork(opts: &RoflDryRunForkOpts) -> Result<RoflDryR
             split_legs_b64: None,
             split_seed_hex: None,
             compact_legs_b64: None,
+            solana_deposit_address: None,
+            solana_source_wallet: None,
         };
         let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;
         Ok(PendingQueueJob {
@@ -1449,6 +1451,8 @@ pub async fn run_full_arbitrum_pipeline_fork_e2e(
         split_legs_b64: None,
         split_seed_hex: None,
         compact_legs_b64: None,
+        solana_deposit_address: None,
+        solana_source_wallet: None,
     };
 
     let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id, &payload)?;

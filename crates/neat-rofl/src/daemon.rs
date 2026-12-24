@@ -28,7 +28,10 @@ use crate::queue::{
     poll_sapphire_pending_jobs, query_sapphire_job_status_rpc, PendingQueueJob,
     QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
 };
-use crate::router::query_erc20_balance;
+use crate::router::{
+    encode_emergency_refund_calldata, query_erc20_balance, ShieldParamsAbi,
+};
+use crate::solana_screen::{SolanaOriginDecision, SolanaScreeningEngine};
 use crate::worker::{
     compute_effective_dwell_unix, evaluate_ingress_shield_watcher, process_sealed_job_leg,
     sample_per_job_replica_stagger_secs, IngressWatchOutcome, RoflJobOutcome, RoflProverEngine,
@@ -145,6 +148,7 @@ struct JobRuntimeState {
     per_job_stagger_secs: Option<u64>,
     first_seen_funded_unix: Option<u64>,
     shield: Option<LiveShieldInfo>,
+    solana_origin_blocked: bool,
     current_leg_index: usize,
     pending_exit: Option<PendingExitState>,
 }
@@ -552,6 +556,7 @@ pub fn spawn_worker_loop(
     appd: RoflAppdClient,
     keys: Arc<EnclaveKeys>,
     engine: Arc<RoflProverEngine>,
+    solana_screen: Arc<SolanaScreeningEngine>,
     relayed_jobs: Arc<Mutex<Vec<PendingQueueJob>>>,
     logger: AuditLogger,
 ) -> tokio::task::JoinHandle<()> {
@@ -574,7 +579,18 @@ pub fn spawn_worker_loop(
                 let job_id_hex = pending.job_id_hex();
                 let st = states.entry(pending.job_id).or_default();
 
-                match tick_single_job(&cfg, &appd, &keys, &engine, &pending, st, &logger).await {
+                match tick_single_job(
+                    &cfg,
+                    &appd,
+                    &keys,
+                    &engine,
+                    &solana_screen,
+                    &pending,
+                    st,
+                    &logger,
+                )
+                .await
+                {
                     Ok(true) => {
                         finalized_ids.insert(pending.job_id);
                         if let Ok(mut q) = relayed_jobs.lock() {
@@ -736,11 +752,91 @@ pub async fn finalize_sapphire_job_verified(
     Err(err_code.to_string())
 }
 
+fn parse_shield_params_abi_for_refund(
+    sf: &crate::crypto::ShieldForwarderJob,
+) -> Result<([u8; 20], ShieldParamsAbi), String> {
+    let factory = parse_evm_address(&sf.factory_addr).map_err(|_| "bad_factory_addr".to_string())?;
+    let npk = neat_coprover::config::parse_bytes32(&sf.npk).map_err(|_| "bad_npk".to_string())?;
+    let b0 = neat_coprover::config::parse_bytes32(&sf.encrypted_bundle[0])
+        .map_err(|_| "bad_bundle0".to_string())?;
+    let b1 = neat_coprover::config::parse_bytes32(&sf.encrypted_bundle[1])
+        .map_err(|_| "bad_bundle1".to_string())?;
+    let b2 = neat_coprover::config::parse_bytes32(&sf.encrypted_bundle[2])
+        .map_err(|_| "bad_bundle2".to_string())?;
+    let shield_key = neat_coprover::config::parse_bytes32(&sf.shield_key)
+        .map_err(|_| "bad_shield_key".to_string())?;
+    let recovery_addr =
+        parse_evm_address(&sf.recovery_addr).map_err(|_| "bad_recovery_addr".to_string())?;
+    Ok((
+        factory,
+        ShieldParamsAbi {
+            npk,
+            encrypted_bundle: [b0, b1, b2],
+            shield_key,
+            recovery_addr,
+            refund_after: sf.refund_after,
+            max_keeper_tip_usdc: sf.max_keeper_tip_usdc,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_broadcast_emergency_refund(
+    sf: &crate::crypto::ShieldForwarderJob,
+    obs_bal: u128,
+    cid: u64,
+    read_rpc_url: &str,
+    submit_rpc_url: &str,
+    token_hex: &str,
+    fwd_addr: [u8; 20],
+    keys: &Arc<EnclaveKeys>,
+    job_id_hex: &str,
+    logger: &AuditLogger,
+) -> Result<(), String> {
+    if obs_bal == 0 {
+        return Ok(());
+    }
+    let (factory_addr, params_abi) = parse_shield_params_abi_for_refund(sf)?;
+    let refund_cd = encode_emergency_refund_calldata(&params_abi);
+    let read_rpc_tx = read_rpc_url.to_string();
+    let submit_rpc_tx = submit_rpc_url.to_string();
+    let tok_recheck = token_hex.to_string();
+    let sk = keys.ingress_submitter_signing_key()?;
+    let sender = keys.ingress_submitter_evm_address;
+    logger.log(job_id_hex, cid, "emergency_refund", "broadcast");
+    let refunded = tokio::task::spawn_blocking(move || {
+        if query_erc20_balance(&read_rpc_tx, &tok_recheck, fwd_addr)? == 0 {
+            return Ok::<bool, String>(false);
+        }
+        send_signed_eip1559_tx_split_rpc(
+            &read_rpc_tx,
+            &submit_rpc_tx,
+            cid,
+            &sk,
+            sender,
+            factory_addr,
+            refund_cd,
+            500_000,
+        )?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "refund_join_err".to_string())??;
+    if refunded {
+        logger.log(job_id_hex, cid, "emergency_refund", "confirmed");
+    } else {
+        logger.log(job_id_hex, cid, "emergency_refund", "peer_already_refunded");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn tick_single_job(
     cfg: &DaemonConfig,
     appd: &RoflAppdClient,
     keys: &Arc<EnclaveKeys>,
     engine: &Arc<RoflProverEngine>,
+    solana_screen: &Arc<SolanaScreeningEngine>,
     pending: &PendingQueueJob,
     st: &mut JobRuntimeState,
     logger: &AuditLogger,
@@ -900,6 +996,45 @@ async fn tick_single_job(
                 return Ok(false);
             }
 
+            // If this job's Solana origin was already flagged, NEVER shield into Railgun.
+            // Once `sf.refund_after` elapses, autonomously execute `emergencyRefund` back to
+            // `sf.recovery_addr` and finalize on Sapphire as `ABORTED_TO_ORIGIN`.
+            if st.solana_origin_blocked {
+                if now >= sf.refund_after {
+                    maybe_broadcast_emergency_refund(
+                        sf,
+                        obs_bal,
+                        cid,
+                        &read_rpc_url,
+                        &submit_rpc_url,
+                        &job.token,
+                        fwd_addr,
+                        keys,
+                        &job_id_hex,
+                        logger,
+                    )
+                    .await?;
+                    let claim_cd = encode_claim_and_complete_calldata(
+                        &pending.job_id,
+                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                    );
+                    finalize_sapphire_job_verified(
+                        &cfg.sapphire_rpc_url,
+                        &cfg.sapphire_job_queue,
+                        appd,
+                        &pending.job_id,
+                        cid,
+                        &claim_cd,
+                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                        "blocked_origin_refunded",
+                        logger,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+
             if obs_bal > sf.max_keeper_tip_usdc && st.first_seen_funded_unix.is_none() {
                 st.first_seen_funded_unix = Some(now);
             }
@@ -943,6 +1078,19 @@ async fn tick_single_job(
                 IngressWatchOutcome::ExpiredRefundable {
                     sapphire_claim_calldata,
                 } => {
+                    maybe_broadcast_emergency_refund(
+                        sf,
+                        obs_bal,
+                        cid,
+                        &read_rpc_url,
+                        &submit_rpc_url,
+                        &job.token,
+                        fwd_addr,
+                        keys,
+                        &job_id_hex,
+                        logger,
+                    )
+                    .await?;
                     finalize_sapphire_job_verified(
                         &cfg.sapphire_rpc_url,
                         &cfg.sapphire_job_queue,
@@ -964,6 +1112,66 @@ async fn tick_single_job(
                     expected_shielded_usdc,
                     ..
                 } => {
+                    // HARD FAIL-CLOSED COMPLIANCE GATE #1 (Option A — Double Protection):
+                    // Resolve the actual on-chain 0-hop + 1-hop Solana funder(s) of the job's
+                    // deposit address and screen against Official OFAC SDN + GoPlus Malicious
+                    // Address Security API (+ optional external KYT) BEFORE shielding into Railgun.
+                    let screen_eng = solana_screen.clone();
+                    let dep_addr = job.solana_deposit_address.clone();
+                    let src_addr = job.solana_source_wallet.clone();
+                    let screen_decision = tokio::task::spawn_blocking(move || {
+                        screen_eng.screen_deposit_origin(dep_addr.as_deref(), src_addr.as_deref())
+                    })
+                    .await
+                    .map_err(|_| "solana_screen_join_err".to_string())?;
+
+                    match screen_decision {
+                        SolanaOriginDecision::Clean => {
+                            logger.log(&job_id_hex, cid, "solana_origin_screen", "clean_pass");
+                        }
+                        SolanaOriginDecision::BlockedFlagged { reason_code } => {
+                            logger.log(&job_id_hex, cid, "solana_origin_screen", reason_code);
+                            st.solana_origin_blocked = true;
+                            if now >= sf.refund_after {
+                                maybe_broadcast_emergency_refund(
+                                    sf,
+                                    obs_bal,
+                                    cid,
+                                    &read_rpc_url,
+                                    &submit_rpc_url,
+                                    &job.token,
+                                    fwd_addr,
+                                    keys,
+                                    &job_id_hex,
+                                    logger,
+                                )
+                                .await?;
+                                let claim_cd = encode_claim_and_complete_calldata(
+                                    &pending.job_id,
+                                    QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                                );
+                                finalize_sapphire_job_verified(
+                                    &cfg.sapphire_rpc_url,
+                                    &cfg.sapphire_job_queue,
+                                    appd,
+                                    &pending.job_id,
+                                    cid,
+                                    &claim_cd,
+                                    QUEUE_STATUS_ABORTED_TO_ORIGIN,
+                                    "blocked_origin_refunded",
+                                    logger,
+                                )
+                                .await?;
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        SolanaOriginDecision::TransientUnavailable { reason_code } => {
+                            logger.log(&job_id_hex, cid, "solana_origin_screen", reason_code);
+                            return Ok(false);
+                        }
+                    }
+
                     let read_rpc_tx = read_rpc_url.clone();
                     let submit_rpc_tx = submit_rpc_url.clone();
                     let sk = keys.ingress_submitter_signing_key()?;
