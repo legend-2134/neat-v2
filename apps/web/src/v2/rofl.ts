@@ -7,14 +7,20 @@ import {
   RAILGUN_PROXY_V2,
   V2_DEFAULT_POW_DIFFICULTY_BITS,
   V2_ETH_MAX_KEEPER_TIP_USDC,
+  V2_ETH_ROUTING_THRESHOLD_USD,
+  V2_HIGH_FANOUT_ARB_THRESHOLD,
+  V2_HIGH_FANOUT_ETH_MAX_GWEI,
+  V2_HIGH_FANOUT_ETH_MIN_USD,
   V2_MAX_KEEPER_TIP_USDC,
   V2_RAILGUN_SHIELD_FEE_BPS,
   V2_RAILGUN_UNSHIELD_FEE_BPS,
+  computeDisplayedSpreadBps,
   selectV2TrancheAndChain,
   type TrancheSelection,
   type V2ChainConfig,
   type V2ChainKey,
   type V2RuntimeConfig,
+  type V2TrancheSnapMode,
 } from "./config";
 import type { V2TransferRecord } from "./compliance";
 import { encodePredictShieldForwarderCalldata, type TrackBShieldParams } from "./crypto";
@@ -84,6 +90,12 @@ export interface NearIntentsDepositStatus {
   destinationTxHash?: string;
 }
 
+export interface V2BracketOption {
+  tierUsd: number;
+  chain: V2ChainKey;
+  estDepositFormatted: string;
+}
+
 export interface V2AllInQuote {
   /** Input currency selected by user (`SOL` or `USDC`). */
   inputAsset: V2InputAsset;
@@ -102,11 +114,19 @@ export interface V2AllInQuote {
   selection: TrancheSelection;
   leg1BridgeLabel: string;
   leg1EstimatedUsdc: bigint;
+  leg1SpreadBps: number;
   leg1FeeBps: number;
+  keeperTipBps: number;
   railgunFeeBps: number;
   mayanSpreadBps: number;
+  privateBufferBps: number;
+  /** Direct protocol + bridge + keeper fees (excluding user's private 0zk change buffer). */
+  protocolFeesBps: number;
+  /** Exact visible deposit-to-received net difference in bps: `(exactDeposit - estimatedReceived) / exactDeposit`. */
   totalEstimatedFeeBps: number;
   estimatedNetSolOut: number;
+  /** One-click surrounding bucket choices (e.g., $1,000 and $2,500 when user typed 40 SOL). */
+  bracketOptions: V2BracketOption[];
   /** Ready-to-sign Solana transaction bytes if a live Wallet Connect bridge returned calldata. */
   leg1SolanaTxBytes?: Uint8Array;
 }
@@ -713,6 +733,8 @@ export async function fetchV2AllInQuote(params: {
   solLamports: bigint;
   inputAsset?: V2InputAsset;
   recipientCount?: number;
+  forcedTierUsd?: number;
+  snapMode?: V2TrancheSnapMode;
   cfg: V2RuntimeConfig;
   walletA?: string;
   predictedForwarder?: string;
@@ -723,11 +745,16 @@ export async function fetchV2AllInQuote(params: {
   const recipientCount = Math.max(1, Math.min(100, Math.floor(params.recipientCount ?? 1)));
   const inputDecimals = inputAsset === "USDC" ? 6 : 9;
   const inputFloat = Number(params.solLamports) / 10 ** inputDecimals;
-  if (!Number.isFinite(inputFloat) || inputFloat <= 0) {
+  if (
+    params.forcedTierUsd === undefined &&
+    (!Number.isFinite(inputFloat) || inputFloat <= 0)
+  ) {
     throw new Error(`Enter a positive ${inputAsset} amount.`);
   }
 
   const isExecutionQuote = Boolean(params.walletA && params.predictedForwarder);
+  const effectiveSnapMode: V2TrancheSnapMode =
+    params.snapMode ?? (isExecutionQuote ? "floor" : "nearest");
   const fromAddr = params.walletA || "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
   const toAddr = params.predictedForwarder || "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4";
   const fromTokenMint = inputAsset === "USDC" ? SOL_USDC_MINT : SOL_NATIVE_MINT;
@@ -736,6 +763,41 @@ export async function fetchV2AllInQuote(params: {
       params.cfg.chains.ethereum.exitRouterAddress,
   );
 
+  const buildBracketOptions = (
+    selection: TrancheSelection,
+    solUsdPrice: number,
+    ethGwei?: number,
+    spreadFactor = inputAsset === "USDC" ? 1.001 : 1.0035,
+  ): V2BracketOption[] => {
+    const rawTiers = [selection.lowerBracketUsd, selection.upperBracketUsd].filter(
+      (t): t is number => typeof t === "number" && t >= 25,
+    );
+    const uniqueTiers = Array.from(new Set(rawTiers)).sort((a, b) => a - b);
+    return uniqueTiers.map((tierUsd) => {
+      const forceArb =
+        recipientCount >= V2_HIGH_FANOUT_ARB_THRESHOLD &&
+        !(
+          tierUsd >= V2_HIGH_FANOUT_ETH_MIN_USD &&
+          ethGwei !== undefined &&
+          ethGwei > 0 &&
+          ethGwei <= V2_HIGH_FANOUT_ETH_MAX_GWEI
+        );
+      const chain: V2ChainKey =
+        !forceArb && ethConfigured && tierUsd >= V2_ETH_ROUTING_THRESHOLD_USD
+          ? "ethereum"
+          : "arbitrum";
+      const { targetUsdc } = computeDepositTargetUsdc(tierUsd, chain, inputAsset);
+      const targetUsd = (Number(targetUsdc) / 1e6) * spreadFactor;
+      const estDepositFormatted =
+        inputAsset === "USDC"
+          ? targetUsd.toFixed(2)
+          : solUsdPrice > 0
+            ? (targetUsd / solUsdPrice).toFixed(2)
+            : "0.00";
+      return { tierUsd, chain, estDepositFormatted };
+    });
+  };
+
   // Fast Deposit-Address Preview path via NEAR Intents 1Click calibrated `FLEX_INPUT`
   if (!isExecutionQuote) {
     try {
@@ -743,7 +805,12 @@ export async function fetchV2AllInQuote(params: {
         fetchNearIntentsSolUsdPrice(fetcher),
         fetchEthGasGwei(params.cfg.chains.ethereum.rpcUrls),
       ]);
-      const approxInputUsd = inputAsset === "USDC" ? inputFloat : inputFloat * solUsdPrice;
+      const approxInputUsd =
+        params.forcedTierUsd !== undefined
+          ? params.forcedTierUsd * 1.03
+          : inputAsset === "USDC"
+            ? inputFloat
+            : inputFloat * solUsdPrice;
       const selection = selectV2TrancheAndChain(
         approxInputUsd,
         ethGwei,
@@ -751,6 +818,8 @@ export async function fetchV2AllInQuote(params: {
         undefined,
         (tier, chain) => computeDepositTargetUsdc(tier, chain, inputAsset).targetUsdc,
         recipientCount,
+        effectiveSnapMode,
+        params.forcedTierUsd,
       );
       if (!selection.ok) {
         throw new Error(selection.message);
@@ -773,27 +842,31 @@ export async function fetchV2AllInQuote(params: {
       });
       const railgunFeeBps = V2_RAILGUN_SHIELD_FEE_BPS + V2_RAILGUN_UNSHIELD_FEE_BPS;
       const mayanSpreadBps = selection.chain === "ethereum" ? 15 : 20;
+      const depositFloat = Number(niQuote.amountInFormatted) || 0;
+      const depositUsd =
+        niQuote.amountInUsd > 0
+          ? niQuote.amountInUsd
+          : inputAsset === "USDC"
+            ? depositFloat
+            : depositFloat * solUsdPrice;
       const leg1SpreadBps =
-        niQuote.amountInUsd > 0 && niQuote.amountOutUsdc > 0n
+        depositUsd > 0 && niQuote.amountOutUsdc > 0n
           ? Math.max(
               0,
               Math.round(
-                ((niQuote.amountInUsd - Number(niQuote.amountOutUsdc) / 1e6) /
-                  niQuote.amountInUsd) *
-                  10_000,
+                ((depositUsd - Number(niQuote.amountOutUsdc) / 1e6) / depositUsd) * 10_000,
               ),
             )
           : inputAsset === "USDC"
             ? 5
             : 30;
       const leg1FeeBps = 0; // Zero Neat app fee on deposit-address mode
-      const totalEstimatedFeeBps = leg1SpreadBps + railgunFeeBps + mayanSpreadBps;
       const netTrancheUsdAfterMayan = selection.trancheUsd * (1 - mayanSpreadBps / 10_000);
       const estimatedNetSolOut = solUsdPrice > 0 ? netTrancheUsdAfterMayan / solUsdPrice : 0;
       const calibratedSolLamports =
         inputAsset === "SOL"
           ? niQuote.amountInBaseUnits
-          : BigInt(Math.max(1, Math.ceil((niQuote.amountInUsd / solUsdPrice) * 1e9)));
+          : BigInt(Math.max(1, Math.ceil((depositUsd / solUsdPrice) * 1e9)));
       const effectiveTip =
         selection.keeperTipUsdc < niQuote.amountOutUsdc / 20n
           ? selection.keeperTipUsdc
@@ -805,6 +878,24 @@ export async function fetchV2AllInQuote(params: {
           ? postShield - selection.tierSizing.grossUnshieldUsdc
           : 0n;
 
+      const keeperTipBps =
+        depositUsd > 0 ? Math.round(((Number(effectiveTip) / 1e6) / depositUsd) * 10_000) : 0;
+      const privateBufferBps =
+        depositUsd > 0 ? Math.round(((Number(estChange) / 1e6) / depositUsd) * 10_000) : 0;
+      const protocolFeesBps = leg1SpreadBps + leg1FeeBps + keeperTipBps + railgunFeeBps + mayanSpreadBps;
+      // Headline % matches visible `(exactDeposit - estimatedReceived) / exactDeposit` to 2 decimal places!
+      const totalEstimatedFeeBps =
+        inputAsset === "SOL"
+          ? computeDisplayedSpreadBps(depositFloat, estimatedNetSolOut)
+          : computeDisplayedSpreadBps(depositFloat, estimatedNetSolOut * solUsdPrice);
+
+      const liveSpreadFactor =
+        niQuote.amountOutUsdc > 0n && depositUsd > 0
+          ? Math.max(1.0, depositUsd / (Number(niQuote.amountOutUsdc) / 1e6))
+          : inputAsset === "USDC"
+            ? 1.001
+            : 1.0035;
+
       return {
         inputAsset,
         solLamports: params.solLamports,
@@ -813,7 +904,7 @@ export async function fetchV2AllInQuote(params: {
         depositAmountBaseUnits: niQuote.amountInBaseUnits,
         depositTimeEstimateSecs: niQuote.timeEstimateSecs,
         solUsdPrice,
-        inputUsd: niQuote.amountInUsd || approxInputUsd,
+        inputUsd: depositUsd || approxInputUsd,
         selection: {
           ...selection,
           recommendedLeg1Usdc: targetUsdc,
@@ -821,11 +912,16 @@ export async function fetchV2AllInQuote(params: {
         },
         leg1BridgeLabel: `NEAR Intents 1Click (~${(leg1SpreadBps / 100).toFixed(2)}% spread · ${params.cfg.chains[selection.chain].label})`,
         leg1EstimatedUsdc: niQuote.amountOutUsdc,
+        leg1SpreadBps,
         leg1FeeBps,
+        keeperTipBps,
         railgunFeeBps,
         mayanSpreadBps,
+        privateBufferBps,
+        protocolFeesBps,
         totalEstimatedFeeBps,
         estimatedNetSolOut,
+        bracketOptions: buildBracketOptions(selection, solUsdPrice, ethGwei, liveSpreadFactor),
       };
     } catch (e) {
       // If the user's amount is below minimum tier ($25), surface that validation message immediately
@@ -970,6 +1066,8 @@ export async function fetchV2AllInQuote(params: {
     undefined,
     undefined,
     recipientCount,
+    effectiveSnapMode,
+    params.forcedTierUsd,
   );
   if (!selection.ok) {
     throw new Error(selection.message);
@@ -1006,12 +1104,35 @@ export async function fetchV2AllInQuote(params: {
   const railgunFeeBps = V2_RAILGUN_SHIELD_FEE_BPS + V2_RAILGUN_UNSHIELD_FEE_BPS; // 50 bps
   const mayanSpreadBps = selection.chain === "ethereum" ? 15 : 20; // ~0.15%-0.20% SWIFT V2 USDC->SOL spread
   const leg1FeeBps = params.cfg.leg1AppFeeBps;
-  const totalEstimatedFeeBps = leg1FeeBps + railgunFeeBps + mayanSpreadBps;
   const netTrancheUsdAfterMayan = selection.trancheUsd * (1 - mayanSpreadBps / 10_000);
   const estimatedNetSolOut = solUsdPrice > 0 ? netTrancheUsdAfterMayan / solUsdPrice : 0;
   const depositAmountFormatted = (
     Number(calibratedBaseUnits) / 10 ** inputDecimals
   ).toFixed(inputAsset === "USDC" ? 2 : 4);
+  const depositFloat = Number(depositAmountFormatted) || 0;
+  const depositUsd =
+    best.inputUsd > 0
+      ? best.inputUsd
+      : inputAsset === "USDC"
+        ? depositFloat
+        : depositFloat * solUsdPrice;
+  const leg1SpreadBps =
+    depositUsd > 0 && best.usdcOut > 0n
+      ? Math.max(0, Math.round(((depositUsd - Number(best.usdcOut) / 1e6) / depositUsd) * 10_000))
+      : leg1FeeBps;
+  const keeperTipBps =
+    depositUsd > 0
+      ? Math.round(((Number(selection.keeperTipUsdc) / 1e6) / depositUsd) * 10_000)
+      : 0;
+  const privateBufferBps =
+    depositUsd > 0
+      ? Math.round(((Number(selection.estimatedChangeUsdc) / 1e6) / depositUsd) * 10_000)
+      : 0;
+  const protocolFeesBps = leg1SpreadBps + keeperTipBps + railgunFeeBps + mayanSpreadBps;
+  const totalEstimatedFeeBps =
+    inputAsset === "SOL"
+      ? computeDisplayedSpreadBps(depositFloat, estimatedNetSolOut)
+      : computeDisplayedSpreadBps(depositFloat, estimatedNetSolOut * solUsdPrice);
 
   return {
     inputAsset,
@@ -1021,15 +1142,24 @@ export async function fetchV2AllInQuote(params: {
     depositAmountBaseUnits: calibratedBaseUnits,
     depositTimeEstimateSecs: 25,
     solUsdPrice,
-    inputUsd: best.inputUsd,
+    inputUsd: depositUsd,
     selection,
     leg1BridgeLabel: best.bridgeLabel,
     leg1EstimatedUsdc: best.usdcOut,
+    leg1SpreadBps,
     leg1FeeBps,
+    keeperTipBps,
     railgunFeeBps,
     mayanSpreadBps,
+    privateBufferBps,
+    protocolFeesBps,
     totalEstimatedFeeBps,
     estimatedNetSolOut,
+    bracketOptions: buildBracketOptions(
+      selection,
+      solUsdPrice,
+      ethGwei.status === "fulfilled" ? ethGwei.value : undefined,
+    ),
     leg1SolanaTxBytes: best.txBytes,
   };
 }

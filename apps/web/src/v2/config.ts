@@ -312,6 +312,8 @@ export function getV2Config(): V2RuntimeConfig {
   };
 }
 
+export type V2TrancheSnapMode = "floor" | "nearest";
+
 export interface TrancheSelection {
   ok: true;
   trancheUsd: V2TrancheTierUsd;
@@ -326,6 +328,31 @@ export interface TrancheSelection {
   recommendedLeg1Usdc: bigint;
   /** Estimated private 0zk change UTXO left in user's deterministic keyset (USDC 6 dec). */
   estimatedChangeUsdc: bigint;
+  /** Nearest lower standardized tier bracket for one-click switching (when off-bucket). */
+  lowerBracketUsd?: number;
+  /** Nearest upper standardized tier bracket for one-click switching (when off-bucket). */
+  upperBracketUsd?: number;
+}
+
+/**
+ * Exact visible net difference in basis points between the displayed exact deposit and
+ * estimated received amount: `round(((exactDeposit - estimatedReceived) / exactDeposit) * 10000)`.
+ * Ensures the headline `%` pill matches a manual calculator check to 2 decimal places.
+ */
+export function computeDisplayedSpreadBps(
+  exactDeposit: number,
+  estimatedReceived: number,
+): number {
+  if (
+    !Number.isFinite(exactDeposit) ||
+    exactDeposit <= 0 ||
+    !Number.isFinite(estimatedReceived) ||
+    estimatedReceived < 0
+  ) {
+    return 0;
+  }
+  const diff = exactDeposit - estimatedReceived;
+  return Math.max(0, Math.round((diff / exactDeposit) * 10_000));
 }
 
 export interface TrancheSelectionError {
@@ -356,6 +383,8 @@ export function selectV2TrancheAndChain(
   ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
   customTargetUsdcFn?: (tier: number, chain: V2ChainKey) => bigint,
   recipientCount = 1,
+  snapMode: V2TrancheSnapMode = "floor",
+  forcedTierUsd?: number,
 ): TrancheSelection | TrancheSelectionError {
   if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
     return { ok: false, code: "invalid_amount", message: "Enter a positive SOL amount." };
@@ -377,6 +406,11 @@ export function selectV2TrancheAndChain(
       ethL1GasGwei <= V2_HIGH_FANOUT_ETH_MAX_GWEI
     );
 
+  const chainForTier = (tier: number): V2ChainKey =>
+    !forceArbitrumForFanout && ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
+      ? "ethereum"
+      : "arbitrum";
+
   const requiredUsdFor = (tier: number, candidateChain: V2ChainKey): number => {
     if (customTargetUsdcFn) {
       return Number(customTargetUsdcFn(tier, candidateChain)) / 1e6;
@@ -386,42 +420,86 @@ export function selectV2TrancheAndChain(
     return (Number(sizing.standardizedLeg1TargetUsdc) / 1e6) * 1.005;
   };
 
+  // Explicit bucket selection (e.g., user clicked a tier pill or bracket chip)
   let picked = 0;
   let pickedChain: V2ChainKey = "arbitrum";
-  for (const tier of V2_TRANCHE_TIERS_USD) {
-    const candidateChain: V2ChainKey =
-      !forceArbitrumForFanout && ethContractsConfigured && tier >= V2_ETH_ROUTING_THRESHOLD_USD
-        ? "ethereum"
-        : "arbitrum";
-    if (usdEstimate >= requiredUsdFor(tier, candidateChain)) {
-      picked = tier;
-      pickedChain = candidateChain;
-    }
-  }
+  let lowerBracketUsd: number | undefined;
+  let upperBracketUsd: number | undefined;
 
-  // Uncapped whale support: above $1M, snap cleanly to the largest fitting $250,000 rounded bucket
-  const whaleChain: V2ChainKey =
-    !forceArbitrumForFanout && ethContractsConfigured ? "ethereum" : "arbitrum";
-  const stepUsd = 250_000;
-  if (usdEstimate >= 1_250_000) {
-    let candidate = Math.floor(usdEstimate / stepUsd) * stepUsd;
-    while (candidate > 1_000_000) {
-      if (usdEstimate >= requiredUsdFor(candidate, whaleChain)) {
-        picked = candidate;
-        pickedChain = whaleChain;
-        break;
+  if (forcedTierUsd !== undefined && Number.isFinite(forcedTierUsd) && forcedTierUsd >= V2_MIN_TRANCHE_USD) {
+    const cleanForced = Math.round(forcedTierUsd);
+    if (cleanForced > V2_MAX_BETA_TRANCHE_USD) {
+      return {
+        ok: false,
+        code: "above_beta_cap",
+        message: `Amount exceeds maximum single-transaction protocol limit.`,
+      };
+    }
+    picked = cleanForced;
+    pickedChain = chainForTier(cleanForced);
+  } else {
+    // Build ordered candidate tiers covering usdEstimate (including $250k whale buckets > $1M)
+    const candidates: number[] = [...V2_TRANCHE_TIERS_USD];
+    const stepUsd = 250_000;
+    if (usdEstimate >= 1_000_000) {
+      const floorWhale = Math.max(1_250_000, Math.floor(usdEstimate / stepUsd) * stepUsd);
+      for (const w of [floorWhale - stepUsd, floorWhale, floorWhale + stepUsd]) {
+        if (w > 1_000_000 && w <= V2_MAX_BETA_TRANCHE_USD && !candidates.includes(w)) {
+          candidates.push(w);
+        }
       }
-      candidate -= stepUsd;
+      candidates.sort((a, b) => a - b);
     }
-  }
 
-  if (picked === 0) {
-    const minTarget = requiredUsdFor(25, "arbitrum");
-    return {
-      ok: false,
-      code: "below_min",
-      message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget)} minimum).`,
-    };
+    let lowerIdx = -1;
+    for (let i = 0; i < candidates.length; i++) {
+      const t = candidates[i];
+      if (usdEstimate >= requiredUsdFor(t, chainForTier(t))) {
+        lowerIdx = i;
+      }
+    }
+
+    const lowerTier = lowerIdx >= 0 ? candidates[lowerIdx] : undefined;
+    const upperTier = lowerIdx + 1 < candidates.length ? candidates[lowerIdx + 1] : undefined;
+    lowerBracketUsd = lowerTier;
+    upperBracketUsd = upperTier;
+
+    if (snapMode === "nearest") {
+      const minTarget = requiredUsdFor(V2_MIN_TRANCHE_USD, "arbitrum");
+      if (usdEstimate < 15) {
+        return {
+          ok: false,
+          code: "below_min",
+          message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget)} minimum).`,
+        };
+      }
+      if (lowerTier === undefined) {
+        picked = V2_MIN_TRANCHE_USD;
+        lowerBracketUsd = V2_MIN_TRANCHE_USD;
+        upperBracketUsd = 50;
+      } else if (upperTier === undefined) {
+        picked = lowerTier;
+      } else {
+        const reqLower = requiredUsdFor(lowerTier, chainForTier(lowerTier));
+        const reqUpper = requiredUsdFor(upperTier, chainForTier(upperTier));
+        picked =
+          Math.abs(usdEstimate - reqUpper) < Math.abs(usdEstimate - reqLower)
+            ? upperTier
+            : lowerTier;
+      }
+      pickedChain = chainForTier(picked);
+    } else {
+      if (lowerTier === undefined) {
+        const minTarget = requiredUsdFor(V2_MIN_TRANCHE_USD, "arbitrum");
+        return {
+          ok: false,
+          code: "below_min",
+          message: `Minimum 1-Click private tranche is $${V2_MIN_TRANCHE_USD} USDC (~$${Math.ceil(minTarget)} minimum).`,
+        };
+      }
+      picked = lowerTier;
+      pickedChain = chainForTier(picked);
+    }
   }
 
   const chain: V2ChainKey = pickedChain;
@@ -455,6 +533,8 @@ export function selectV2TrancheAndChain(
     tierSizing,
     recommendedLeg1Usdc,
     estimatedChangeUsdc,
+    lowerBracketUsd,
+    upperBracketUsd,
   };
 }
 

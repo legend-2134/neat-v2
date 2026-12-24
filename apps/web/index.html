@@ -94,9 +94,17 @@
                 <button type="button" data-tier-usd="25">$25</button>
                 <button type="button" data-tier-usd="50">$50</button>
                 <button type="button" data-tier-usd="100">$100</button>
+                <button type="button" data-tier-usd="250">$250</button>
                 <button type="button" data-tier-usd="500">$500</button>
                 <button type="button" data-tier-usd="1000">$1k</button>
+                <button type="button" data-tier-usd="2500">$2.5k</button>
                 <button type="button" data-tier-usd="5000">$5k</button>
+                <button type="button" data-tier-usd="10000">$10k</button>
+                <button type="button" data-tier-usd="25000">$25k</button>
+              </div>
+              <div id="v2-snap-callout" class="v2-snap-callout" hidden>
+                <p id="v2-snap-text" class="small"></p>
+                <div id="v2-snap-brackets" class="v2-snap-brackets"></div>
               </div>
               <div class="row v2-tranche-row">
                 <span id="v2-tranche-pill" class="v2-inline-meta">Estimating…</span>
@@ -174,12 +182,20 @@
             </div>
             <div class="preview v2-preview">
               <div class="row v2-quote-hero">
-                <div class="v2-quote-out">
-                  <span class="v2-quote-kicker">Estimated received</span>
-                  <strong id="v2-quote-receive">—</strong>
+                <div class="v2-quote-pair">
+                  <div class="v2-quote-col">
+                    <span class="v2-quote-kicker">Send exactly</span>
+                    <strong id="v2-quote-deposit">—</strong>
+                  </div>
+                  <span class="v2-quote-arrow" aria-hidden="true">→</span>
+                  <div class="v2-quote-col">
+                    <span class="v2-quote-kicker">Receive (est.)</span>
+                    <strong id="v2-quote-receive">—</strong>
+                  </div>
                 </div>
                 <span id="v2-quote-fee-pill" class="badge">Estimating…</span>
               </div>
+              <p id="v2-mismatch-warn" class="v2-mismatch-warn" hidden></p>
               <p id="v2-fee-summary" class="small">Fetching live Native USDC quote…</p>
               <details id="v2-details-drawer">
                 <summary>Fee breakdown, attestation &amp; recovery</summary>

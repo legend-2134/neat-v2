@@ -13,6 +13,7 @@ import {
   V2_TRANCHE_TIERS_USD,
   ZERO_MAYAN_REFERRER,
   allocateRandomizedSplitUsdc,
+  computeDisplayedSpreadBps,
   computeDynamicEthKeeperTipUsdc,
   getV2Config,
   parseRoflRelayUrls,
@@ -62,6 +63,7 @@ import {
   computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsDepositQuote,
+  fetchV2AllInQuote,
   pollNearIntentsDepositStatus,
   submitSealedJobToRoflRelay,
 } from "../v2/rofl";
@@ -926,6 +928,152 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(fanoutWhaleHighGas.ok).toBe(true);
     if (fanoutWhaleHighGas.ok) {
       expect(fanoutWhaleHighGas.chain).toBe("arbitrum");
+    }
+  });
+
+  it("snaps 40 SOL (~$2,377) to nearest $2,500 bucket with $1,000/$2,500 brackets, aligns % badge with exact deposit->received math, and matches policy.rs bounds", async () => {
+    // 1. 40 SOL (~$2,377 at $59.425/SOL) snaps to nearest $2,500 bucket (NOT silently floored to $1,000!)
+    const sel40Sol = selectV2TrancheAndChain(
+      2377,
+      0.1,
+      true,
+      undefined,
+      (tier, chain) => computeDepositTargetUsdc(tier, chain, "SOL").targetUsdc,
+      1,
+      "nearest",
+    );
+    expect(sel40Sol.ok).toBe(true);
+    if (!sel40Sol.ok) throw new Error("expected ok selection");
+    expect(sel40Sol.trancheUsd).toBe(2500);
+    expect(sel40Sol.chain).toBe("ethereum");
+    expect(sel40Sol.lowerBracketUsd).toBe(1000);
+    expect(sel40Sol.upperBracketUsd).toBe(2500);
+
+    // Closer to $1,000 ($1,200) still snaps to $1,000 with both brackets exposed
+    const sel1200 = selectV2TrancheAndChain(
+      1200,
+      0.1,
+      true,
+      undefined,
+      (tier, chain) => computeDepositTargetUsdc(tier, chain, "SOL").targetUsdc,
+      1,
+      "nearest",
+    );
+    expect(sel1200.ok).toBe(true);
+    if (sel1200.ok) {
+      expect(sel1200.trancheUsd).toBe(1000);
+      expect(sel1200.lowerBracketUsd).toBe(1000);
+      expect(sel1200.upperBracketUsd).toBe(2500);
+    }
+
+    // 2. Direct math helper check matching user's 17.0321 -> 16.7421 SOL example (= 1.70%)
+    expect(computeDisplayedSpreadBps(17.0321, 16.7421)).toBe(170);
+
+    // 3. Full fetchV2AllInQuote end-to-end check on 40 SOL & USDC:
+    //    - 40 SOL snaps to $2,500 with both $1,000 and $2,500 bracketOptions
+    //    - Headline totalEstimatedFeeBps matches (deposit - received) / deposit within ±5 bps (±0.05%)
+    const solUsd = 59.425;
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/v0/tokens")) {
+        return new Response(
+          JSON.stringify([{ assetId: NEAR_INTENTS_ASSET_IDS.sol, price: solUsd }]),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/v0/quote")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          originAsset: string;
+          amount: string;
+        };
+        const amtIn = BigInt(body.amount);
+        if (body.originAsset === NEAR_INTENTS_ASSET_IDS.sol) {
+          const inSol = Number(amtIn) / 1e9;
+          const inUsd = inSol * solUsd;
+          const outUsdc = BigInt(Math.floor(inUsd * 0.9968 * 1e6)); // 0.32% bridge spread
+          return new Response(
+            JSON.stringify({
+              quote: {
+                amountIn: amtIn.toString(),
+                amountInFormatted: inSol.toFixed(6),
+                amountInUsd: inUsd.toFixed(4),
+                amountOut: outUsdc.toString(),
+                amountOutFormatted: (Number(outUsdc) / 1e6).toFixed(6),
+                minAmountOut: ((outUsdc * 9950n) / 10000n).toString(),
+                timeEstimate: 20,
+              },
+            }),
+            { status: 200 },
+          );
+        } else {
+          const inUsdc = Number(amtIn) / 1e6;
+          const outUsdc = BigInt(Math.floor(inUsdc * 0.9995 * 1e6)); // 0.05% USDC spread
+          return new Response(
+            JSON.stringify({
+              quote: {
+                amountIn: amtIn.toString(),
+                amountInFormatted: inUsdc.toFixed(2),
+                amountInUsd: inUsdc.toFixed(4),
+                amountOut: outUsdc.toString(),
+                amountOutFormatted: (Number(outUsdc) / 1e6).toFixed(6),
+                minAmountOut: ((outUsdc * 9985n) / 10000n).toString(),
+                timeEstimate: 18,
+              },
+            }),
+            { status: 200 },
+          );
+        }
+      }
+      // Ethereum RPC eth_gasPrice fallback
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x5f5e100" }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    const cfg = getV2Config();
+    const q40 = await fetchV2AllInQuote({
+      solLamports: 40_000_000_000n,
+      inputAsset: "SOL",
+      cfg,
+      fetchImpl: mockFetch,
+    });
+    expect(q40.selection.trancheUsd).toBe(2500);
+    expect(q40.bracketOptions.map((b) => b.tierUsd)).toEqual([1000, 2500]);
+    const depositSol = Number(q40.depositAmountFormatted);
+    const manualSolDiffBps = ((depositSol - q40.estimatedNetSolOut) / depositSol) * 10_000;
+    expect(Math.abs(q40.totalEstimatedFeeBps - manualSolDiffBps)).toBeLessThanOrEqual(5);
+    expect(q40.privateBufferBps).toBeGreaterThan(0);
+
+    const qUsdc = await fetchV2AllInQuote({
+      solLamports: 1_000_000_000n,
+      inputAsset: "USDC",
+      forcedTierUsd: 1000,
+      cfg,
+      fetchImpl: mockFetch,
+    });
+    expect(qUsdc.selection.trancheUsd).toBe(1000);
+    const depositUsdc = Number(qUsdc.depositAmountFormatted);
+    const receivedUsd = qUsdc.estimatedNetSolOut * qUsdc.solUsdPrice;
+    const manualUsdcDiffBps = ((depositUsdc - receivedUsd) / depositUsdc) * 10_000;
+    expect(Math.abs(qUsdc.totalEstimatedFeeBps - manualUsdcDiffBps)).toBeLessThanOrEqual(5);
+
+    // 4. Verify every visible bucket pill in index.html exists in crates/neat-rofl/src/policy.rs
+    //    and satisfies enclave MAX_SHIELD_KEEPER_TIP_USDC <= $5.00 and RailgunSolvency
+    const indexHtml = readFileSync(resolve(REPO_ROOT, "apps/web/index.html"), "utf8");
+    const policyRs = readFileSync(resolve(REPO_ROOT, "crates/neat-rofl/src/policy.rs"), "utf8");
+    const pillMatches = Array.from(indexHtml.matchAll(/data-tier-usd="(\d+)"/g)).map((m) =>
+      Number(m[1]),
+    );
+    expect(pillMatches).toEqual([25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000]);
+    for (const tier of pillMatches) {
+      expect(V2_TRANCHE_TIERS_USD).toContain(tier);
+      const chain = tier >= 500 ? "ethereum" : "arbitrum";
+      const sizing = V2_STANDARDIZED_TIERS[chain][tier];
+      expect(sizing.keeperTipUsdc <= 5_000_000n).toBe(true);
+      expect(sizing.expectedPostShieldUsdc >= sizing.grossUnshieldUsdc).toBe(true);
+      // Confirm tier also appears in Rust STANDARDIZED_TRANCHE_TIERS_USD
+      const rustFormatted = tier >= 1000 ? tier.toString().replace(/\B(?=(\d{3})+(?!\d))/g, "_") : String(tier);
+      expect(policyRs).toContain(rustFormatted);
     }
   });
 });
