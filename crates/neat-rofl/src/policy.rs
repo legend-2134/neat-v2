@@ -17,6 +17,112 @@ pub const MAX_SHIELD_KEEPER_TIP_USDC: u128 = 5_000_000;
 /// Minimum 24-hour escape hatch delay (`refund_after >= created_at_unix + 86400`).
 pub const MIN_SHIELD_REFUND_DELAY_SECS: u64 = 86_400;
 
+/// Neat v2.4.0 "True Any-Amount" sensible minimums & auto-stagger `1 -> 1` thresholds (6-dec USDC).
+pub const MIN_ANY_AMOUNT_ARB_USDC: u128 = 10_000_000; // $10.00 on Arbitrum One
+pub const MIN_ANY_AMOUNT_ETH_USDC: u128 = 50_000_000; // $50.00 on Ethereum Mainnet
+pub const MIN_SPLIT_LEG_ARB_USDC: u128 = 5_000_000; // $5.00 per-leg floor on Arbitrum One
+pub const MIN_SPLIT_LEG_ETH_USDC: u128 = 15_000_000; // $15.00 per-leg floor on Ethereum Mainnet
+pub const AUTO_STAGGER_1TO1_ARB_MIN_USDC: u128 = 20_000_000; // $20.00 Arbitrum auto-stagger threshold
+pub const AUTO_STAGGER_1TO1_ETH_MIN_USDC: u128 = 50_000_000; // $50.00 Ethereum auto-stagger threshold
+pub const AUTO_STAGGER_1TO1_MAX_LEGS: usize = 3;
+
+pub fn min_any_amount_usdc_for_chain(chain_id: u64) -> u128 {
+    if chain_id == neat_coprover::config::CHAIN_ID_ETHEREUM {
+        MIN_ANY_AMOUNT_ETH_USDC
+    } else {
+        MIN_ANY_AMOUNT_ARB_USDC
+    }
+}
+
+pub fn min_split_leg_usdc_for_chain(chain_id: u64) -> u128 {
+    if chain_id == neat_coprover::config::CHAIN_ID_ETHEREUM {
+        MIN_SPLIT_LEG_ETH_USDC
+    } else {
+        MIN_SPLIT_LEG_ARB_USDC
+    }
+}
+
+pub fn auto_stagger_threshold_usdc_for_chain(chain_id: u64) -> u128 {
+    if chain_id == neat_coprover::config::CHAIN_ID_ETHEREUM {
+        AUTO_STAGGER_1TO1_ETH_MIN_USDC
+    } else {
+        AUTO_STAGGER_1TO1_ARB_MIN_USDC
+    }
+}
+
+/// Normalize arbitrary positive weights into basis points summing to exactly `10_000`
+/// (giving any integer rounding remainder to the final leg), enforcing `min_bps_per_leg`
+/// when feasible.
+pub fn normalize_weights_to_bps(weights: &[u128], min_bps_per_leg: u16) -> Result<Vec<u16>, &'static str> {
+    let n = weights.len();
+    if n == 0 || n > crate::crypto::MAX_SPLIT_LEGS {
+        return Err("invalid_bps_leg_count");
+    }
+    let total_w: u128 = weights
+        .iter()
+        .try_fold(0u128, |acc, &w| acc.checked_add(w))
+        .ok_or("bps_weight_overflow")?;
+    if total_w == 0 {
+        return Err("zero_bps_weights");
+    }
+
+    let eff_min = if (min_bps_per_leg as usize) * n <= 10_000 {
+        min_bps_per_leg as u128
+    } else {
+        0u128
+    };
+    let distributable = 10_000u128 - eff_min * (n as u128);
+    let mut out = Vec::with_capacity(n);
+    let mut used = 0u128;
+    for (i, &w) in weights.iter().enumerate() {
+        if i + 1 == n {
+            let rem = 10_000u128
+                .checked_sub(used)
+                .ok_or("bps_remainder_underflow")?;
+            out.push(rem as u16);
+        } else {
+            let share = eff_min + (distributable * w) / total_w;
+            used += share;
+            out.push(share as u16);
+        }
+    }
+    Ok(out)
+}
+
+/// Partition an actual on-chain shielded note (`actual_shielded_usdc`) proportionally across `bps`
+/// (`sum(bps) == 10_000`), assigning any integer rounding remainder to the final leg so
+/// `sum(gross_legs) == actual_shielded_usdc` with zero stranded `0zk` dust (Lean Theorem 19).
+pub fn allocate_proportional_gross_by_bps(
+    actual_shielded_usdc: u128,
+    bps: &[u16],
+) -> Result<Vec<u128>, &'static str> {
+    if bps.is_empty() || bps.len() > crate::crypto::MAX_SPLIT_LEGS {
+        return Err("invalid_bps_leg_count");
+    }
+    let bps_sum: u32 = bps.iter().map(|&b| b as u32).sum();
+    if bps_sum != 10_000 {
+        return Err("bps_sum_not_10000");
+    }
+    if actual_shielded_usdc == 0 {
+        return Err("zero_shielded_note");
+    }
+
+    let n = bps.len();
+    let mut out = Vec::with_capacity(n);
+    let mut remaining = actual_shielded_usdc;
+    for (i, &b) in bps.iter().enumerate() {
+        if i + 1 == n {
+            out.push(remaining);
+        } else {
+            let g = (actual_shielded_usdc * (b as u128)) / 10_000u128;
+            let clamped = g.min(remaining);
+            remaining -= clamped;
+            out.push(clamped);
+        }
+    }
+    Ok(out)
+}
+
 /// Standardized per-tier pre-shield buffer (`1.25%` = `125 bps`) over tranche + Railgun fees + fixed keeper tip,
 /// rounded up to clean `$0.25` increments so every concurrent user in a tier lands inside the same tight
 /// post-shield anonymity band instead of leaking arbitrary Leg 1 SOL inputs.
@@ -122,12 +228,21 @@ pub fn validate_enclave_job_policy(
         return Err("non_native_usdc_rejected");
     }
 
-    // Beta tranche cap
+    // Beta tranche cap + v2.4.0 any-amount sensible chain floor (when split_seed_hex is enabled)
     if job.tranche_usdc == 0 {
         return Err("zero_tranche_rejected");
     }
     if job.tranche_usdc > policy.max_tranche_usdc {
         return Err("tranche_exceeds_beta_cap");
+    }
+    if let Some(ref seed_hex) = job.split_seed_hex {
+        let seed = parse_bytes32(seed_hex).map_err(|_| "invalid_split_seed")?;
+        if seed == [0u8; 32] {
+            return Err("invalid_split_seed");
+        }
+        if job.track_b_exit.is_none() {
+            return Err("split_legs_require_track_b_exit");
+        }
     }
 
     // Minimum 1-hour PPOI dwell enforced relative to created_at_unix

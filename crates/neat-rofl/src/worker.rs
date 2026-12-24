@@ -119,9 +119,21 @@ pub fn evaluate_ingress_shield_watcher(
                 code.to_string()
             })?;
 
-    // Check minimum post-tip, post-25bps-shieldFee value required to cover total gross unshield across all legs
+    // Check minimum post-tip, post-25bps-shieldFee value required to shield.
+    // - Neat v2.4.0 proportional any-amount jobs (`split_seed_hex.is_some()`): accept ANY deposit
+    //   above chain minimum ($10 Arb / $50 Eth) and per-leg floor ($5 Arb / $15 Eth) so small
+    //   SOL/USD price moves between quoting and Leg 1 delivery NEVER fail or trap funds.
+    // - Legacy fixed-tranche jobs: enforce `post_shield >= total_gross_unshield` strictly.
     let all_legs = job.resolve_exit_legs().map_err(|code| code.to_string())?;
-    let gross_unshield_needed = compute_total_gross_for_legs(&all_legs, live_unshield_fee_bps)?;
+    let min_post_shield_needed = if job.split_seed_hex.is_some() {
+        let chain_min = crate::policy::min_any_amount_usdc_for_chain(job.chain_id);
+        let min_leg_net = crate::policy::min_split_leg_usdc_for_chain(job.chain_id);
+        let fee_bps = live_unshield_fee_bps as u128;
+        let min_leg_gross = (min_leg_net * 10_000u128).div_ceil(10_000u128 - fee_bps);
+        chain_min.max(min_leg_gross.saturating_mul(all_legs.len() as u128))
+    } else {
+        compute_total_gross_for_legs(&all_legs, live_unshield_fee_bps)?
+    };
 
     let has_sufficient_deposit = if observed_usdc_balance > sf.max_keeper_tip_usdc {
         let cap_tip = observed_usdc_balance / 20;
@@ -129,7 +141,7 @@ pub fn evaluate_ingress_shield_watcher(
         let pre_shield = observed_usdc_balance.saturating_sub(tip);
         let shield_fee = (pre_shield * live_shield_fee_bps as u128) / 10_000u128;
         let post_shield = pre_shield.saturating_sub(shield_fee);
-        post_shield >= gross_unshield_needed
+        post_shield >= min_post_shield_needed
     } else {
         false
     };
@@ -226,6 +238,8 @@ pub enum RoflJobOutcome {
 pub struct RoflProvedJob {
     pub exit_mode: ExitMode,
     pub sapphire_final_status: u8,
+    pub resolved_leg: crate::crypto::ResolvedExitLeg,
+    pub total_legs: usize,
     pub task: Prepared01x02Task,
     pub proof: Groth16ProofJson,
     pub witness_ms: f64,
@@ -322,22 +336,9 @@ pub fn process_sealed_job_leg(
         logger.log(&job_id_hex, job.chain_id, "policy", code);
         code.to_string()
     })?;
-    let all_legs = job.resolve_exit_legs().map_err(|code| code.to_string())?;
-    let leg = all_legs
-        .get(leg_index)
-        .ok_or_else(|| "invalid_leg_index".to_string())?;
     logger.log(&job_id_hex, chain.chain_id(), "policy", "ok");
 
-    // 3. Enforce staggered per-leg dwell (anchored strictly to `max(leg.not_before, pending.not_before)`)
-    //    + deterministic multi-replica stagger (`replica_index * 15s`).
-    let anchored_dwell = leg.not_before.max(pending.not_before);
-    let effective_due = anchored_dwell.saturating_add(replica_stagger_secs(replica_index));
-    if now_unix < effective_due {
-        logger.log(&job_id_hex, chain.chain_id(), "dwell", "waiting");
-        return Ok(RoflJobOutcome::NotDueYet);
-    }
-
-    // 4. Parse note secrets locally in TDX RAM
+    // 3. Parse note secrets locally in TDX RAM & scan live `V2_PoseidonMerkle` shields for initial `npk`
     let target_npk = Bn254Fr::from_str(&job.npk_dec).map_err(|_| "invalid_npk")?;
     let sk_sub =
         BabyJubFr::from_str(&job.spending_key_scalar_dec).map_err(|_| "invalid_spending_key")?;
@@ -351,7 +352,6 @@ pub fn process_sealed_job_leg(
     let token_addr = parse_evm_address(&job.token).map_err(|_| "invalid_token")?;
     let token_fr = evm_address_to_fr(&token_addr);
 
-    // 5. Scan live `V2_PoseidonMerkle` shields in window for initial `npk`
     let shields = tree.shields_in_window(job.scan_window_start, job.scan_window_end);
     let matched_shield = shields
         .iter()
@@ -363,6 +363,24 @@ pub fn process_sealed_job_leg(
     let shield_leaf_index = matched_shield.leaf_index;
     logger.log(&job_id_hex, chain.chain_id(), "scan", "matched");
 
+    // 4. Resolve exit legs proportionally from actual on-chain shielded note (v2.4.0 any-amount + 1->1 auto-stagger)
+    let all_legs = job
+        .resolve_exit_legs_for_shield(matched_shield.value, live_unshield_fee_bps)
+        .map_err(|code| code.to_string())?;
+    let total_legs = all_legs.len();
+    let leg = all_legs
+        .get(leg_index)
+        .ok_or_else(|| "invalid_leg_index".to_string())?;
+
+    // 5. Enforce staggered per-leg dwell (anchored strictly to `max(leg.not_before, pending.not_before)`)
+    //    + deterministic multi-replica stagger (`replica_index * 15s`).
+    let anchored_dwell = leg.not_before.max(pending.not_before);
+    let effective_due = anchored_dwell.saturating_add(replica_stagger_secs(replica_index));
+    if now_unix < effective_due {
+        logger.log(&job_id_hex, chain.chain_id(), "dwell", "waiting");
+        return Ok(RoflJobOutcome::NotDueYet);
+    }
+
     // 6. Resolve exact input note for `leg_index` (shield note for leg 0; chained change note for leg k > 0)
     let (leaf_index, value_in, random_in) = if leg_index == 0 {
         let r_in = Bn254Fr::from_str(&job.random_in_dec).map_err(|_| "invalid_random_in")?;
@@ -370,8 +388,11 @@ pub fn process_sealed_job_leg(
     } else {
         let mut cur_val = matched_shield.value;
         for prev in &all_legs[..leg_index] {
-            let prev_gross = compute_gross_for_net_tranche(prev.tranche_usdc, live_unshield_fee_bps)
-                .map_err(|_| "fee_math_failed")?;
+            let prev_gross = match prev.gross_unshield_usdc {
+                Some(g) => g,
+                None => compute_gross_for_net_tranche(prev.tranche_usdc, live_unshield_fee_bps)
+                    .map_err(|_| "fee_math_failed")?,
+            };
             if cur_val < prev_gross {
                 logger.log(&job_id_hex, chain.chain_id(), "solvency", "chained_insufficient");
                 return Err("insufficient_value_in".to_string());
@@ -426,8 +447,11 @@ pub fn process_sealed_job_leg(
         match decision {
             PpoiGateDecision::CleanProceedExit => {
                 logger.log(&job_id_hex, chain.chain_id(), "ppoi_gate", "clean_pass");
-                let gross = compute_gross_for_net_tranche(leg.tranche_usdc, live_unshield_fee_bps)
-                    .map_err(|_| "fee_math_failed")?;
+                let gross = match leg.gross_unshield_usdc {
+                    Some(g) => g,
+                    None => compute_gross_for_net_tranche(leg.tranche_usdc, live_unshield_fee_bps)
+                        .map_err(|_| "fee_math_failed")?,
+                };
                 verify_railgun_unshield_fee(gross, leg.tranche_usdc, live_unshield_fee_bps)
                     .map_err(|_| "fee_verify_failed")?;
                 if value_in < gross {
@@ -605,6 +629,8 @@ pub fn process_sealed_job_leg(
     Ok(RoflJobOutcome::Proved(Box::new(RoflProvedJob {
         exit_mode,
         sapphire_final_status,
+        resolved_leg: leg.clone(),
+        total_legs,
         task,
         proof: json_proof,
         witness_ms,

@@ -1,9 +1,9 @@
-# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.3.1 100-Wallet Chained Splits · 16 KiB Queue).
+# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.4.0 True Any-Amount + 1->1 Auto-Stagger + 100-Wallet Splits).
 # Pinned immutable linux/amd64 SHA-256 digest — never use `:latest` tags in TDX enclaves.
 
 services:
   neat-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:000d3d506e4229b4f1f856548cbd883104ab99caa59bc51c7153cff9653007e6"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:0e9964c34fb3e1a09ebe4a87c9a27cb0b72f802c198cf4c8f28066e72e756ae5"
     platform: linux/amd64
     # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
     # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,
@@ -27,7 +27,7 @@ services:
       - RUST_BACKTRACE=0
       - RAYON_NUM_THREADS=2
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
-      - SAPPHIRE_JOB_QUEUE=0x4Ab0301473E1eCa85bbD138414B17d1F974ABCCE
+      - SAPPHIRE_JOB_QUEUE=0x0571Bb4F988412E3d574df5f98E171a155ef84dd
       - ARB_RPC_URL=https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com,https://arbitrum.drpc.org,https://1rpc.io/arb
       - ETH_RPC_URL=https://ethereum-rpc.publicnode.com,https://eth.drpc.org,https://1rpc.io/eth,https://eth.llamarpc.com
       - ETH_PRIVATE_RPC_URL=https://rpc.flashbots.net/fast,https://rpc.mevblocker.io/fast,https://ethereum-rpc.publicnode.com

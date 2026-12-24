@@ -19,6 +19,7 @@ import {
   parseRoflRelayUrls,
   sampleSplitWeights,
   sampleStaggeredLegSchedule,
+  selectV2AnyAmountChain,
   selectV2TrancheAndChain,
 } from "../v2/config";
 import {
@@ -931,47 +932,34 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     }
   });
 
-  it("snaps 40 SOL (~$2,377) to nearest $2,500 bucket with $1,000/$2,500 brackets, aligns % badge with exact deposit->received math, and matches policy.rs bounds", async () => {
-    // 1. 40 SOL (~$2,377 at $59.425/SOL) snaps to nearest $2,500 bucket (NOT silently floored to $1,000!)
-    const sel40Sol = selectV2TrancheAndChain(
-      2377,
-      0.1,
-      true,
-      undefined,
-      (tier, chain) => computeDepositTargetUsdc(tier, chain, "SOL").targetUsdc,
-      1,
-      "nearest",
-    );
-    expect(sel40Sol.ok).toBe(true);
-    if (!sel40Sol.ok) throw new Error("expected ok selection");
-    expect(sel40Sol.trancheUsd).toBe(2500);
-    expect(sel40Sol.chain).toBe("ethereum");
-    expect(sel40Sol.lowerBracketUsd).toBe(1000);
-    expect(sel40Sol.upperBracketUsd).toBe(2500);
-
-    // Closer to $1,000 ($1,200) still snaps to $1,000 with both brackets exposed
-    const sel1200 = selectV2TrancheAndChain(
-      1200,
-      0.1,
-      true,
-      undefined,
-      (tier, chain) => computeDepositTargetUsdc(tier, chain, "SOL").targetUsdc,
-      1,
-      "nearest",
-    );
-    expect(sel1200.ok).toBe(true);
-    if (sel1200.ok) {
-      expect(sel1200.trancheUsd).toBe(1000);
-      expect(sel1200.lowerBracketUsd).toBe(1000);
-      expect(sel1200.upperBracketUsd).toBe(2500);
+  it("v2.4.0 True Any-Amount: quotes exact 40 SOL & 1234 USDC without bucket flooring, enables 1->1 auto-stagger, and aligns % all-in badge with exact visible math", async () => {
+    // 1. Any-amount chain selector accepts odd amounts >= $10 Arb / >= $50 Eth with zero bucket flooring
+    const oddArb = selectV2AnyAmountChain(23.47, 0.1, true);
+    expect(oddArb.ok).toBe(true);
+    if (oddArb.ok) {
+      expect(oddArb.chain).toBe("arbitrum");
+      expect(oddArb.estimatedChangeUsdc).toBe(0n);
+      expect(oddArb.trancheUsd).toBeGreaterThan(23.0);
     }
 
-    // 2. Direct math helper check matching user's 17.0321 -> 16.7421 SOL example (= 1.70%)
+    const oddEth = selectV2AnyAmountChain(2377.42, 0.1, true);
+    expect(oddEth.ok).toBe(true);
+    if (oddEth.ok) {
+      expect(oddEth.chain).toBe("ethereum");
+      expect(oddEth.estimatedChangeUsdc).toBe(0n);
+      expect(oddEth.trancheUsd).toBeGreaterThan(2360);
+    }
+
+    const tooTiny = selectV2AnyAmountChain(8.0, 0.1, true);
+    expect(tooTiny.ok).toBe(false);
+    if (!tooTiny.ok) expect(tooTiny.code).toBe("below_min");
+
+    // 2. Direct math helper check
     expect(computeDisplayedSpreadBps(17.0321, 16.7421)).toBe(170);
 
-    // 3. Full fetchV2AllInQuote end-to-end check on 40 SOL & USDC:
-    //    - 40 SOL snaps to $2,500 with both $1,000 and $2,500 bracketOptions
-    //    - Headline totalEstimatedFeeBps matches (deposit - received) / deposit within ±5 bps (±0.05%)
+    // 3. Full fetchV2AllInQuote end-to-end check on EXACT 40 SOL and 1234 USDC:
+    //    - 40 SOL quotes EXACTLY 40.000000 SOL (NEVER floored down to 17 SOL!), routes to Ethereum,
+    //      flags autoStaggerEligible=true, and headline % matches (deposit - received) / deposit within ±5 bps!
     const solUsd = 59.425;
     const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const u = String(url);
@@ -1037,43 +1025,54 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       cfg,
       fetchImpl: mockFetch,
     });
-    expect(q40.selection.trancheUsd).toBe(2500);
-    expect(q40.bracketOptions.map((b) => b.tierUsd)).toEqual([1000, 2500]);
+    expect(Number(q40.depositAmountFormatted)).toBeCloseTo(40, 4);
+    expect(q40.estimatedNetSolOut).toBeGreaterThan(39.4);
+    expect(q40.estimatedNetSolOut).toBeLessThan(40.0);
+    expect(q40.selection.chain).toBe("ethereum");
+    expect(q40.autoStaggerEligible).toBe(true);
+    expect(q40.privateBufferBps).toBe(0);
     const depositSol = Number(q40.depositAmountFormatted);
     const manualSolDiffBps = ((depositSol - q40.estimatedNetSolOut) / depositSol) * 10_000;
     expect(Math.abs(q40.totalEstimatedFeeBps - manualSolDiffBps)).toBeLessThanOrEqual(5);
-    expect(q40.privateBufferBps).toBeGreaterThan(0);
 
     const qUsdc = await fetchV2AllInQuote({
-      solLamports: 1_000_000_000n,
+      solLamports: 1_234_000_000n,
       inputAsset: "USDC",
-      forcedTierUsd: 1000,
       cfg,
       fetchImpl: mockFetch,
     });
-    expect(qUsdc.selection.trancheUsd).toBe(1000);
+    expect(Number(qUsdc.depositAmountFormatted)).toBeCloseTo(1234, 2);
+    expect(qUsdc.selection.chain).toBe("ethereum");
+    expect(qUsdc.autoStaggerEligible).toBe(true);
     const depositUsdc = Number(qUsdc.depositAmountFormatted);
     const receivedUsd = qUsdc.estimatedNetSolOut * qUsdc.solUsdPrice;
     const manualUsdcDiffBps = ((depositUsdc - receivedUsd) / depositUsdc) * 10_000;
     expect(Math.abs(qUsdc.totalEstimatedFeeBps - manualUsdcDiffBps)).toBeLessThanOrEqual(5);
 
-    // 4. Verify every visible bucket pill in index.html exists in crates/neat-rofl/src/policy.rs
-    //    and satisfies enclave MAX_SHIELD_KEEPER_TIP_USDC <= $5.00 and RailgunSolvency
+    // Odd $23.47 SOL on Arbitrum -> autoStaggerEligible = true (>= $20); $14.50 -> false (< $20)
+    const q23 = await fetchV2AllInQuote({
+      solLamports: BigInt(Math.round((23.47 / solUsd) * 1e9)),
+      inputAsset: "SOL",
+      cfg,
+      fetchImpl: mockFetch,
+    });
+    expect(q23.selection.chain).toBe("arbitrum");
+    expect(q23.autoStaggerEligible).toBe(true);
+
+    const q14 = await fetchV2AllInQuote({
+      solLamports: BigInt(Math.round((14.5 / solUsd) * 1e9)),
+      inputAsset: "SOL",
+      cfg,
+      fetchImpl: mockFetch,
+    });
+    expect(q14.selection.chain).toBe("arbitrum");
+    expect(q14.autoStaggerEligible).toBe(false);
+
+    // 4. Verify quick-fill chips in index.html are clean autofill presets ($25, $50, $100, $500, $1k, $5k)
     const indexHtml = readFileSync(resolve(REPO_ROOT, "apps/web/index.html"), "utf8");
-    const policyRs = readFileSync(resolve(REPO_ROOT, "crates/neat-rofl/src/policy.rs"), "utf8");
     const pillMatches = Array.from(indexHtml.matchAll(/data-tier-usd="(\d+)"/g)).map((m) =>
       Number(m[1]),
     );
-    expect(pillMatches).toEqual([25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000]);
-    for (const tier of pillMatches) {
-      expect(V2_TRANCHE_TIERS_USD).toContain(tier);
-      const chain = tier >= 500 ? "ethereum" : "arbitrum";
-      const sizing = V2_STANDARDIZED_TIERS[chain][tier];
-      expect(sizing.keeperTipUsdc <= 5_000_000n).toBe(true);
-      expect(sizing.expectedPostShieldUsdc >= sizing.grossUnshieldUsdc).toBe(true);
-      // Confirm tier also appears in Rust STANDARDIZED_TRANCHE_TIERS_USD
-      const rustFormatted = tier >= 1000 ? tier.toString().replace(/\B(?=(\d{3})+(?!\d))/g, "_") : String(tier);
-      expect(policyRs).toContain(rustFormatted);
-    }
+    expect(pillMatches).toEqual([25, 50, 100, 500, 1000, 5000]);
   });
 });

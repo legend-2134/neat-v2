@@ -366,6 +366,106 @@ export const V2_HIGH_FANOUT_ARB_THRESHOLD = 20;
 export const V2_HIGH_FANOUT_ETH_MIN_USD = 50_000;
 export const V2_HIGH_FANOUT_ETH_MAX_GWEI = 0.5;
 
+/** Neat v2.4.0 "True Any-Amount" minimums & auto-stagger 1->1 thresholds (mirrors policy.rs). */
+export const V2_MIN_ANY_AMOUNT_ARB_USD = 10;
+export const V2_MIN_ANY_AMOUNT_ETH_USD = 50;
+export const V2_AUTO_STAGGER_ARB_MIN_USD = 20;
+export const V2_AUTO_STAGGER_ETH_MIN_USD = 50;
+
+/**
+ * Neat v2.4.0 "True Any-Amount" route & chain selector:
+ * Accepts ANY exact deposit amount `>= $10` (Arbitrum) / `>= $50` (Ethereum) with zero bucket
+ * flooring, routing `< $500` (or `>= 20` wallets) cleanly to Arbitrum One and `>= $500` to Ethereum L1.
+ */
+export function selectV2AnyAmountChain(
+  usdEstimate: number,
+  ethL1GasGwei?: number,
+  ethContractsConfigured = true,
+  ethUsdPrice = V2_DEFAULT_ETH_USD_PRICE,
+  recipientCount = 1,
+): TrancheSelection | TrancheSelectionError {
+  if (!Number.isFinite(usdEstimate) || usdEstimate <= 0) {
+    return { ok: false, code: "invalid_amount", message: "Enter a positive amount." };
+  }
+  if (usdEstimate > V2_MAX_BETA_TRANCHE_USD) {
+    return {
+      ok: false,
+      code: "above_beta_cap",
+      message: "Amount exceeds maximum single-transaction protocol limit.",
+    };
+  }
+
+  const forceArbitrumForFanout =
+    recipientCount >= V2_HIGH_FANOUT_ARB_THRESHOLD &&
+    !(
+      usdEstimate >= V2_HIGH_FANOUT_ETH_MIN_USD &&
+      ethL1GasGwei !== undefined &&
+      ethL1GasGwei > 0 &&
+      ethL1GasGwei <= V2_HIGH_FANOUT_ETH_MAX_GWEI
+    );
+
+  const chain: V2ChainKey =
+    !forceArbitrumForFanout && ethContractsConfigured && usdEstimate >= V2_ETH_ROUTING_THRESHOLD_USD
+      ? "ethereum"
+      : "arbitrum";
+
+  const minLegUsd = chain === "ethereum" ? 15 : 5;
+  const minChainUsd = chain === "ethereum" ? V2_MIN_ANY_AMOUNT_ETH_USD : V2_MIN_ANY_AMOUNT_ARB_USD;
+  const minRequiredUsd = Math.max(minChainUsd, recipientCount * minLegUsd) * 1.01;
+  if (usdEstimate < minRequiredUsd) {
+    return {
+      ok: false,
+      code: "below_min",
+      message:
+        recipientCount > 1
+          ? `Minimum for ${recipientCount} wallets on ${chain === "ethereum" ? "Ethereum" : "Arbitrum"} is ~$${Math.ceil(minRequiredUsd)} ($${minLegUsd}/wallet).`
+          : `Minimum private transfer is $${minChainUsd} (~$${Math.ceil(minRequiredUsd)} incl. fees).`,
+    };
+  }
+
+  const keeperTipUsdc =
+    chain === "ethereum"
+      ? computeDynamicEthKeeperTipUsdc(ethL1GasGwei, ethUsdPrice)
+      : V2_MAX_KEEPER_TIP_USDC;
+  const rawArrivalUsdc = BigInt(Math.max(1, Math.round(usdEstimate * 1e6)));
+  const effectiveTip = keeperTipUsdc < rawArrivalUsdc / 20n ? keeperTipUsdc : rawArrivalUsdc / 20n;
+  const preShield = rawArrivalUsdc > effectiveTip ? rawArrivalUsdc - effectiveTip : 0n;
+  const shieldFee = (preShield * BigInt(V2_RAILGUN_SHIELD_FEE_BPS)) / 10_000n;
+  const expectedPostShieldUsdc = preShield - shieldFee;
+  const unshieldFee = (expectedPostShieldUsdc * BigInt(V2_RAILGUN_UNSHIELD_FEE_BPS)) / 10_000n;
+  const trancheUsdc = expectedPostShieldUsdc - unshieldFee;
+  const trancheUsd = Math.round((Number(trancheUsdc) / 1e6) * 100) / 100;
+
+  const chainReason = forceArbitrumForFanout
+    ? `${recipientCount}-wallet fanout routed via Arbitrum USDC (low egress gas guardrail)`
+    : !ethContractsConfigured
+      ? "routed via Arbitrum USDC"
+      : chain === "ethereum"
+        ? "≥ $500 routed via Ethereum USDC"
+        : "< $500 routed via Arbitrum USDC";
+
+  return {
+    ok: true,
+    trancheUsd,
+    trancheUsdc,
+    chain,
+    chainReason,
+    keeperTipUsdc,
+    tierSizing: {
+      trancheUsd,
+      trancheUsdc,
+      keeperTipUsdc,
+      grossUnshieldUsdc: expectedPostShieldUsdc,
+      standardizedLeg1TargetUsdc: rawArrivalUsdc,
+      expectedPostShieldUsdc,
+      bandMinPostShieldUsdc: expectedPostShieldUsdc,
+      bandMaxPostShieldUsdc: expectedPostShieldUsdc,
+    },
+    recommendedLeg1Usdc: rawArrivalUsdc,
+    estimatedChangeUsdc: 0n,
+  };
+}
+
 /**
  * Selects the exact rounded Native USDC tranche (`$25..$1M+`, uncapped) and target chain:
  * - Strictly `Arbitrum USDC` for `< $500` (blending with Arbitrum's `$7.74–$499` crowd & `$0.10`/side tips)

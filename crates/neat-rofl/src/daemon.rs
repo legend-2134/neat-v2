@@ -119,6 +119,7 @@ pub struct DaemonConfig {
 struct LiveShieldInfo {
     tree_number: u16,
     block_timestamp: u64,
+    shielded_usdc: u128,
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +196,7 @@ fn query_quicksync_shield_by_npk(
     let url = quicksync_url_for_chain(chain_id)?;
     let npk_lower = npk_hex.to_lowercase();
     let query = format!(
-        r#"{{ commitments(where: {{ treeNumber_eq: {tree_number}, commitmentType_eq: ShieldCommitment }}, limit: 1000, orderBy: treePosition_DESC) {{ treeNumber treePosition blockTimestamp ... on ShieldCommitment {{ preimage {{ npk }} }} }} }}"#
+        r#"{{ commitments(where: {{ treeNumber_eq: {tree_number}, commitmentType_eq: ShieldCommitment }}, limit: 1000, orderBy: treePosition_DESC) {{ treeNumber treePosition blockTimestamp ... on ShieldCommitment {{ preimage {{ npk value }} }} }} }}"#
     );
     let resp = ureq::post(url)
         .set("content-type", "application/json")
@@ -224,9 +225,15 @@ fn query_quicksync_shield_by_npk(
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| c["blockTimestamp"].as_u64())
         .ok_or_else(|| "quicksync_bad_ts".to_string())?;
+    let shielded_usdc = c
+        .pointer("/preimage/value")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u128>().ok())
+        .unwrap_or(0);
     Ok(Some(LiveShieldInfo {
         tree_number: found_tree,
         block_timestamp,
+        shielded_usdc,
     }))
 }
 
@@ -397,6 +404,7 @@ fn extract_shield_info_from_receipt(
     rcpt: &serde_json::Value,
     expected_npk: Bn254Fr,
     token_addr: [u8; 20],
+    expected_shielded_usdc: u128,
 ) -> Result<LiveShieldInfo, String> {
     let blk_hash = rcpt["blockHash"]
         .as_str()
@@ -437,10 +445,43 @@ fn extract_shield_info_from_receipt(
         return Err("shield_log_short".to_string());
     }
     let tree_number = u16::from_be_bytes([data[30], data[31]]);
-    let _ = (expected_npk, token_addr);
+    // Read exact shielded net USDC from the ERC-20 Transfer(..., to = RAILGUN_SMART_WALLET) log if present
+    let transfer_topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    let token_hex = format!("0x{}", hex::encode(token_addr));
+    let rg_topic = format!(
+        "0x000000000000000000000000{}",
+        RAILGUN_SMART_WALLET_HEX
+            .strip_prefix("0x")
+            .unwrap_or(RAILGUN_SMART_WALLET_HEX)
+            .to_lowercase()
+    );
+    let actual_usdc = rcpt["logs"]
+        .as_array()
+        .and_then(|logs| {
+            logs.iter().find(|l| {
+                l["address"]
+                    .as_str()
+                    .map(|a| a.eq_ignore_ascii_case(&token_hex))
+                    .unwrap_or(false)
+                    && l["topics"][0]
+                        .as_str()
+                        .map(|t| t.eq_ignore_ascii_case(transfer_topic))
+                        .unwrap_or(false)
+                    && l["topics"][2]
+                        .as_str()
+                        .map(|t| t.eq_ignore_ascii_case(&rg_topic))
+                        .unwrap_or(false)
+            })
+        })
+        .and_then(|l| l["data"].as_str())
+        .and_then(|h| u128::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(expected_shielded_usdc);
+    let _ = expected_npk;
     Ok(LiveShieldInfo {
         tree_number,
         block_timestamp,
+        shielded_usdc: actual_usdc,
     })
 }
 
@@ -920,6 +961,7 @@ async fn tick_single_job(
                     factory_addr,
                     predicted_forwarder,
                     calldata,
+                    expected_shielded_usdc,
                     ..
                 } => {
                     let read_rpc_tx = read_rpc_url.clone();
@@ -948,8 +990,13 @@ async fn tick_single_job(
                             calldata,
                             800_000,
                         )?;
-                        let info =
-                            extract_shield_info_from_receipt(&read_rpc_tx, &rcpt, npk_fr, token_addr)?;
+                        let info = extract_shield_info_from_receipt(
+                            &read_rpc_tx,
+                            &rcpt,
+                            npk_fr,
+                            token_addr,
+                            expected_shielded_usdc,
+                        )?;
                         Ok(Some(info))
                     })
                     .await
@@ -972,8 +1019,15 @@ async fn tick_single_job(
     }
 
     // Phase 2: Dwell + Live Tree Sync + Fail-Closed PPOI + Groth16 Prove + `RailgunSmartWallet.transact`
-    // Supports chained multi-wallet splits (`current_leg_index = 0..total_legs-1`) spending each prior change UTXO.
-    let all_legs = job.resolve_exit_legs().map_err(|c| c.to_string())?;
+    // Supports v2.4.0 proportional any-amount allocation, 1->1 auto-staggered splits (2–3 legs),
+    // and 1->N multi-wallet splits (`current_leg_index = 0..total_legs-1`) spending each prior change UTXO.
+    let shield_info = st.shield.clone().ok_or("missing_shield_state")?;
+    let all_legs = if shield_info.shielded_usdc > 0 {
+        job.resolve_exit_legs_for_shield(shield_info.shielded_usdc, 25)
+            .map_err(|c| c.to_string())?
+    } else {
+        job.resolve_exit_legs().map_err(|c| c.to_string())?
+    };
     let total_legs = all_legs.len();
     let leg_idx = st.current_leg_index;
     let active_leg = all_legs
@@ -981,7 +1035,6 @@ async fn tick_single_job(
         .ok_or_else(|| "invalid_leg_index".to_string())?
         .clone();
 
-    let shield_info = st.shield.clone().ok_or("missing_shield_state")?;
     let effective_dwell =
         compute_effective_dwell_unix(active_leg.not_before, shield_info.block_timestamp);
     let due_unix = effective_dwell.saturating_add(job_stagger);
@@ -1157,19 +1210,20 @@ async fn tick_single_job(
                         .ok_or("missing_exit_router_calldata")?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
+                    let proved_leg = &proved.resolved_leg;
                     let effective_exit_jitter = if peer_nullified {
-                        active_leg.exit_jitter_secs.saturating_add(60)
+                        proved_leg.exit_jitter_secs.saturating_add(60)
                     } else {
-                        active_leg.exit_jitter_secs
+                        proved_leg.exit_jitter_secs
                     };
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
                         leg_index: leg_idx,
-                        total_legs,
+                        total_legs: proved.total_legs,
                         read_rpc_url: read_rpc_url.clone(),
                         submit_rpc_url: proved.private_rpc_url.clone(),
                         token_hex: job.token.clone(),
-                        exit_eoa: active_leg.exit_eoa,
+                        exit_eoa: proved_leg.exit_eoa,
                         transact_confirmed_unix: now_unix(),
                         exit_jitter_secs: effective_exit_jitter,
                         exit_router_addr: router_addr,

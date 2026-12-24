@@ -59,9 +59,8 @@ import {
 import { solveHashcashPowAsync } from "./pow";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
-  computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
-  fetchNearIntentsDepositQuote,
+  fetchNearIntentsExactInputQuote,
   fetchNearIntentsSolUsdPrice,
   fetchV2AllInQuote,
   loadV2Transfers,
@@ -199,7 +198,6 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   let solBalanceErr: string | undefined;
   let lastQuote: V2AllInQuote | null = null;
   let lastSolUsdPrice = 0;
-  let selectedTierOverride: number | undefined = 100;
   let cachedEnclaveMeta: RoflEnclaveMetadata | null = null;
   let quoteSeq = 0;
   let quoteTimer: number | undefined;
@@ -483,20 +481,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         }
       }
     }
-    void refreshQuoteNow({ syncInputToDeposit: selectedTierOverride !== undefined });
+    void refreshQuoteNow();
   }
 
-  async function applyQuickTierChip(tierUsd: number) {
+  /** Pure one-click input autofill (never forces a hard bucket). */
+  async function applyQuickTierChip(usdFill: number) {
     const inp = $<HTMLInputElement>("v2-amount");
     if (!inp) return;
-    selectedTierOverride = tierUsd;
-    const recCount = Math.max(1, getRecipientInputs().length);
-    const chain = tierUsd >= 500 && recCount < 20 ? "ethereum" : "arbitrum";
-    const { targetUsdc } = computeDepositTargetUsdc(tierUsd, chain, inputAsset);
-    const targetUsd = Number(targetUsdc) / 1e6;
     if (inputAsset === "USDC") {
-      inp.value = (targetUsd * 1.001).toFixed(2);
-      void refreshQuoteNow({ syncInputToDeposit: true });
+      inp.value = usdFill.toFixed(2);
+      void refreshQuoteNow();
       return;
     }
     let price = lastSolUsdPrice || lastQuote?.solUsdPrice || 0;
@@ -509,11 +503,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       }
     }
     if (price > 0) {
-      inp.value = ((targetUsd * 1.004) / price).toFixed(4);
+      inp.value = (usdFill / price).toFixed(4);
     } else {
-      inp.value = String(Math.max(0.5, Number((tierUsd / 100).toFixed(2))));
+      inp.value = String(Math.max(0.25, Number((usdFill / 100).toFixed(2))));
     }
-    void refreshQuoteNow({ syncInputToDeposit: true });
+    void refreshQuoteNow();
   }
 
   function renderEnclaveDetails(meta?: RoflEnclaveMetadata | null) {
@@ -544,20 +538,18 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const depositEl = $("v2-quote-deposit");
     const receiveEl = $("v2-quote-receive");
     const feePillEl = $("v2-quote-fee-pill");
-    const snapCallout = $("v2-snap-callout");
-    const snapText = $("v2-snap-text");
-    const snapBrackets = $("v2-snap-brackets");
-    const mismatchWarn = $("v2-mismatch-warn");
+    const autoStaggerNote = $("v2-auto-stagger-note");
 
     if (detailEl) detailEl.replaceChildren();
-    if (snapBrackets) snapBrackets.replaceChildren();
 
-    // Highlight matching tier chip cleanly
-    const matchedTier = q?.selection.trancheUsd ?? 0;
+    // Soft-highlight quick-fill chip only if current USD value is within 2% of that preset
+    const curUsd = q?.inputUsd ?? 0;
     $("v2-tier-chips")
       ?.querySelectorAll<HTMLButtonElement>("button[data-tier-usd]")
       .forEach((btn) => {
-        btn.setAttribute("aria-pressed", String(Number(btn.dataset.tierUsd) === matchedTier));
+        const preset = Number(btn.dataset.tierUsd || "0");
+        const close = curUsd > 0 && preset > 0 && Math.abs(curUsd - preset) / preset < 0.02;
+        btn.setAttribute("aria-pressed", String(close));
       });
 
     if (errMsg) {
@@ -566,8 +558,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (depositEl) depositEl.textContent = "—";
       if (receiveEl) receiveEl.textContent = "—";
       if (feePillEl) feePillEl.textContent = "Adjust amount";
-      if (snapCallout) snapCallout.hidden = true;
-      if (mismatchWarn) mismatchWarn.hidden = true;
+      if (autoStaggerNote) autoStaggerNote.hidden = true;
       if (feeEl) feeEl.textContent = errMsg;
       if (feeEl) feeEl.classList.add("bad");
       return;
@@ -580,69 +571,30 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (depositEl) depositEl.textContent = "—";
       if (receiveEl) receiveEl.textContent = "Estimating…";
       if (feePillEl) feePillEl.textContent = "Live quote";
-      if (snapCallout) snapCallout.hidden = true;
-      if (mismatchWarn) mismatchWarn.hidden = true;
-      if (feeEl) feeEl.textContent = "Fetching live Native USDC quote…";
+      if (autoStaggerNote) autoStaggerNote.hidden = true;
+      if (feeEl) feeEl.textContent = "Fetching live quote…";
       return;
     }
 
     if (q.solUsdPrice > 0) lastSolUsdPrice = q.solUsdPrice;
     const totalPct = (q.totalEstimatedFeeBps / 100).toFixed(2);
-    const targetUsd = (Number(q.selection.recommendedLeg1Usdc) / 1e6).toFixed(2);
-    const bandMinUsd = (Number(q.selection.tierSizing.bandMinPostShieldUsdc) / 1e6).toFixed(2);
-    const bandMaxUsd = (Number(q.selection.tierSizing.bandMaxPostShieldUsdc) / 1e6).toFixed(2);
     const chainShort = q.selection.chain === "ethereum" ? "Ethereum" : "Arbitrum";
-    const exactDepositNum = Number(q.depositAmountFormatted) || 0;
     const exactDepositStr = formatDepositForInput(q.depositAmountFormatted, q.inputAsset);
     const sendDisplay = `${exactDepositStr} ${q.inputAsset}`;
     const recvDisplay = `~${q.estimatedNetSolOut.toFixed(4)} SOL`;
+    const splitCount = Math.max(1, getRecipientInputs().length);
 
     if (trancheEl) {
-      trancheEl.textContent = `$${q.selection.trancheUsd.toLocaleString()} USDC bucket`;
+      trancheEl.textContent = `~$${q.inputUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })} exact · 0 dust`;
     }
     if (chainEl) {
-      chainEl.textContent = `${chainShort} · Target $${targetUsd}`;
+      chainEl.textContent =
+        splitCount > 1
+          ? `${chainShort} · ${splitCount} staggered wallets`
+          : q.autoStaggerEligible
+            ? `${chainShort} · 2–3 staggered exits`
+            : `${chainShort} · Private Railgun`;
     }
-
-    // Check if user's manually typed input differs from this bucket's exact required deposit (> 1%)
-    const typedRaw = $<HTMLInputElement>("v2-amount")?.value.trim() ?? "";
-    const typedNum = Number(typedRaw);
-    const isOffBucket =
-      selectedTierOverride === undefined &&
-      Number.isFinite(typedNum) &&
-      typedNum > 0 &&
-      exactDepositNum > 0 &&
-      Math.abs(typedNum - exactDepositNum) / exactDepositNum > 0.01;
-
-    if (snapCallout && snapText && snapBrackets) {
-      if (isOffBucket) {
-        snapCallout.hidden = false;
-        snapText.textContent = `Standardized privacy buckets prevent amount-tracing. Exact deposit for $${q.selection.trancheUsd.toLocaleString()} bucket: ${sendDisplay}`;
-        const opts = q.bracketOptions.length
-          ? q.bracketOptions
-          : [{ tierUsd: q.selection.trancheUsd, chain: q.selection.chain, estDepositFormatted: exactDepositStr }];
-        for (const opt of opts) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          if (opt.tierUsd === q.selection.trancheUsd) {
-            btn.setAttribute("data-active", "true");
-          }
-          const estStr =
-            opt.tierUsd === q.selection.trancheUsd
-              ? exactDepositNum.toFixed(2)
-              : opt.estDepositFormatted;
-          btn.textContent = `Use $${opt.tierUsd.toLocaleString()} (~${estStr} ${q.inputAsset})`;
-          btn.addEventListener("click", () => {
-            void applyQuickTierChip(opt.tierUsd);
-          });
-          snapBrackets.append(btn);
-        }
-      } else {
-        snapCallout.hidden = true;
-      }
-    }
-
-    const splitCount = Math.max(1, getRecipientInputs().length);
     if (depositEl) {
       depositEl.textContent = sendDisplay;
     }
@@ -652,42 +604,45 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (feePillEl) {
       feePillEl.textContent = `~${totalPct}% all-in`;
     }
-    if (mismatchWarn) {
-      if (isOffBucket) {
-        mismatchWarn.hidden = false;
-        mismatchWarn.textContent = `Differs from typed ${typedRaw} ${q.inputAsset} — send exactly ${sendDisplay} for the $${q.selection.trancheUsd.toLocaleString()} bucket.`;
+    if (autoStaggerNote) {
+      if (splitCount === 1 && q.autoStaggerEligible) {
+        autoStaggerNote.hidden = false;
+        autoStaggerNote.textContent =
+          "2–3 staggered exits for amount privacy · Split to 2+ wallets to break destination balance correlation too.";
       } else {
-        mismatchWarn.hidden = true;
+        autoStaggerNote.hidden = true;
       }
     }
     if (feeEl) {
-      const splitTag = splitCount > 1 ? ` across ${splitCount} wallets` : "";
+      const splitTag =
+        splitCount > 1
+          ? ` across ${splitCount} wallets`
+          : q.autoStaggerEligible
+            ? " (2–3 staggered exits)"
+            : "";
       const timingTag = privacyLevel === "deep" ? "8–24h" : "1–2h";
-      const bufPct = (q.privateBufferBps / 100).toFixed(2);
-      const protoPct = (q.protocolFeesBps / 100).toFixed(2);
-      feeEl.textContent = `$${q.selection.trancheUsd.toLocaleString()} bucket${splitTag} · ${chainShort} · ${timingTag} · ~${protoPct}% fees + ${bufPct}% private 0zk buffer`;
+      feeEl.textContent = `Exact ${sendDisplay} → ${recvDisplay}${splitTag} · ${chainShort} · ${timingTag}`;
     }
     syncSplitUi();
     if (detailEl) {
-      const tipUsd = (Number(q.selection.keeperTipUsdc) / 1e6).toFixed(2);
-      const changeUsd = (Number(q.selection.estimatedChangeUsdc) / 1e6).toFixed(2);
+      const tipPerLegUsd = (Number(q.selection.keeperTipUsdc) / 1e6).toFixed(2);
+      const estExitLegs = splitCount > 1 ? splitCount : q.autoStaggerEligible ? 2 : 1;
       detailEl.append(
         makeInfoRow("Leg 1 Bridge", q.leg1BridgeLabel),
         makeInfoRow("Quote Window", `${Math.round(V2_DEPOSIT_QUOTE_VALIDITY_SECS / 60)} min (one-time address)`),
-        makeInfoRow("Standardized Pre-Shield Target", `$${targetUsd} USDC (band $${bandMinUsd}–$${bandMaxUsd})`),
         makeInfoRow(
-          "Keeper Gas Tip",
-          `$${tipUsd} USDC (~${(q.keeperTipBps / 100).toFixed(2)}%)`,
+          "Shielded Allocation",
+          "100% proportional (0 stranded 0zk dust)",
+        ),
+        makeInfoRow(
+          "Keeper Gas Tips",
+          `$${tipPerLegUsd}/leg × ${estExitLegs + 1} (~${(q.keeperTipBps / 100).toFixed(2)}%)`,
         ),
         makeInfoRow("Railgun Shield + Unshield", `${(q.railgunFeeBps / 100).toFixed(2)}% (0.25% × 2)`),
         makeInfoRow("Mayan SWIFT V2 Exit", `~${(q.mayanSpreadBps / 100).toFixed(2)}% · Referrer 0x0`),
         makeInfoRow(
-          "Private 0zk Buffer (kept in your vault)",
-          `~$${changeUsd} USDC (~${(q.privateBufferBps / 100).toFixed(2)}%)`,
-        ),
-        makeInfoRow(
-          "Net Deposit → Received Diff",
-          `~${totalPct}% (exact ${sendDisplay} → ${recvDisplay})`,
+          "All-In Spread (Exact)",
+          `~${totalPct}% (${sendDisplay} → ${recvDisplay})`,
         ),
       );
     }
@@ -850,16 +805,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
-  async function refreshQuoteNow(opts?: { syncInputToDeposit?: boolean }) {
+  async function refreshQuoteNow() {
     if (activeRail !== "v2") return;
     const parsed = parseInputBaseUnits();
-    if (!parsed && selectedTierOverride === undefined) {
+    if (!parsed) {
       lastQuote = null;
       renderQuotePreview(
         null,
         inputAsset === "USDC"
-          ? "Enter a USDC amount (min ~$26 USDC)."
-          : "Enter a SOL amount (min ~$26 USDC).",
+          ? "Enter a USDC amount (min ~$10 USDC)."
+          : "Enter a SOL amount (min ~$10 USD).",
       );
       return;
     }
@@ -868,21 +823,13 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     renderQuotePreview(null);
     try {
       const q = await fetchV2AllInQuote({
-        solLamports: parsed?.baseUnits ?? 0n,
+        solLamports: parsed.baseUnits,
         inputAsset,
         recipientCount: Math.max(1, getRecipientInputs().length),
-        forcedTierUsd: selectedTierOverride,
-        snapMode: "nearest",
         cfg,
         walletA: solPubkey || undefined,
       });
       if (seq !== quoteSeq) return;
-      if (opts?.syncInputToDeposit) {
-        const inp = $<HTMLInputElement>("v2-amount");
-        if (inp) {
-          inp.value = formatDepositForInput(q.depositAmountFormatted, q.inputAsset);
-        }
-      }
       lastQuote = q;
       renderQuotePreview(q);
     } catch (e) {
@@ -1050,9 +997,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         gas_drop_sol: Number(exitParams.gasDropSol),
         salt: exitParams.salt,
       },
-      ...(splitSeedHex && compactLegsB64
-        ? { split_seed_hex: splitSeedHex, compact_legs_b64: compactLegsB64 }
-        : {}),
+      // Always include split_seed_hex in v2.4.0 so TDX enclave runs proportional actual-note allocation
+      // + automatic 2–3 leg staggered 1->1 exits (and 1->N multi-wallet proportional scaling).
+      split_seed_hex: splitSeedHex || params.keys.splitSeedHex,
+      ...(compactLegsB64 ? { compact_legs_b64: compactLegsB64 } : {}),
     };
 
     setStatus("Sealing encrypted enclave job & solving anti-spam PoW…");
@@ -1119,15 +1067,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         solLamports: parsed.baseUnits,
         inputAsset,
         recipientCount: recipients.length,
-        forcedTierUsd: selectedTierOverride ?? lastQuote?.selection.trancheUsd,
-        snapMode: "nearest",
         cfg,
       });
-      selectedTierOverride = previewQuote.selection.trancheUsd;
-      const amtInput = $<HTMLInputElement>("v2-amount");
-      if (amtInput) {
-        amtInput.value = formatDepositForInput(previewQuote.depositAmountFormatted, inputAsset);
-      }
       lastQuote = previewQuote;
       renderQuotePreview(previewQuote);
 
@@ -1188,23 +1129,15 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         nowUnix,
       });
 
-      // Mint unique one-time Solana deposit address targeting `predictedForwarder` covering all N legs
+      // Mint unique one-time Solana deposit address for the user's EXACT typed deposit amount (v2.4.0 True Any-Amount)
       setStatus("Generating one-time Solana deposit address (valid 60 minutes)…");
-      const { targetUsdc, minArrivalUsdc } = computeDepositTargetUsdc(
-        previewQuote.selection.trancheUsd,
-        chainCfg.key,
-        inputAsset,
-        legAmountsUsdc,
-      );
-      const depositQuote = await fetchNearIntentsDepositQuote({
+      const depositQuote = await fetchNearIntentsExactInputQuote({
         dry: false,
         inputAsset,
         chain: chainCfg.key,
-        targetUsdcAmount: targetUsdc,
-        minArrivalUsdc,
+        amountBaseUnits: parsed.baseUnits,
         predictedForwarder,
         refundSolAddress: effectiveRefundSol,
-        solUsdPrice: previewQuote.solUsdPrice,
         validitySecs: V2_DEPOSIT_QUOTE_VALIDITY_SECS,
       });
 
@@ -1553,7 +1486,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (legacyRails) legacyRails.hidden = !isXmr;
     deps.onRailChanged?.(rail);
     if (isV2) {
-      void refreshQuoteNow({ syncInputToDeposit: selectedTierOverride !== undefined });
+      void refreshQuoteNow();
       void ensureEnclaveDiscovery().catch(() => renderEnclaveDetails(null));
     }
   }
@@ -1576,10 +1509,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     });
 
   // Bind primary & secondary action controls + multi-wallet randomized split controls
-  $("v2-amount")?.addEventListener("input", () => {
-    selectedTierOverride = undefined;
-    scheduleQuoteRefresh();
-  });
+  $("v2-amount")?.addEventListener("input", scheduleQuoteRefresh);
   $("v2-dest")?.addEventListener("input", () => {
     validateRecipientInput();
   });

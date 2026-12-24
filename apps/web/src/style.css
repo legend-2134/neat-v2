@@ -1531,16 +1531,10 @@ dialog details {
 #v2-route-panel .v2-asset-toggle{display:inline-flex;flex:none;gap:2px;padding:3px;background:#0a0d13;border:1px solid rgba(255,255,255,.09);border-radius:10px}
 #v2-route-panel .v2-asset-toggle button{min-height:28px;padding:4px 10px;font-size:12px;border:none;background:transparent;color:var(--muted);border-radius:7px}
 #v2-route-panel .v2-asset-toggle button[aria-pressed=true]{background:#282e3a;color:var(--ink)}
-#v2-route-panel .v2-tier-chips{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
+#v2-route-panel .v2-tier-chips{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
 #v2-route-panel .v2-tier-chips button{min-height:28px;padding:4px 4px;font-size:12px;border-radius:8px;background:#141820;border:1px solid rgba(255,255,255,.07);color:var(--muted);font-variant-numeric:tabular-nums}
 #v2-route-panel .v2-tier-chips button:hover{color:var(--ink);border-color:rgba(255,255,255,.2)}
 #v2-route-panel .v2-tier-chips button[aria-pressed="true"]{background:#f2682218;border-color:#f2682266;color:var(--amber)}
-#v2-route-panel .v2-snap-callout{display:grid;gap:8px;padding:10px 11px;border-radius:11px;background:#f2682210;border:1px solid #f2682244}
-#v2-route-panel .v2-snap-callout p{color:#f5c8ae;font-size:12px;line-height:1.4}
-#v2-route-panel .v2-snap-brackets{display:flex;flex-wrap:wrap;gap:6px}
-#v2-route-panel .v2-snap-brackets button{flex:1;min-width:130px;min-height:30px;padding:5px 9px;font-size:12px;border-radius:8px;background:#1a1e28;border:1px solid rgba(255,255,255,.14);color:var(--ink);font-variant-numeric:tabular-nums}
-#v2-route-panel .v2-snap-brackets button:hover{border-color:#f2682288;background:#232836}
-#v2-route-panel .v2-snap-brackets button[data-active="true"]{border-color:#f2682288;color:var(--amber);background:#f2682218}
 #v2-route-panel .v2-dest-list{display:grid;gap:8px;max-height:240px;overflow-y:auto;padding-right:2px}
 #v2-route-panel .v2-split-actions{display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap}
 #v2-route-panel .v2-split-actions .link{min-height:0;padding:0;border:none;background:transparent;font-size:12px;color:var(--amber)}
@@ -1572,7 +1566,7 @@ dialog details {
 #v2-route-panel #v2-quote-deposit,#v2-route-panel #v2-quote-receive{font-size:16px;letter-spacing:-0.4px;font-variant-numeric:tabular-nums;color:var(--ink);white-space:nowrap}
 #v2-route-panel #v2-quote-receive{color:var(--green)}
 #v2-route-panel #v2-quote-fee-pill{background:#11312b;border:1px solid #26a17b44;color:var(--green);font-size:11px;padding:4px 9px;white-space:nowrap}
-#v2-route-panel .v2-mismatch-warn{font-size:12px;color:#ffb48a;background:#f2682214;border:1px solid #f2682240;border-radius:9px;padding:7px 10px;line-height:1.35}
+#v2-route-panel .v2-auto-stagger-note{font-size:12px;color:#9de8cf;background:#112621;border:1px solid #26a17b44;border-radius:9px;padding:7px 10px;line-height:1.35}
 #v2-route-panel #v2-details-drawer summary{font-size:12px;color:var(--muted);padding-top:4px;border-top:1px solid rgba(255,255,255,.06)}
 #v2-route-panel .v2-cta-stack{display:grid;gap:8px;margin-top:2px}
 #v2-route-panel .v2-wallet-secondary{min-height:36px;padding:7px 12px;font-size:13px;background:transparent;border:1px solid rgba(255,255,255,.11);color:var(--muted);border-radius:12px}

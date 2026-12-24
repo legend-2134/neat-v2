@@ -111,6 +111,8 @@ pub struct ResolvedExitLeg {
     pub leg_index: usize,
     pub dest_solana_wallet: [u8; 32],
     pub tranche_usdc: u128,
+    /// Exact Railgun gross unshield amount for v2.4.0 proportional actual-note allocation (`None` for legacy fixed-tranche).
+    pub gross_unshield_usdc: Option<u128>,
     pub min_out_lamports: u64,
     pub not_before: u64,
     pub exit_jitter_secs: u64,
@@ -416,6 +418,7 @@ impl RoflJobPayload {
             leg_index: 0,
             dest_solana_wallet: leg0_dest,
             tranche_usdc: self.tranche_usdc,
+            gross_unshield_usdc: None,
             min_out_lamports: self.exit_params.min_out_lamports,
             not_before: leg0_not_before.max(self.target_dwell_unix),
             exit_jitter_secs: self.exit_jitter_secs,
@@ -519,6 +522,7 @@ impl RoflJobPayload {
                         leg_index,
                         dest_solana_wallet: cleg.dest_solana_wallet,
                         tranche_usdc: cleg.tranche_usdc,
+                        gross_unshield_usdc: None,
                         min_out_lamports: 1,
                         not_before: cursor_ts,
                         exit_jitter_secs: cleg.exit_jitter_secs as u64,
@@ -547,6 +551,7 @@ impl RoflJobPayload {
                     leg_index,
                     dest_solana_wallet: ex.dest_solana_wallet,
                     tranche_usdc: ex.tranche_usdc,
+                    gross_unshield_usdc: None,
                     min_out_lamports: ex.min_out_lamports,
                     not_before: ex.not_before,
                     exit_jitter_secs: ex.exit_jitter_secs,
@@ -563,6 +568,226 @@ impl RoflJobPayload {
                 });
             }
         }
+        Ok(legs)
+    }
+
+    /// Neat v2.4.0 Proportional Actual-Note & Auto-Staggered `1 -> 1` Leg Resolver:
+    /// - When `split_seed_hex` is present (all v2.4.0 jobs), computes every leg's exact gross & net
+    ///   USDC proportionally from the **actual on-chain shielded Railgun note** (`actual_shielded_usdc`)
+    ///   using `bps` summing to `10_000` (giving any rounding remainder to the final leg so 100.00%
+    ///   of the shielded note exits with zero stranded `0zk` dust).
+    /// - For single-recipient (`1 -> 1`) jobs with `actual_shielded_usdc >= $20` (Arbitrum) or
+    ///   `>= $50` (Ethereum), automatically unshields into **2–3 deterministically-seeded CSPRNG
+    ///   randomized, staggered legs** (each `>=` chain per-leg floor, capped at 3 legs) to break
+    ///   1-to-1 Railgun shield/unshield amount correlation while remaining bit-for-bit identical
+    ///   across active-active ROFL replicas.
+    /// - For legacy jobs without `split_seed_hex`, falls back cleanly to `resolve_exit_legs()`.
+    pub fn resolve_exit_legs_for_shield(
+        &self,
+        actual_shielded_usdc: u128,
+        live_unshield_fee_bps: u64,
+    ) -> Result<Vec<ResolvedExitLeg>, &'static str> {
+        let Some(seed_hex) = self.split_seed_hex.as_deref() else {
+            return self.resolve_exit_legs();
+        };
+        let Some(ref tb) = self.track_b_exit else {
+            return Err("split_legs_require_track_b_exit");
+        };
+        if actual_shielded_usdc == 0 {
+            return Err("zero_shielded_note");
+        }
+        let mut split_seed =
+            neat_coprover::config::parse_bytes32(seed_hex).map_err(|_| "invalid_split_seed")?;
+        if split_seed == [0u8; 32] {
+            return Err("invalid_split_seed");
+        }
+        let token_addr = neat_coprover::config::parse_evm_address(&self.token)
+            .map_err(|_| "invalid_token_address")?;
+        let router_addr =
+            neat_coprover::config::parse_evm_address(&self.exit_params.exit_router_contract)
+                .map_err(|_| "invalid_exit_router")?;
+        let recovery_addr = neat_coprover::config::parse_evm_address(&tb.exit_recovery_eoa)
+            .map_err(|_| "invalid_exit_recovery_eoa")?;
+        let leg0_dest = neat_coprover::config::parse_bytes32(&tb.dest_solana_wallet)
+            .map_err(|_| "invalid_dest_solana_wallet")?;
+        let base_not_before = tb.not_before.max(self.target_dwell_unix);
+        let fee_bps = live_unshield_fee_bps as u128;
+        if fee_bps >= 10_000 {
+            split_seed.zeroize();
+            return Err("invalid_unshield_fee_bps");
+        }
+        let min_leg_net = crate::policy::min_split_leg_usdc_for_chain(self.chain_id);
+        let min_leg_gross = (min_leg_net * 10_000u128).div_ceil(10_000u128 - fee_bps);
+
+        let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), &split_seed);
+        let job_low = self.job_id.to_lowercase();
+
+        // Build target leg specs: (dest_wallet, weight, not_before, exit_jitter_secs)
+        let mut specs: Vec<([u8; 32], u128, u64, u64)> = Vec::new();
+        let compact_extra = if let Some(ref cb64) = self.compact_legs_b64 {
+            decode_compact_seeded_legs_b64(cb64)?
+        } else {
+            Vec::new()
+        };
+
+        if !compact_extra.is_empty() {
+            // Multi-wallet 1 -> N (N = 2..100): proportional scaling from client-specified relative weights
+            specs.push((
+                leg0_dest,
+                self.tranche_usdc.max(1),
+                base_not_before,
+                self.exit_jitter_secs,
+            ));
+            let mut cursor_ts = base_not_before;
+            for cleg in compact_extra {
+                cursor_ts = cursor_ts.saturating_add(cleg.delta_delay_secs as u64);
+                specs.push((
+                    cleg.dest_solana_wallet,
+                    cleg.tranche_usdc.max(1),
+                    cursor_ts,
+                    cleg.exit_jitter_secs as u64,
+                ));
+            }
+        } else {
+            // Single-recipient 1 -> 1: auto-stagger into 2–3 randomized legs when above chain threshold
+            let auto_thresh = crate::policy::auto_stagger_threshold_usdc_for_chain(self.chain_id);
+            let mut ent = [0u8; 32];
+            let ent_info = format!("auto-split-v24:{job_low}");
+            hk.expand(ent_info.as_bytes(), &mut ent)
+                .map_err(|_| "hkdf_expand_err")?;
+
+            let target_legs = if actual_shielded_usdc >= auto_thresh {
+                if actual_shielded_usdc >= min_leg_gross.saturating_mul(3) {
+                    2 + ((ent[0] as usize) % 2) // 2 or 3 legs (capped at 3)
+                } else if actual_shielded_usdc >= min_leg_gross.saturating_mul(2) {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+
+            let mut cursor_ts = base_not_before;
+            for i in 0..target_legs {
+                let off = 2 + i * 6;
+                let w_raw = u16::from_be_bytes([ent[off], ent[off + 1]]) as u128;
+                let weight = 200u128 + (w_raw % 801u128); // [200, 1000] non-degenerate randomized weight
+                let (leg_nb, leg_jitter) = if i == 0 {
+                    (base_not_before, self.exit_jitter_secs)
+                } else {
+                    let delay_raw = u16::from_be_bytes([ent[off + 2], ent[off + 3]]) as u64;
+                    let jitter_raw = u16::from_be_bytes([ent[off + 4], ent[off + 5]]) as u64;
+                    let delta_delay = 300 + (delay_raw % 901); // 5–20m randomized inter-leg stagger
+                    let jitter = 120 + (jitter_raw % 781); // 2–15m exit jitter in [120, 900]
+                    cursor_ts = cursor_ts.saturating_add(delta_delay);
+                    (cursor_ts, jitter)
+                };
+                specs.push((leg0_dest, weight, leg_nb, leg_jitter));
+            }
+            ent.zeroize();
+        }
+
+        let n = specs.len();
+        let weights: Vec<u128> = specs.iter().map(|s| s.1).collect();
+        let min_bps = if actual_shielded_usdc >= min_leg_gross.saturating_mul(n as u128) {
+            let raw_min_bps = (min_leg_gross * 10_000u128).div_ceil(actual_shielded_usdc);
+            if raw_min_bps * (n as u128) <= 10_000u128 {
+                raw_min_bps as u16
+            } else {
+                0u16
+            }
+        } else {
+            0u16
+        };
+        let bps = crate::policy::normalize_weights_to_bps(&weights, min_bps)?;
+        let gross_legs =
+            crate::policy::allocate_proportional_gross_by_bps(actual_shielded_usdc, &bps)?;
+
+        let mut legs = Vec::with_capacity(n);
+        for (leg_index, ((dest_wallet, _, not_before, exit_jitter), gross)) in
+            specs.into_iter().zip(gross_legs).enumerate()
+        {
+            let fee = (gross * fee_bps) / 10_000u128;
+            let net_usdc = gross.saturating_sub(fee);
+            if net_usdc <= tb.max_keeper_tip_usdc {
+                split_seed.zeroize();
+                return Err("insufficient_usdc_after_tip");
+            }
+
+            let mut sk_bytes = [0u8; 32];
+            let eoa_info = format!("eoa-v24:{job_low}:{leg_index}");
+            hk.expand(eoa_info.as_bytes(), &mut sk_bytes)
+                .map_err(|_| "hkdf_expand_err")?;
+            let sk = k256::ecdsa::SigningKey::from_bytes((&sk_bytes).into())
+                .map_err(|_| "invalid_derived_leg_sk")?;
+            let leg_eoa = crate::router::evm_address_from_signing_key(&sk);
+
+            let mut rand_bytes = [0u8; 16];
+            let rand_info = format!("rand-v24:{job_low}:{leg_index}");
+            hk.expand(rand_info.as_bytes(), &mut rand_bytes)
+                .map_err(|_| "hkdf_expand_err")?;
+            let rand_u128 = u128::from_be_bytes(rand_bytes).max(1);
+
+            let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
+            let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
+            let auth_valid_before = not_before.saturating_add(86_400);
+
+            let auth_digest = crate::router::hash_usdc_transfer_with_authorization(
+                self.chain_id,
+                token_addr,
+                leg_eoa,
+                router_addr,
+                net_usdc,
+                0,
+                auth_valid_before,
+                auth_nonce,
+            );
+            let auth_sig = crate::router::sign_eip712_digest_k256(&sk, auth_digest)?;
+
+            let tb_params = crate::router::TrackBExitParams {
+                dest_solana_wallet: dest_wallet,
+                exit_recovery_eoa: recovery_addr,
+                max_slippage_bps: tb.max_slippage_bps,
+                not_before,
+                auction_duration: tb.auction_duration,
+                max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
+                gas_drop_sol: tb.gas_drop_sol,
+                salt: intent_salt,
+            };
+            let params_hash = crate::router::hash_exit_params(&tb_params);
+            let intent_digest = crate::router::hash_exit_intent(
+                self.chain_id,
+                router_addr,
+                leg_eoa,
+                net_usdc,
+                params_hash,
+            );
+            let intent_sig = crate::router::sign_eip712_digest_k256(&sk, intent_digest)?;
+            sk_bytes.zeroize();
+            rand_bytes.zeroize();
+
+            legs.push(ResolvedExitLeg {
+                leg_index,
+                dest_solana_wallet: dest_wallet,
+                tranche_usdc: net_usdc,
+                gross_unshield_usdc: Some(gross),
+                min_out_lamports: 1,
+                not_before,
+                exit_jitter_secs: exit_jitter,
+                exit_eoa: leg_eoa,
+                random_change_dec: rand_u128.to_string(),
+                auth_valid_after: 0,
+                auth_valid_before,
+                auth_nonce,
+                auth_v: auth_sig.v,
+                auth_r: auth_sig.r,
+                auth_s: auth_sig.s,
+                intent_salt,
+                exit_intent_sig: intent_sig.sig65.to_vec(),
+            });
+        }
+        split_seed.zeroize();
         Ok(legs)
     }
 }

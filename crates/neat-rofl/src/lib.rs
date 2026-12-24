@@ -1263,4 +1263,307 @@ mod tests {
         assert_eq!(compute_sapphire_submit_gas_limit(16_384), 13_500_000);
         assert!(compute_sapphire_submit_gas_limit(16_384) < SAPPHIRE_MAINNET_BLOCK_GAS_LIMIT);
     }
+
+    #[tokio::test]
+    async fn test_v24_true_any_amount_proportional_scaling_slippage_and_1to1_auto_stagger() {
+        use crate::policy::{
+            min_split_leg_usdc_for_chain, MIN_SPLIT_LEG_ARB_USDC, MIN_SPLIT_LEG_ETH_USDC,
+        };
+        use crate::queue::PendingQueueJob;
+        use crate::router::{
+            hash_exit_intent, hash_exit_params, hash_usdc_transfer_with_authorization,
+            TrackBExitParams,
+        };
+        use crate::worker::{process_sealed_job_leg, RoflJobOutcome, RoflProverEngine};
+        use ark_bn254::Fr as Bn254Fr;
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+        use neat_coprover::bjj::{BabyJubFr, BjjPoint};
+        use neat_coprover::config::{
+            parse_evm_address, ARBITRUM_NATIVE_USDC_HEX, CHAIN_ID_ETHEREUM,
+            ETHEREUM_NATIVE_USDC_HEX,
+        };
+        use neat_coprover::merkle::{evm_address_to_fr, PoseidonMerkleTree, ShieldRecord};
+        use neat_coprover::mpc::ExitMode;
+        use neat_coprover::poseidon::{poseidon2, poseidon3};
+        use neat_coprover::ppoi::PpoiCleanSetSnapshot;
+        use std::collections::HashSet;
+
+        let appd = RoflAppdClient::local_dev_mock("v24-any-amount");
+        let keys = appd.derive_enclave_keys().await.unwrap();
+        let logger = AuditLogger::capturing();
+
+        // 1. Odd arbitrary $23.47 Arbitrum 1->1 job with -3% SOL/USD slippage (actual shielded = $22.7659)
+        let (mut p_arb, job_id_arb) = sample_payload();
+        p_arb.chain_id = CHAIN_ID_ARBITRUM;
+        p_arb.token = ARBITRUM_NATIVE_USDC_HEX.to_string();
+        p_arb.tranche_usdc = 23_470_000;
+        p_arb.eip3009_auth.value = 23_470_000;
+        p_arb.split_seed_hex = Some(format!("0x{}", "42".repeat(32)));
+        p_arb.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "ab".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: p_arb.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 100_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "cc".repeat(32)),
+        });
+        validate_enclave_job_policy(&p_arb, EnclavePolicy::default()).unwrap();
+
+        // Ingress watcher accepts odd $22.77 arrival even though quoted tranche was $23.47 (-3% SOL move!)
+        let factory = [0x55u8; 20];
+        let init_hash = [0xAAu8; 32];
+        let npk_b = [0x12u8; 32];
+        let abi_p = ShieldParamsAbi {
+            npk: npk_b,
+            encrypted_bundle: [[0x01u8; 32], [0x02u8; 32], [0x03u8; 32]],
+            shield_key: [0x04u8; 32],
+            recovery_addr: parse_evm_address(&p_arb.unshield_to_origin_addr).unwrap(),
+            refund_after: p_arb.created_at_unix + 86_400,
+            max_keeper_tip_usdc: 100_000,
+        };
+        let pred = predict_shield_forwarder_address(factory, init_hash, &abi_p);
+        p_arb.shield_forwarder = Some(ShieldForwarderJob {
+            factory_addr: format!("0x{}", hex::encode(factory)),
+            predicted_forwarder: format!("0x{}", hex::encode(pred)),
+            npk: format!("0x{}", hex::encode(npk_b)),
+            encrypted_bundle: [
+                format!("0x{}", hex::encode([0x01u8; 32])),
+                format!("0x{}", hex::encode([0x02u8; 32])),
+                format!("0x{}", hex::encode([0x03u8; 32])),
+            ],
+            shield_key: format!("0x{}", hex::encode([0x04u8; 32])),
+            recovery_addr: p_arb.unshield_to_origin_addr.clone(),
+            refund_after: abi_p.refund_after,
+            max_keeper_tip_usdc: 100_000,
+        });
+        let dipped_arrival = 22_770_000u128; // -3% below quoted $23.47
+        let watch = evaluate_ingress_shield_watcher(
+            &job_id_arb,
+            &p_arb,
+            &keys,
+            dipped_arrival,
+            Some(p_arb.created_at_unix + 10),
+            25,
+            25,
+            None,
+            Some(init_hash),
+            0,
+            p_arb.created_at_unix + 10,
+            &logger,
+        )
+        .unwrap();
+        let actual_shielded_arb = match watch {
+            IngressWatchOutcome::ReadyDeployAndShield {
+                expected_shielded_usdc,
+                ..
+            } => expected_shielded_usdc,
+            other => panic!("expected ReadyDeployAndShield for slipped any-amount deposit, got {other:?}"),
+        };
+
+        // Resolve 1->1 auto-staggered legs proportionally from actual_shielded_arb
+        let arb_legs = p_arb
+            .resolve_exit_legs_for_shield(actual_shielded_arb, 25)
+            .unwrap();
+        let arb_legs_replica2 = p_arb
+            .resolve_exit_legs_for_shield(actual_shielded_arb, 25)
+            .unwrap();
+        assert_eq!(arb_legs, arb_legs_replica2, "replica-0 and replica-2 must agree bit-for-bit");
+        assert!(
+            (2..=3).contains(&arb_legs.len()),
+            "Arbitrum >= $20 1->1 must auto-stagger into 2..=3 legs, got {}",
+            arb_legs.len()
+        );
+        let arb_gross_sum: u128 = arb_legs
+            .iter()
+            .map(|l| l.gross_unshield_usdc.unwrap())
+            .sum();
+        assert_eq!(arb_gross_sum, actual_shielded_arb, "zero dust conservation");
+        let mut seen_eoas = HashSet::new();
+        for (i, leg) in arb_legs.iter().enumerate() {
+            assert!(leg.tranche_usdc >= MIN_SPLIT_LEG_ARB_USDC);
+            assert!(leg.gross_unshield_usdc.unwrap() < actual_shielded_arb);
+            assert!(seen_eoas.insert(leg.exit_eoa), "distinct exitEOA per leg");
+            if i > 0 {
+                assert!(leg.not_before >= arb_legs[i - 1].not_before + 300);
+            }
+        }
+
+        // 2. Odd arbitrary $2,377.42 Ethereum L1 1->1 job (+4% SOL rally -> $2,472.51 shielded)
+        let (mut p_eth, _) = sample_payload();
+        p_eth.chain_id = CHAIN_ID_ETHEREUM;
+        p_eth.token = ETHEREUM_NATIVE_USDC_HEX.to_string();
+        p_eth.tranche_usdc = 2_377_420_000;
+        p_eth.eip3009_auth.value = 2_377_420_000;
+        p_eth.split_seed_hex = Some(format!("0x{}", "99".repeat(32)));
+        p_eth.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "cd".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: p_eth.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 750_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "dd".repeat(32)),
+        });
+        let actual_shielded_eth = 2_472_516_803u128; // odd micro-USDC after +4% SOL move
+        let eth_legs = p_eth
+            .resolve_exit_legs_for_shield(actual_shielded_eth, 25)
+            .unwrap();
+        assert!((2..=3).contains(&eth_legs.len()));
+        assert_eq!(
+            eth_legs.iter().map(|l| l.gross_unshield_usdc.unwrap()).sum::<u128>(),
+            actual_shielded_eth
+        );
+        let eth_token = parse_evm_address(ETHEREUM_NATIVE_USDC_HEX).unwrap();
+        let eth_router = parse_evm_address(&p_eth.exit_params.exit_router_contract).unwrap();
+        for leg in &eth_legs {
+            assert!(leg.tranche_usdc >= MIN_SPLIT_LEG_ETH_USDC);
+            assert!(leg.tranche_usdc >= min_split_leg_usdc_for_chain(CHAIN_ID_ETHEREUM));
+            // Verify EIP-3009 and EIP-712 ExitIntent ecrecover for proportional runtime amounts!
+            let ad = hash_usdc_transfer_with_authorization(
+                CHAIN_ID_ETHEREUM,
+                eth_token,
+                leg.exit_eoa,
+                eth_router,
+                leg.tranche_usdc,
+                leg.auth_valid_after,
+                leg.auth_valid_before,
+                leg.auth_nonce,
+            );
+            let mut rs = [0u8; 64];
+            rs[0..32].copy_from_slice(&leg.auth_r);
+            rs[32..64].copy_from_slice(&leg.auth_s);
+            let avk = VerifyingKey::recover_from_prehash(
+                &ad,
+                &Signature::from_slice(&rs).unwrap(),
+                RecoveryId::try_from(leg.auth_v - 27).unwrap(),
+            )
+            .unwrap();
+            let ah = neat_coprover::merkle::keccak256(&avk.to_encoded_point(false).as_bytes()[1..65]);
+            assert_eq!(&ah[12..32], &leg.exit_eoa);
+
+            let tb_p = TrackBExitParams {
+                dest_solana_wallet: leg.dest_solana_wallet,
+                exit_recovery_eoa: parse_evm_address(&p_eth.track_b_exit.as_ref().unwrap().exit_recovery_eoa).unwrap(),
+                max_slippage_bps: 300,
+                not_before: leg.not_before,
+                auction_duration: 300,
+                max_keeper_tip_usdc: 750_000,
+                gas_drop_sol: 0,
+                salt: leg.intent_salt,
+            };
+            let id = hash_exit_intent(
+                CHAIN_ID_ETHEREUM,
+                eth_router,
+                leg.exit_eoa,
+                leg.tranche_usdc,
+                hash_exit_params(&tb_p),
+            );
+            let ivk = VerifyingKey::recover_from_prehash(
+                &id,
+                &Signature::from_slice(&leg.exit_intent_sig[0..64]).unwrap(),
+                RecoveryId::try_from(leg.exit_intent_sig[64] - 27).unwrap(),
+            )
+            .unwrap();
+            let ih = neat_coprover::merkle::keccak256(&ivk.to_encoded_point(false).as_bytes()[1..65]);
+            assert_eq!(&ih[12..32], &leg.exit_eoa);
+        }
+
+        // 3. Full Groth16 chained proving of odd $23.47 Arbitrum 1->1 auto-staggered split -> 0 dust!
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let wasm_path = repo_root.join("spikes/co-railgun/artifacts/01x02.wasm");
+        let zkey_path = repo_root.join("spikes/co-railgun/artifacts/01x02.zkey");
+        if !wasm_path.exists() || !zkey_path.exists() {
+            return;
+        }
+        let engine = RoflProverEngine::load(&wasm_path, &zkey_path).unwrap();
+        let sk = BabyJubFr::from(555666777u64);
+        let pub_key = BjjPoint::base8().mul_bjj_scalar(sk);
+        let null_key = Bn254Fr::from(888999111u64);
+        let mpk = poseidon3(pub_key.x, pub_key.y, null_key);
+        let rand_in = Bn254Fr::from(31415u64);
+        let npk = poseidon2(mpk, rand_in);
+        let token_addr = parse_evm_address(ARBITRUM_NATIVE_USDC_HEX).unwrap();
+        let token_fr = evm_address_to_fr(&token_addr);
+
+        p_arb.spending_key_scalar_dec = sk.to_string();
+        p_arb.public_key_x_dec = pub_key.x.to_string();
+        p_arb.public_key_y_dec = pub_key.y.to_string();
+        p_arb.nullifying_key_dec = null_key.to_string();
+        p_arb.npk_dec = npk.to_string();
+        p_arb.random_in_dec = rand_in.to_string();
+        p_arb.shield_forwarder = None;
+
+        let sealed = seal_job_payload(&keys.x25519_pubkey_bytes, &job_id_arb, &p_arb).unwrap();
+        let pending = PendingQueueJob {
+            job_id: job_id_arb,
+            not_before: p_arb.target_dwell_unix,
+            encrypted_payload: sealed,
+        };
+        let mut tree = PoseidonMerkleTree::new(2);
+        let shield_commit = poseidon3(npk, token_fr, Bn254Fr::from(actual_shielded_arb));
+        tree.insert_leaf(0, shield_commit);
+        tree.shields.push(ShieldRecord {
+            block_number: 1,
+            tx_hash: "0x02".to_string(),
+            tree_number: 2,
+            leaf_index: 0,
+            npk,
+            token_address: token_addr,
+            value: actual_shielded_arb,
+            commitment_hash: shield_commit,
+        });
+        let clean_ppoi = PpoiCleanSetSnapshot {
+            chain_id: CHAIN_ID_ARBITRUM,
+            tree_number: 2,
+            clean_set_root_hex: "0x01".to_string(),
+            providers: vec!["ChainalysisOFAC".to_string()],
+            fetched_at_unix: p_arb.target_dwell_unix + 5000,
+            clean_leaf_indices: HashSet::from([0]),
+            flagged_leaf_indices: HashSet::new(),
+        };
+
+        let mut total_gross_proved = 0u128;
+        for idx in 0..arb_legs.len() {
+            let out = process_sealed_job_leg(
+                &pending,
+                idx,
+                &keys,
+                &engine,
+                &tree,
+                &clean_ppoi,
+                25,
+                0,
+                None,
+                "https://arb1.arbitrum.io/rpc",
+                "https://rpc.flashbots.net/fast",
+                EnclavePolicy::default(),
+                0,
+                p_arb.target_dwell_unix + 10_000,
+                7200,
+                &logger,
+            )
+            .unwrap();
+            let RoflJobOutcome::Proved(proved) = out else {
+                panic!("leg {idx} expected Proved, got {out:?}");
+            };
+            assert_eq!(proved.exit_mode, ExitMode::CleanModeB);
+            assert_eq!(proved.total_legs, arb_legs.len());
+            assert_eq!(proved.resolved_leg.exit_eoa, arb_legs[idx].exit_eoa);
+            assert!(proved.exit_router_calldata.is_some());
+            total_gross_proved += proved.task.gross_unshield_usdc;
+            tree.insert_leaf((idx as u32) + 1, proved.task.commitment_out_0);
+        }
+        assert_eq!(
+            total_gross_proved, actual_shielded_arb,
+            "100.00% of odd shielded note exited with 0 stranded 0zk dust"
+        );
+    }
 }

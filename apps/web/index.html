@@ -90,21 +90,13 @@
                 </div>
                 <span class="badge" id="v2-asset-badge" hidden>SOL</span>
               </div>
-              <div class="v2-tier-chips" id="v2-tier-chips" role="group" aria-label="Quick tier amounts">
+              <div class="v2-tier-chips" id="v2-tier-chips" role="group" aria-label="Quick fill amounts">
                 <button type="button" data-tier-usd="25">$25</button>
                 <button type="button" data-tier-usd="50">$50</button>
                 <button type="button" data-tier-usd="100">$100</button>
-                <button type="button" data-tier-usd="250">$250</button>
                 <button type="button" data-tier-usd="500">$500</button>
                 <button type="button" data-tier-usd="1000">$1k</button>
-                <button type="button" data-tier-usd="2500">$2.5k</button>
                 <button type="button" data-tier-usd="5000">$5k</button>
-                <button type="button" data-tier-usd="10000">$10k</button>
-                <button type="button" data-tier-usd="25000">$25k</button>
-              </div>
-              <div id="v2-snap-callout" class="v2-snap-callout" hidden>
-                <p id="v2-snap-text" class="small"></p>
-                <div id="v2-snap-brackets" class="v2-snap-brackets"></div>
               </div>
               <div class="row v2-tranche-row">
                 <span id="v2-tranche-pill" class="v2-inline-meta">Estimating…</span>
@@ -195,8 +187,8 @@
                 </div>
                 <span id="v2-quote-fee-pill" class="badge">Estimating…</span>
               </div>
-              <p id="v2-mismatch-warn" class="v2-mismatch-warn" hidden></p>
-              <p id="v2-fee-summary" class="small">Fetching live Native USDC quote…</p>
+              <p id="v2-auto-stagger-note" class="v2-auto-stagger-note" hidden></p>
+              <p id="v2-fee-summary" class="small">Fetching live quote…</p>
               <details id="v2-details-drawer">
                 <summary>Fee breakdown, attestation &amp; recovery</summary>
                 <div id="v2-fee-breakdown" class="zk-quote-rows"></div>
@@ -628,7 +620,7 @@
         <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
         ><span id="banner-legs"></span>
       </button>
-      <footer><i data-icon="shield"></i>Zero custody · Burned-admin Intel TDX · 18 Lean 4 proofs</footer>
+      <footer><i data-icon="shield"></i>Zero custody · Burned-admin Intel TDX · 20 Lean 4 proofs</footer>
     </main>
     <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
       <div id="vault-bar">
