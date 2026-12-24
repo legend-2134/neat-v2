@@ -1593,3 +1593,532 @@ dialog details {
   #v2-route-panel .v2-timing-row{flex-direction:column;align-items:stretch;gap:6px}
   #v2-route-panel .v2-timing-toggle{max-width:none}
 }
+
+/* ============================================================================
+   Neo-Tactile Frosted Glass Theme (Studio Light + Porcelain Cards + Cobalt/Cyan)
+   ============================================================================ */
+:root {
+  --nt-cobalt: #467bf6;
+  --nt-cobalt-hi: #6196ff;
+  --nt-cobalt-lo: #3566e8;
+  --nt-cyan: #5be4ff;
+  --nt-ink-dark: #0f172a;
+  --nt-muted-dark: #52627a;
+}
+
+html {
+  background: #0d121b;
+}
+
+body {
+  background:
+    radial-gradient(920px 680px at 10% 0%, rgba(196, 218, 242, 0.36) 0%, rgba(126, 154, 186, 0.14) 36%, transparent 66%),
+    radial-gradient(680px 560px at 56% 74%, rgba(91, 228, 255, 0.16) 0%, transparent 62%),
+    radial-gradient(760px 620px at 90% 92%, rgba(70, 123, 246, 0.16) 0%, transparent 62%),
+    linear-gradient(135deg, #232f40 0%, #151c28 48%, #0b0f17 100%);
+  background-attachment: fixed;
+}
+
+header {
+  background: rgba(17, 24, 36, 0.42);
+  backdrop-filter: blur(22px) saturate(135%);
+  -webkit-backdrop-filter: blur(22px) saturate(135%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+h1 {
+  color: #f4f7fc;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+
+h1 svg {
+  border-radius: 9px;
+  box-shadow:
+    0 6px 16px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+#v2-header-status {
+  background: rgba(16, 25, 38, 0.62);
+  border: 1px solid rgba(91, 228, 255, 0.34);
+  color: #cdf5ff;
+  box-shadow:
+    0 6px 18px rgba(4, 10, 20, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+#v2-header-status:before {
+  background: var(--nt-cyan);
+  box-shadow: 0 0 10px var(--nt-cyan);
+}
+
+#connect {
+  border-radius: 999px;
+  padding: 8px 16px;
+  background: linear-gradient(180deg, #ffffff 0%, #e5edf7 100%);
+  color: var(--nt-ink-dark);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow:
+    0 8px 20px -6px rgba(6, 12, 24, 0.52),
+    inset 0 1px 0 #ffffff;
+}
+
+#connect:hover:enabled {
+  background: linear-gradient(180deg, #ffffff 0%, #eff4fb 100%);
+  border-color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow:
+    0 12px 24px -6px rgba(6, 12, 24, 0.6),
+    inset 0 1px 0 #ffffff;
+}
+
+#activity {
+  border-radius: 999px;
+  padding: 8px 15px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e6eef8;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+#activity:hover:enabled {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.28);
+  transform: translateY(-1px);
+}
+
+/* Main Frosted-Glass Neo-Tactile Chassis */
+main {
+  width: min(484px, calc(100% - 24px));
+}
+
+main > article {
+  position: relative;
+  border-radius: 30px;
+  padding: 18px;
+  background: linear-gradient(
+    155deg,
+    rgba(218, 232, 248, 0.28) 0%,
+    rgba(148, 174, 204, 0.17) 44%,
+    rgba(32, 46, 66, 0.48) 100%
+  );
+  backdrop-filter: blur(30px) saturate(140%);
+  -webkit-backdrop-filter: blur(30px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.30);
+  box-shadow:
+    0 34px 72px -14px rgba(4, 9, 19, 0.72),
+    0 12px 42px -10px rgba(91, 228, 255, 0.24),
+    inset 0 1px 1px rgba(255, 255, 255, 0.52),
+    inset -1px -1px 22px rgba(91, 228, 255, 0.18);
+}
+
+/* Tactile Porcelain Inner Cards */
+#v2-route-panel {
+  gap: 12px;
+}
+
+#v2-route-panel .asset,
+#v2-route-panel .preview {
+  border-radius: 20px;
+  padding: 15px 16px;
+  background: linear-gradient(180deg, rgba(246, 249, 253, 0.95) 0%, rgba(226, 233, 244, 0.91) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  color: var(--nt-ink-dark);
+  box-shadow:
+    0 14px 28px -10px rgba(8, 16, 30, 0.40),
+    inset 0 1px 0 #ffffff;
+}
+
+#v2-route-panel .asset > .row:first-child,
+#v2-route-panel .asset label,
+#v2-route-panel .asset p,
+#v2-route-panel .asset .small,
+#v2-route-panel .asset .balance,
+#v2-route-panel .asset .v2-inline-meta,
+#v2-route-panel .asset .v2-refund-drawer summary,
+#v2-route-panel .preview .small,
+#v2-route-panel .preview .muted,
+#v2-route-panel .preview .v2-inline-meta,
+#v2-route-panel .preview .v2-quote-kicker,
+#v2-route-panel .preview .v2-quote-sub,
+#v2-route-panel .preview .v2-quote-arrow,
+#v2-route-panel .preview #v2-details-drawer summary {
+  color: var(--nt-muted-dark);
+}
+
+#v2-route-panel .asset strong,
+#v2-route-panel .preview strong,
+#v2-route-panel .preview code {
+  color: var(--nt-ink-dark);
+}
+
+#v2-route-panel .amount input {
+  color: var(--nt-ink-dark);
+  font-size: 32px;
+  font-weight: 650;
+}
+
+#v2-route-panel .amount input::placeholder {
+  color: #8a99b0;
+}
+
+#v2-route-panel .v2-tranche-row {
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  padding-top: 6px;
+}
+
+/* Recessed inputs inside porcelain cards */
+#v2-route-panel .v2-dest-row input,
+#v2-route-panel .v2-refund-drawer input,
+#v2-route-panel .v2-bulk-box textarea,
+#v2-route-panel .v2-recovery-box input {
+  background: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  border-radius: 13px;
+  color: var(--nt-ink-dark);
+  box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.07);
+}
+
+#v2-route-panel .v2-dest-row input::placeholder,
+#v2-route-panel .v2-refund-drawer input::placeholder,
+#v2-route-panel .v2-bulk-box textarea::placeholder {
+  color: #7d8ca3;
+}
+
+#v2-route-panel .v2-dest-row input:focus,
+#v2-route-panel .v2-refund-drawer input:focus,
+#v2-route-panel .v2-bulk-box textarea:focus {
+  border-color: var(--nt-cobalt);
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 0 0 3px rgba(70, 123, 246, 0.18);
+}
+
+/* Deep Matte-Charcoal Pill Docks (SOL/USDC Toggle + Quick Chips + Privacy Delay) */
+#v2-route-panel .v2-asset-toggle {
+  padding: 3px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #1b2432 0%, #242f40 100%);
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.42),
+    0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+#v2-route-panel .v2-asset-toggle button {
+  border-radius: 999px;
+  min-height: 28px;
+  padding: 4px 12px;
+  color: #9cb0c9;
+  font-weight: 600;
+}
+
+#v2-route-panel .v2-asset-toggle button:hover:enabled {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+#v2-route-panel .v2-asset-toggle button[aria-pressed="true"] {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  color: #ffffff;
+  box-shadow:
+    0 4px 12px rgba(61, 113, 245, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+#v2-route-panel .v2-tier-chips {
+  padding: 4px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #1b2432 0%, #242f40 100%);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.42),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+#v2-route-panel .v2-tier-chips button {
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid transparent;
+  color: #c6d4e6;
+  font-weight: 600;
+}
+
+#v2-route-panel .v2-tier-chips button:hover:enabled {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#v2-route-panel .v2-tier-chips button[aria-pressed="true"] {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  border-color: rgba(145, 200, 255, 0.55);
+  color: #ffffff;
+  box-shadow:
+    0 4px 14px rgba(61, 113, 245, 0.55),
+    0 0 0 1px rgba(91, 228, 255, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+/* Recipient Split links & Bulk Box */
+#v2-route-panel .v2-split-actions .link {
+  color: var(--nt-cobalt-lo);
+  font-weight: 650;
+}
+
+#v2-route-panel .v2-split-actions .link:hover {
+  color: var(--nt-cobalt);
+}
+
+#v2-route-panel .v2-share-badge {
+  background: #1f2939;
+  color: #e2eeff;
+  border: 1px solid rgba(15, 23, 42, 0.15);
+}
+
+#v2-route-panel .v2-dest-remove {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: var(--nt-muted-dark);
+}
+
+#v2-route-panel .v2-dest-remove:hover:enabled {
+  background: rgba(15, 23, 42, 0.12);
+  color: var(--nt-ink-dark);
+}
+
+#v2-route-panel .v2-bulk-box {
+  background: rgba(15, 23, 42, 0.045);
+  border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+#v2-route-panel .v2-bulk-box button,
+#v2-route-panel #v2-reroll-split,
+#v2-route-panel .v2-recovery-box button,
+#v2-route-panel .v2-confirm-card button {
+  background: linear-gradient(180deg, #ffffff 0%, #e5edf7 100%);
+  color: var(--nt-ink-dark);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 11px;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.08);
+}
+
+#v2-route-panel .v2-bulk-box button:hover:enabled,
+#v2-route-panel #v2-reroll-split:hover:enabled,
+#v2-route-panel .v2-recovery-box button:hover:enabled,
+#v2-route-panel .v2-confirm-card button:hover:enabled {
+  background: #ffffff;
+  border-color: var(--nt-cobalt);
+}
+
+/* Privacy Delay Dock (sits on the frosted glass between cards) */
+#v2-route-panel .v2-timing-label {
+  color: #dce7f5;
+  font-weight: 550;
+}
+
+#v2-route-panel .v2-timing-toggle {
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(16, 24, 36, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.4),
+    0 6px 18px rgba(4, 9, 19, 0.25);
+}
+
+#v2-route-panel .v2-timing-toggle button {
+  border-radius: 999px;
+  color: #adc0d8;
+  font-weight: 550;
+}
+
+#v2-route-panel .v2-timing-toggle button:hover:enabled {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+#v2-route-panel .v2-timing-toggle button[aria-pressed="true"] {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  color: #ffffff;
+  box-shadow:
+    0 5px 14px rgba(61, 113, 245, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+/* Quote Summary Card */
+#v2-route-panel #v2-quote-deposit {
+  color: var(--nt-ink-dark);
+  font-size: 16px;
+}
+
+#v2-route-panel #v2-quote-receive {
+  color: #0b6e58;
+  font-size: 16px;
+}
+
+#v2-route-panel #v2-quote-fee-pill {
+  border-radius: 999px;
+  background: linear-gradient(180deg, #1b2a3e 0%, #142031 100%);
+  border: 1px solid rgba(91, 228, 255, 0.42);
+  color: #79ebff;
+  font-weight: 600;
+  box-shadow:
+    0 4px 14px rgba(10, 22, 40, 0.22),
+    0 0 12px -4px rgba(91, 228, 255, 0.45);
+}
+
+#v2-route-panel .v2-auto-stagger-note {
+  background: rgba(70, 123, 246, 0.10);
+  border: 1px solid rgba(70, 123, 246, 0.26);
+  color: #1d449e;
+  border-radius: 12px;
+  font-weight: 500;
+}
+
+#v2-route-panel #v2-details-drawer summary {
+  border-top: 1px solid rgba(15, 23, 42, 0.09);
+  padding-top: 8px;
+}
+
+#v2-route-panel .v2-divider {
+  background: rgba(15, 23, 42, 0.10);
+}
+
+#v2-route-panel .zk-quote-rows .row,
+#v2-route-panel .zk-quote-rows span {
+  color: var(--nt-muted-dark);
+}
+
+#v2-route-panel .zk-quote-rows strong,
+#v2-route-panel .zk-quote-rows code {
+  color: var(--nt-ink-dark);
+}
+
+/* Twin Neo-Tactile Pill CTAs ("active" Cobalt Blue + "default" Frosted White) */
+#v2-route-panel .v2-cta-stack {
+  gap: 10px;
+  margin-top: 4px;
+}
+
+#v2-route-panel button.primary {
+  min-height: 48px;
+  border-radius: 999px;
+  border: 1px solid rgba(145, 198, 255, 0.55);
+  background: linear-gradient(180deg, #5e94ff 0%, #3b6ef4 100%);
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+  box-shadow:
+    0 16px 30px -6px rgba(59, 110, 244, 0.65),
+    0 0 24px -8px rgba(91, 228, 255, 0.45),
+    inset 0 1px 1px rgba(255, 255, 255, 0.55);
+}
+
+#v2-route-panel button.primary:hover:enabled {
+  background: linear-gradient(180deg, #6ba0ff 0%, #4678f8 100%);
+  border-color: rgba(185, 224, 255, 0.8);
+  transform: translateY(-2px);
+  box-shadow:
+    0 20px 34px -6px rgba(59, 110, 244, 0.75),
+    0 0 28px -6px rgba(91, 228, 255, 0.55),
+    inset 0 1px 1px rgba(255, 255, 255, 0.68);
+}
+
+#v2-route-panel .v2-wallet-secondary {
+  min-height: 44px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #ffffff 0%, #e4ecf6 100%);
+  border: 1px solid rgba(255, 255, 255, 0.92);
+  color: var(--nt-ink-dark);
+  font-weight: 600;
+  box-shadow:
+    0 12px 24px -8px rgba(7, 15, 28, 0.48),
+    inset 0 1px 0 #ffffff;
+}
+
+#v2-route-panel .v2-wallet-secondary:hover:enabled {
+  background: linear-gradient(180deg, #ffffff 0%, #eff4fb 100%);
+  border-color: #ffffff;
+  color: var(--nt-ink-dark);
+  transform: translateY(-2px);
+  box-shadow:
+    0 16px 28px -8px rgba(7, 15, 28, 0.58),
+    inset 0 1px 0 #ffffff;
+}
+
+#v2-route-panel .v2-disclosure {
+  color: rgba(226, 236, 248, 0.78);
+  margin-top: 2px;
+}
+
+#v2-status {
+  color: #e6f0fc;
+  background: rgba(15, 23, 36, 0.58);
+  border: 1px solid rgba(91, 228, 255, 0.25);
+  border-radius: 14px;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+
+#v2-status.bad {
+  border-color: rgba(255, 112, 112, 0.45);
+  color: #ffd0d0;
+}
+
+/* Deposit Address & Confirmation Card inside Neo-Tactile theme */
+#v2-route-panel .v2-deposit-box {
+  background: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  border-radius: 15px;
+}
+
+#v2-route-panel .v2-deposit-box .address-pill {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 11px;
+  padding: 6px 8px;
+}
+
+#v2-route-panel .v2-deposit-box .pill,
+#v2-route-panel .v2-confirm-card .pill {
+  background: #1b283b;
+  border-color: rgba(91, 228, 255, 0.36);
+  color: #79ebff;
+}
+
+#v2-route-panel #v2-private-backup {
+  background: linear-gradient(180deg, #273449 0%, #1b2535 100%);
+  color: #fef3c7;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+#v2-route-panel #v2-receipt-pre {
+  background: #141c29;
+  color: #dbe7f6;
+  border-radius: 12px;
+  padding: 10px;
+}
+
+footer {
+  color: rgba(210, 224, 240, 0.72);
+  justify-content: center;
+  margin-top: 14px;
+}
+
+/* Frosted Neo-Tactile Dialogs (Activity, Wallet Connect picker, etc.) */
+dialog {
+  background: linear-gradient(160deg, rgba(28, 39, 56, 0.92) 0%, rgba(16, 23, 35, 0.95) 100%);
+  backdrop-filter: blur(26px);
+  -webkit-backdrop-filter: blur(26px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 26px;
+  box-shadow:
+    0 32px 70px rgba(3, 8, 18, 0.75),
+    0 0 36px -10px rgba(91, 228, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+:focus-visible {
+  outline: 2px solid var(--nt-cyan);
+  outline-offset: 2px;
+}
