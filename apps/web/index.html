@@ -39,7 +39,14 @@
           </g></svg
         >Neat
       </h1>
-      <div id="v2-header-status" class="pill live">Intel TDX Attested · Immutable</div>
+      <button
+        id="v2-header-status"
+        class="pill live"
+        type="button"
+        title="Inspect live Intel TDX attestation, replica health & immutable contracts"
+      >
+        Intel TDX Attested · Immutable
+      </button>
       <div id="rails" class="pill" hidden>
         <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
       </div>
@@ -637,8 +644,85 @@
         <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
         ><span id="banner-legs"></span>
       </button>
-      <footer><i data-icon="shield"></i>Zero custody · Intel TDX Enclave · Dual-Gate Screening · 22 Lean 4 model proofs</footer>
+      <footer>
+        <span class="footer-meta"><i data-icon="shield"></i>Zero custody · Dual-Gate Screening · 22 Lean 4 model proofs</span>
+        <span class="footer-links">
+          <button id="open-verify-btn" class="link" type="button">Status &amp; Verify</button>
+          <span aria-hidden="true">·</span>
+          <button id="open-terms-btn" class="link" type="button">Terms of Use</button>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/legend-2134/neat-v2" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </span>
+      </footer>
     </main>
+    <dialog id="verify-dialog" aria-labelledby="verify-dialog-title" class="v2-modal">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="verify-dialog-title">Live Status &amp; Verification</h2>
+          <p class="small">Real-time browser checks against Oasis Sapphire Mainnet &amp; Intel TDX replicas</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body">
+        <section class="v2-verify-section">
+          <div class="row">
+            <strong>Live System Health</strong>
+            <button id="verify-recheck-btn" type="button">Re-check live</button>
+          </div>
+          <div id="verify-live-rows" class="zk-quote-rows">
+            <div class="row"><span>Checking live enclaves &amp; Sapphire queue…</span><strong class="mono">—</strong></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <strong>Burned-Admin Intel TDX Enclave (`v2.4.2`)</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>ROFL App ID</span><code class="mono">rofl1qzevs8rx9syapufr4zuc88c24xsxx6ltfu4fe840</code></div>
+            <div class="row">
+              <span>App Admin (Burned Forever)</span>
+              <a class="mono" href="https://explorer.oasis.io/mainnet/sapphire/tx/783b513a5a45b69ae69361d7ddb6a9fcf752e5a5515c890880fbf6caa6dbd2f4" target="_blank" rel="noopener noreferrer">0x0000…0000 · Round 17234979 ↗</a>
+            </div>
+            <div class="row"><span>Pinned OCI Digest</span><code class="mono">v2.4.2@sha256:7d1f810e…3a2d15</code></div>
+            <div class="row"><span>Attested X25519 Pubkey</span><code class="mono" id="verify-x25519-val">0x4bb0f7b7…0abe483f</code></div>
+            <div class="row"><span>Formal Model Proofs</span><a href="https://github.com/legend-2134/neat-v2/tree/feat/v2-one-click/formal/NeatV2" target="_blank" rel="noopener noreferrer">22/22 Lean 4 theorems (0 sorry) ↗</a></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <strong>5 Immutable Contracts (Sourcify <code>exact_match</code>)</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>Arbitrum ShieldForwarderFactory</span><a class="mono" href="https://repo.sourcify.dev/42161/0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF" target="_blank" rel="noopener noreferrer">0x33b1…3DCF ↗</a></div>
+            <div class="row"><span>Arbitrum NeatExitRouter</span><a class="mono" href="https://repo.sourcify.dev/42161/0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4" target="_blank" rel="noopener noreferrer">0x3eF2…eaf4 ↗</a></div>
+            <div class="row"><span>Ethereum ShieldForwarderFactory</span><a class="mono" href="https://repo.sourcify.dev/1/0x9a233b1b15f0457D05838d232aD84208874175B1" target="_blank" rel="noopener noreferrer">0x9a23…75B1 ↗</a></div>
+            <div class="row"><span>Ethereum NeatExitRouter</span><a class="mono" href="https://repo.sourcify.dev/1/0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e" target="_blank" rel="noopener noreferrer">0x57E4…974e ↗</a></div>
+            <div class="row"><span>Sapphire NeatJobQueue (16 KiB)</span><a class="mono" href="https://repo.sourcify.dev/23294/0x0571Bb4F988412E3d574df5f98E171a155ef84dd" target="_blank" rel="noopener noreferrer">0x0571…84dd ↗</a></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <div class="row">
+            <strong>Reproduce TDX Measurements Locally (60s)</strong>
+            <button id="verify-copy-cmd" type="button">Copy</button>
+          </div>
+          <pre id="verify-cli-cmd" class="v2-verify-pre">git clone https://github.com/legend-2134/neat-v2.git
+cd neat-v2/deploy/rofl &amp;&amp; cp rofl.yaml.template rofl.yaml
+oasis rofl build --deployment mainnet-v24 --verify</pre>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="terms-dialog" aria-labelledby="terms-dialog-title" class="v2-modal">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="terms-dialog-title">Terms of Use</h2>
+          <p class="small">Last updated December 27, 2026 · Non-custodial interface</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body v2-terms-body">
+        <p><strong>1. Non-Custodial Interface Only.</strong> Neat (<code>www.neat.exchange</code>) is a static, client-side web interface for interacting with immutable, ownerless smart contracts on Arbitrum One, Ethereum Mainnet, and Oasis Sapphire alongside burned-admin Intel TDX enclaves and third-party liquidity bridges (NEAR Intents, MayanSwift, Railgun). Neat never holds custody of your funds, private keys, or balances.</p>
+        <p><strong>2. Self-Custody &amp; Recovery Backups.</strong> Before closing a one-time deposit session, you are solely responsible for downloading and securely storing your private recovery backup (<code>neat-PRIVATE-recovery-*.json</code>). Never share your private backup. Lost backup keys cannot be recovered by Neat.</p>
+        <p><strong>3. Prohibited Uses &amp; Restricted Jurisdictions.</strong> You may not use Neat for money laundering, terrorist financing, sanctions evasion, ransomware, exploit proceeds, or any unlawful activity. Access is prohibited from comprehensively sanctioned jurisdictions (including Cuba, Iran, North Korea, Syria, Russia, Belarus, and the Crimea, Donetsk, and Luhansk regions) and by any person or wallet listed on U.S. OFAC SDN or equivalent sanctions lists.</p>
+        <p><strong>4. Automated Dual-Gate Screening &amp; Refunds.</strong> Deposits are automatically screened inside the Intel TDX enclave against official OFAC SDN lists and risk intelligence feeds (0-hop and 1-hop Solana origin screening prior to shielding) and mandatory Railgun PPOI clean-set checks prior to exit. Flagged deposits are denied privacy routing and automatically refunded back to the originating Solana wallet after the on-chain timelock (minus network/bridge fees).</p>
+        <p><strong>5. Experimental Software &amp; No Warranty.</strong> Smart contracts, zero-knowledge proofs, cross-chain bridges, and TEE hardware carry inherent technical, market, and slippage risks. Formal proofs in Lean 4 apply strictly to their mathematical models and do not constitute a warranty or legal certification. Neat is provided "AS IS" without warranties of any kind; by using this interface you assume all risks and confirm compliance with your local laws.</p>
+      </div>
+    </dialog>
     <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
       <div id="vault-bar">
         <div class="row">

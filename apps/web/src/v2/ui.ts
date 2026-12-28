@@ -1613,6 +1613,155 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("v2-rec-rederive")?.addEventListener("click", () => void handleSelfSweepRecovery());
   $("v2-rec-open-v1")?.addEventListener("click", () => deps.openV1VaultRecovery());
 
+  // Live Status & Verification + Terms of Use modals (zero innerHTML — pure DOM textContent)
+  const verifyDialog = document.getElementById("verify-dialog") as HTMLDialogElement | null;
+  const termsDialog = document.getElementById("terms-dialog") as HTMLDialogElement | null;
+
+  function appendVerifyRow(container: HTMLElement, label: string, value: string, cls?: string) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const val = document.createElement("strong");
+    val.className = cls ? `mono ${cls}` : "mono";
+    val.textContent = value;
+    row.append(span, val);
+    container.appendChild(row);
+  }
+
+  async function runLiveStatusVerification() {
+    const rowsEl = $("verify-live-rows");
+    const btn = $<HTMLButtonElement>("verify-recheck-btn");
+    if (!rowsEl) return;
+    rowsEl.replaceChildren();
+    appendVerifyRow(rowsEl, "Probing live Intel TDX replicas & Sapphire…", "checking");
+    if (btn) btn.disabled = true;
+
+    try {
+      const replicaChecks = await Promise.all(
+        cfg.roflRelayUrls.map(async (rawUrl, idx) => {
+          const base = rawUrl.replace(/\/+$/, "");
+          const t0 = performance.now();
+          try {
+            const res = await fetch(`${base}/health`, {
+              cache: "no-store",
+              credentials: "omit",
+              signal: AbortSignal.timeout(8_000),
+            });
+            const ms = Math.round(performance.now() - t0);
+            if (!res.ok) return { idx, ok: false, ms, pubkey: "" };
+            const body = (await res.json()) as { status?: string; neat_x25519_pubkey?: string };
+            return {
+              idx,
+              ok: body.status === "ok" && typeof body.neat_x25519_pubkey === "string",
+              ms,
+              pubkey: (body.neat_x25519_pubkey || "").toLowerCase(),
+            };
+          } catch {
+            return { idx, ok: false, ms: Math.round(performance.now() - t0), pubkey: "" };
+          }
+        }),
+      );
+
+      let pendingText = "unreachable";
+      let pendingOk = false;
+      try {
+        const rpcRes = await fetch(cfg.sapphireRpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_call",
+            params: [{ to: cfg.sapphireJobQueueAddress, data: "0xea70b4af" }, "latest"],
+          }),
+          cache: "no-store",
+          credentials: "omit",
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (rpcRes.ok) {
+          const j = (await rpcRes.json()) as { result?: string };
+          if (typeof j.result === "string" && j.result.startsWith("0x")) {
+            pendingText = `${BigInt(j.result).toString()} pending`;
+            pendingOk = true;
+          }
+        }
+      } catch {
+        // leave unreachable
+      }
+
+      let sapphirePubkey = "";
+      try {
+        const meta = await ensureEnclaveDiscovery();
+        sapphirePubkey = meta.x25519PubkeyHex.toLowerCase();
+      } catch {
+        // leave empty
+      }
+
+      rowsEl.replaceChildren();
+      for (const rc of replicaChecks) {
+        appendVerifyRow(
+          rowsEl,
+          `TDX Replica ${rc.idx === 0 ? "0 (m360)" : "2 (m361)"}`,
+          rc.ok ? `ONLINE · ${rc.ms} ms` : "OFFLINE",
+          rc.ok ? "ok" : "bad",
+        );
+      }
+
+      const livePubs = replicaChecks.filter((r) => r.ok && r.pubkey).map((r) => r.pubkey);
+      const allAgree =
+        livePubs.length > 0 &&
+        livePubs.every((p) => p === livePubs[0]) &&
+        (!sapphirePubkey || sapphirePubkey === livePubs[0]);
+      appendVerifyRow(
+        rowsEl,
+        "On-Chain ↔ Enclave Key Match",
+        allAgree ? `MATCHED (${fmtShortHex(livePubs[0], 8, 6)})` : "UNVERIFIED",
+        allAgree ? "ok" : "bad",
+      );
+      appendVerifyRow(
+        rowsEl,
+        "Sapphire NeatJobQueue",
+        pendingOk ? `ONLINE · ${pendingText}` : pendingText,
+        pendingOk ? "ok" : "bad",
+      );
+      const xEl = $("verify-x25519-val");
+      if (xEl && livePubs[0]) xEl.textContent = fmtShortHex(livePubs[0], 10, 8);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openVerifyModal() {
+    if (!verifyDialog) return;
+    if (!verifyDialog.open) verifyDialog.showModal();
+    void runLiveStatusVerification();
+  }
+
+  function openTermsModal() {
+    if (!termsDialog) return;
+    if (!termsDialog.open) termsDialog.showModal();
+  }
+
+  $("v2-header-status")?.addEventListener("click", openVerifyModal);
+  $("open-verify-btn")?.addEventListener("click", openVerifyModal);
+  $("open-terms-btn")?.addEventListener("click", openTermsModal);
+  $("verify-recheck-btn")?.addEventListener("click", () => void runLiveStatusVerification());
+  $("verify-copy-cmd")?.addEventListener("click", () => {
+    const cmd = $("verify-cli-cmd")?.textContent?.trim() || "";
+    void copyTextWithFeedback($<HTMLButtonElement>("verify-copy-cmd"), cmd);
+  });
+
+  for (const dlg of [verifyDialog, termsDialog]) {
+    if (!dlg) continue;
+    dlg.querySelectorAll("[data-close-v2]").forEach((el) => {
+      el.addEventListener("click", () => dlg.close());
+    });
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target === dlg) dlg.close();
+    });
+  }
+
   // Reactive Solana wallet subscription (single source of truth)
   subscribeSolanaWallet((st) => {
     solPubkey = st.connected ? st.pubkey : "";

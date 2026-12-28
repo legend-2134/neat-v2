@@ -1639,12 +1639,24 @@ h1 svg {
 }
 
 #v2-header-status {
+  min-height: 30px;
+  padding: 5px 12px;
   background: rgba(16, 25, 38, 0.62);
   border: 1px solid rgba(91, 228, 255, 0.32);
   color: #c8f3ff;
+  cursor: pointer;
   box-shadow:
     0 6px 18px rgba(4, 10, 20, 0.36),
     inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+#v2-header-status:hover {
+  background: rgba(24, 38, 56, 0.78);
+  border-color: rgba(91, 228, 255, 0.62);
+  transform: translateY(-1px);
+  box-shadow:
+    0 8px 20px rgba(4, 10, 20, 0.48),
+    0 0 16px -4px rgba(91, 228, 255, 0.45);
 }
 
 #v2-header-status:before {
@@ -2104,8 +2116,178 @@ main > article {
 
 footer {
   color: rgba(196, 212, 232, 0.68);
+  flex-direction: column;
   justify-content: center;
+  gap: 6px;
   margin-top: 14px;
+  text-align: center;
+}
+
+footer .footer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+footer .footer-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+footer .footer-links .link,
+footer .footer-links a {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #9dc5f8;
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+}
+
+footer .footer-links .link:hover,
+footer .footer-links a:hover {
+  color: #79ebff;
+  text-decoration: underline;
+  background: transparent;
+}
+
+/* Live Status & Verify + Terms of Use Modals */
+dialog.v2-modal {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(86vh, 760px);
+  padding: 20px;
+  color: var(--nt-ink);
+  overflow-y: auto;
+}
+
+dialog.v2-modal::backdrop {
+  background: rgba(5, 9, 17, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.v2-modal-head {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.v2-modal-head h2 {
+  font-size: 18px;
+  color: #f3f7fd;
+}
+
+.v2-modal-head .small {
+  font-size: 12px;
+  color: var(--nt-muted);
+  margin-top: 2px;
+}
+
+.v2-modal-head [data-close-v2] {
+  min-height: 34px;
+  padding: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.v2-modal-body {
+  display: grid;
+  gap: 12px;
+}
+
+.v2-verify-section {
+  display: grid;
+  gap: 8px;
+  padding: 13px 14px;
+  border-radius: 16px;
+  background: rgba(10, 16, 26, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.v2-verify-section > .row {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.v2-verify-section button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: rgba(210, 226, 246, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #edf3fc;
+}
+
+.v2-verify-section button:hover:enabled {
+  border-color: rgba(91, 228, 255, 0.55);
+  background: rgba(210, 226, 246, 0.22);
+}
+
+.v2-verify-section .zk-quote-rows .row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.v2-verify-section .zk-quote-rows .row:last-child {
+  border-bottom: none;
+}
+
+.v2-verify-section a {
+  color: #79ebff;
+  text-decoration: none;
+}
+
+.v2-verify-section a:hover {
+  text-decoration: underline;
+}
+
+.v2-verify-section .ok {
+  color: #6ceaff;
+}
+
+.v2-verify-section .bad {
+  color: #ff9494;
+}
+
+.v2-verify-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(6, 10, 18, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #d6e6fa;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.v2-terms-body p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #c9d8ea;
+}
+
+.v2-terms-body strong {
+  color: #f3f7fd;
+}
+
+.v2-terms-body code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #9de8ff;
 }
 
 /* Frosted Neo-Tactile Dialogs */
