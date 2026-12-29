@@ -2450,3 +2450,35 @@ footer .footer-ca-btn {
 footer .footer-ca-btn:hover {
   background: rgba(98, 232, 255, 0.22);
 }
+
+button.header-ca-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  background: rgba(12, 18, 30, 0.78);
+  border: 1px solid rgba(98, 232, 255, 0.26);
+  color: #dbe8f8;
+  font-size: 12px;
+  padding: 5px 11px;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+button.header-ca-pill:hover {
+  border-color: rgba(98, 232, 255, 0.55);
+  background: rgba(18, 29, 48, 0.92);
+  box-shadow: 0 0 18px -6px rgba(98, 232, 255, 0.45);
+}
+
+button.header-ca-pill .header-ca-tag {
+  color: #79ebff;
+  font-weight: 700;
+}
+
+button.header-ca-pill .header-ca-action {
+  color: #9dc5f8;
+  font-size: 11px;
+  font-weight: 600;
+  padding-left: 4px;
+  border-left: 1px solid rgba(157, 197, 248, 0.22);
+}

@@ -1863,6 +1863,21 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const ca = $("footer-ca-val")?.textContent?.trim() || "";
     void copyTextWithFeedback($<HTMLButtonElement>("footer-ca-copy"), ca);
   });
+  $("header-ca-copy")?.addEventListener("click", () => {
+    const ca = $("footer-ca-val")?.textContent?.trim() || "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";
+    const lbl = $("header-ca-label");
+    void navigator.clipboard
+      ?.writeText(ca)
+      .then(() => {
+        if (!lbl) return;
+        const orig = lbl.textContent;
+        lbl.textContent = "Copied!";
+        window.setTimeout(() => {
+          lbl.textContent = orig || "Copy CA";
+        }, 1500);
+      })
+      .catch(() => undefined);
+  });
 
   for (const dlg of [howDialog, verifyDialog, termsDialog]) {
     if (!dlg) continue;
