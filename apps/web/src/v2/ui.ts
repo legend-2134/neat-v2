@@ -60,6 +60,7 @@ import {
 import { solveHashcashPowAsync } from "./pow";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
+  buildNearIntentsAppFees,
   checkSolanaDepositArrived,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsExactInputQuote,
@@ -672,6 +673,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const estExitLegs = splitCount > 1 ? splitCount : q.autoStaggerEligible ? 2 : 1;
       detailEl.append(
         makeInfoRow("Leg 1 Bridge", q.leg1BridgeLabel),
+        ...(q.leg1FeeBps > 0
+          ? [makeInfoRow("Neat Interface Fee", `${(q.leg1FeeBps / 100).toFixed(2)}% (Leg 1)`)]
+          : []),
         makeInfoRow("Quote Window", `${Math.round(V2_DEPOSIT_QUOTE_VALIDITY_SECS / 60)} min (one-time address)`),
         makeInfoRow(
           "Shielded Allocation",
@@ -1215,6 +1219,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         amountBaseUnits: parsed.baseUnits,
         predictedForwarder,
         refundSolAddress: effectiveRefundSol,
+        appFees: buildNearIntentsAppFees(cfg),
         validitySecs: V2_DEPOSIT_QUOTE_VALIDITY_SECS,
       });
 

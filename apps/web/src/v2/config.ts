@@ -223,6 +223,8 @@ export interface V2RuntimeConfig {
   leg1AppFeeBps: number;
   feeSolAddress: string;
   feeEvmAddress: string;
+  /** Optional secondary NEAR Intents `appFees` recipient (lowercase `0x...` / 64-hex implicit / `.near`) for 50% buy-and-burn split. */
+  burnFeeRecipient: string;
 }
 
 /** Parse comma- or whitespace-separated ROFL replica relay URLs into a deduplicated ordered list. */
@@ -309,6 +311,7 @@ export function getV2Config(): V2RuntimeConfig {
     leg1AppFeeBps,
     feeSolAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_SOL_ADDRESS),
     feeEvmAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_EVM_ADDRESS),
+    burnFeeRecipient: cleanEnv(import.meta.env.VITE_NEAT_BURN_FEE_RECIPIENT),
   };
 }
 

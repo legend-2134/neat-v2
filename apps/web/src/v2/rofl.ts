@@ -702,6 +702,46 @@ export async function fetchNearIntentsDepositQuote(params: {
   };
 }
 
+export interface NearIntentsAppFee {
+  /** NEAR-compatible `intents.near` account ID (lowercase `0x...` EVM address, 64-hex implicit account, or `.near` account). */
+  recipient: string;
+  /** Fee in basis points (100 = 1.00%). */
+  fee: number;
+}
+
+function normalizeNearIntentsFeeRecipient(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (/^0x[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return s.toLowerCase();
+  if (/^[a-z0-9._-]+\.near$/i.test(s)) return s.toLowerCase();
+  return "";
+}
+
+/**
+ * Builds NEAR Intents 1Click `appFees` entries from runtime config.
+ * Uses lowercase `feeEvmAddress` (`0x...`) so accrued fees are directly claimable on `intents.near`
+ * via the treasury EVM wallet. When `burnFeeRecipient` is set, splits fees 50/50 cleanly.
+ */
+export function buildNearIntentsAppFees(
+  cfg: Pick<V2RuntimeConfig, "leg1AppFeeBps" | "feeEvmAddress" | "burnFeeRecipient">,
+): NearIntentsAppFee[] {
+  const totalBps = Math.max(0, Math.min(500, Math.floor(cfg.leg1AppFeeBps || 0)));
+  if (totalBps <= 0) return [];
+  const treasury = normalizeNearIntentsFeeRecipient(cfg.feeEvmAddress || "");
+  const burn = normalizeNearIntentsFeeRecipient(cfg.burnFeeRecipient || "");
+  if (treasury && burn && treasury !== burn) {
+    const burnBps = Math.floor(totalBps / 2);
+    const treasuryBps = totalBps - burnBps;
+    const entries: NearIntentsAppFee[] = [];
+    if (treasuryBps > 0) entries.push({ recipient: treasury, fee: treasuryBps });
+    if (burnBps > 0) entries.push({ recipient: burn, fee: burnBps });
+    return entries;
+  }
+  const single = treasury || burn;
+  return single ? [{ recipient: single, fee: totalBps }] : [];
+}
+
 /**
  * Neat v2.4.0 "True Any-Amount" exact-input NEAR Intents 1Click `FLEX_INPUT` quote:
  * Quotes and mints a one-time Solana deposit address for the user's EXACT typed `amountBaseUnits`
@@ -714,6 +754,7 @@ export async function fetchNearIntentsExactInputQuote(params: {
   amountBaseUnits: bigint;
   predictedForwarder: string;
   refundSolAddress: string;
+  appFees?: readonly NearIntentsAppFee[];
   validitySecs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<NearIntentsDepositQuote> {
@@ -729,24 +770,32 @@ export async function fetchNearIntentsExactInputQuote(params: {
   const deadlineUnix = Math.floor(Date.now() / 1000) + validity;
   const deadlineIso = new Date(deadlineUnix * 1000).toISOString();
   const slippageTolerance = params.inputAsset === "USDC" ? 15 : 50;
+  const validAppFees = (params.appFees ?? []).filter(
+    (f) => f && f.recipient && Number.isInteger(f.fee) && f.fee > 0,
+  );
+
+  const reqBody: Record<string, unknown> = {
+    dry: params.dry,
+    swapType: "FLEX_INPUT",
+    slippageTolerance,
+    originAsset,
+    depositType: "ORIGIN_CHAIN",
+    destinationAsset,
+    amount: params.amountBaseUnits.toString(),
+    refundTo: params.refundSolAddress,
+    refundType: "ORIGIN_CHAIN",
+    recipient: params.predictedForwarder,
+    recipientType: "DESTINATION_CHAIN",
+    deadline: deadlineIso,
+  };
+  if (validAppFees.length > 0) {
+    reqBody.appFees = validAppFees;
+  }
 
   const res = await fetcher(`${NEAR_INTENTS_API_BASE}/v0/quote`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({
-      dry: params.dry,
-      swapType: "FLEX_INPUT",
-      slippageTolerance,
-      originAsset,
-      depositType: "ORIGIN_CHAIN",
-      destinationAsset,
-      amount: params.amountBaseUnits.toString(),
-      refundTo: params.refundSolAddress,
-      refundType: "ORIGIN_CHAIN",
-      recipient: params.predictedForwarder,
-      recipientType: "DESTINATION_CHAIN",
-      deadline: deadlineIso,
-    }),
+    body: JSON.stringify(reqBody),
   });
   const j = (await res.json()) as {
     message?: string;
@@ -976,6 +1025,7 @@ export async function fetchV2AllInQuote(params: {
         throw new Error(selection.message);
       }
 
+      const nearAppFees = buildNearIntentsAppFees(params.cfg);
       const niQuote = await fetchNearIntentsExactInputQuote({
         dry: true,
         inputAsset,
@@ -983,6 +1033,7 @@ export async function fetchV2AllInQuote(params: {
         amountBaseUnits: effectiveBaseUnits,
         predictedForwarder: toAddr,
         refundSolAddress: fromAddr,
+        appFees: nearAppFees,
         fetchImpl: fetcher,
       });
 
@@ -995,7 +1046,8 @@ export async function fetchV2AllInQuote(params: {
           : inputAsset === "USDC"
             ? depositFloat
             : depositFloat * solUsdPrice;
-      const leg1SpreadBps =
+      const leg1FeeBps = nearAppFees.reduce((acc, f) => acc + f.fee, 0);
+      const leg1TotalBps =
         depositUsd > 0 && niQuote.amountOutUsdc > 0n
           ? Math.max(
               0,
@@ -1004,9 +1056,9 @@ export async function fetchV2AllInQuote(params: {
               ),
             )
           : inputAsset === "USDC"
-            ? 5
-            : 30;
-      const leg1FeeBps = 0; // Zero Neat app fee on deposit-address mode
+            ? 5 + leg1FeeBps
+            : 30 + leg1FeeBps;
+      const leg1SpreadBps = Math.max(0, leg1TotalBps - leg1FeeBps);
 
       // Exact v2.4.0 proportional 100%-of-note unshield math (zero stranded 0zk dust!)
       const effectiveTip =

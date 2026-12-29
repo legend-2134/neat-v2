@@ -60,11 +60,13 @@ import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
 import {
   NEAR_INTENTS_ASSET_IDS,
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
+  buildNearIntentsAppFees,
   calibrateLeg1SolLamports,
   checkSolanaDepositArrived,
   computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsDepositQuote,
+  fetchNearIntentsExactInputQuote,
   fetchV2AllInQuote,
   pollNearIntentsDepositStatus,
   submitSealedJobToRoflRelay,
@@ -1169,5 +1171,54 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       (async () => new Response("rate limited", { status: 429 })) as typeof fetch,
     );
     expect(rpcErr).toBe(false);
+  });
+
+  it("wires lowercase EVM appFees on NEAR Intents deposit-address quotes and supports 50/50 burn split", async () => {
+    const single = buildNearIntentsAppFees({
+      leg1AppFeeBps: 15,
+      feeEvmAddress: "0xc75184932f8e1F9810F723Cd642b6b472eF33E23",
+      burnFeeRecipient: "",
+    });
+    expect(single).toEqual([
+      { recipient: "0xc75184932f8e1f9810f723cd642b6b472ef33e23", fee: 15 },
+    ]);
+
+    const split = buildNearIntentsAppFees({
+      leg1AppFeeBps: 20,
+      feeEvmAddress: "0xc75184932f8e1F9810F723Cd642b6b472eF33E23",
+      burnFeeRecipient: "0x1111111111111111111111111111111111111111",
+    });
+    expect(split).toEqual([
+      { recipient: "0xc75184932f8e1f9810f723cd642b6b472ef33e23", fee: 10 },
+      { recipient: "0x1111111111111111111111111111111111111111", fee: 10 },
+    ]);
+
+    const captured: Array<Record<string, unknown>> = [];
+    await fetchNearIntentsExactInputQuote({
+      dry: true,
+      inputAsset: "SOL",
+      chain: "arbitrum",
+      amountBaseUnits: 1_000_000_000n,
+      predictedForwarder: "0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4",
+      refundSolAddress: "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      appFees: single,
+      fetchImpl: (async (_u, init) => {
+        captured.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            quote: {
+              amountIn: "1000000000",
+              amountInFormatted: "1.0",
+              amountInUsd: "60",
+              amountOut: "59690000",
+              amountOutFormatted: "59.69",
+              deadline: new Date(Date.now() + 3600_000).toISOString(),
+            },
+          }),
+          { status: 201 },
+        );
+      }) as typeof fetch,
+    });
+    expect(captured[0]?.appFees).toEqual(single);
   });
 });
