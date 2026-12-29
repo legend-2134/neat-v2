@@ -117,6 +117,8 @@ function leadingZeroBits(digest: Uint8Array): number {
 /**
  * Solves stateless Hashcash PoW matching `crates/neat-xmr-rofl/src/http.rs::verify_xmr_pow`:
  * `SHA256("neat-xmr-rofl-pow-v3:" || jobIdBytes[32] || SHA256(sealedPayload)[32] || nonceUtf8)`.
+ * Runs off-main-thread in `pow.worker.ts` (cloned incremental SHA-256 state, ~150-500 ms in browser)
+ * with a clean synchronous fallback for Node/Vitest environments without `Worker`.
  */
 export async function solveXmrHashcashPow(
   jobIdBytes: Uint8Array,
@@ -124,29 +126,50 @@ export async function solveXmrHashcashPow(
   difficultyBits: number,
 ): Promise<string> {
   if (difficultyBits <= 0) return "0";
+  if (typeof Worker !== "undefined") {
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        const w = new Worker(new URL("./pow.worker.ts", import.meta.url), { type: "module" });
+        const timer = setTimeout(() => {
+          w.terminate();
+          reject(new Error("XMR PoW worker timed out"));
+        }, 30_000);
+        w.onmessage = (ev: MessageEvent<{ nonce: string }>) => {
+          clearTimeout(timer);
+          w.terminate();
+          resolve(ev.data.nonce);
+        };
+        w.onerror = (err) => {
+          clearTimeout(timer);
+          w.terminate();
+          reject(new Error(err.message || "XMR PoW worker failed"));
+        };
+        w.postMessage({
+          kind: "xmr",
+          jobIdBytes,
+          encryptedPayload: sealedPayload,
+          difficultyBits,
+        });
+      });
+    } catch {
+      // Fallback below if worker is blocked
+    }
+  }
+
   const payloadHash = sha256(sealedPayload);
   const prefix = new Uint8Array(XMR_POW_DOMAIN_PREFIX.length + 32 + 32);
   prefix.set(XMR_POW_DOMAIN_PREFIX, 0);
   prefix.set(jobIdBytes, XMR_POW_DOMAIN_PREFIX.length);
   prefix.set(payloadHash, XMR_POW_DOMAIN_PREFIX.length + 32);
-
+  const baseHasher = sha256.create().update(prefix);
   const enc = new TextEncoder();
-  let counter = 0;
-  for (;;) {
-    const batchEnd = counter + 4096;
-    for (; counter < batchEnd; counter++) {
-      const nonce = counter.toString(16);
-      const nonceBytes = enc.encode(nonce);
-      const buf = new Uint8Array(prefix.length + nonceBytes.length);
-      buf.set(prefix, 0);
-      buf.set(nonceBytes, prefix.length);
-      const digest = sha256(buf);
-      if (leadingZeroBits(digest) >= difficultyBits) {
-        return nonce;
-      }
+
+  for (let counter = 0; ; counter++) {
+    const nonce = counter.toString(16);
+    const digest = baseHasher.clone().update(enc.encode(nonce)).digest();
+    if (leadingZeroBits(digest) >= difficultyBits) {
+      return nonce;
     }
-    // Yield to keep the browser UI responsive while solving
-    await new Promise((r) => setTimeout(r, 0));
   }
 }
 
