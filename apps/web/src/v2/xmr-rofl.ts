@@ -317,7 +317,7 @@ export async function submitSealedXmrSwapJob(params: {
     user_recovery_x25519_pub_hex: bytesToHex(recoveryKp.publicKey.x25519PublicKey),
     user_recovery_mlkem768_pub_hex: bytesToHex(recoveryKp.publicKey.mlKem768PublicKey),
     preferred_bridge_coin: params.preferredBridgeCoin,
-    target_dwell_unix: 0,
+    target_dwell_unix: Math.floor(Date.now() / 1000),
   };
 
   const enclavePub: HybridPqPublicKey = {
