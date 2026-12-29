@@ -2014,7 +2014,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (revealBtn) revealBtn.hidden = true;
       if (clearBtn) clearBtn.hidden = false;
     } else {
-      if (vaultSavedEl) vaultSavedEl.textContent = "Not set · local vault";
+      if (vaultSavedEl) vaultSavedEl.textContent = "Not set · bring your XMR address";
       if (badgeEl) badgeEl.textContent = "Hidden from Neat";
       if (statusEl) statusEl.textContent = statusOverride ?? "No private XMR address set.";
       if (unlockBtn) unlockBtn.hidden = true;
