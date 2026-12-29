@@ -64,6 +64,7 @@ import {
   encryptHiddenXmrAddressWithPassphrase,
   getSessionHiddenXmrAddress,
   loadEncryptedHiddenXmrRecord,
+  lockSessionHiddenXmrAddress,
   saveEncryptedHiddenXmrRecord,
   setSessionHiddenXmrAddress,
   validateMainnetMoneroAddress,
@@ -1906,12 +1907,16 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         xmrOrderbookFetchedAt = Date.now();
       }
 
+      const quantumCheckbox = $("xmr-quantum-shield") as HTMLInputElement | null;
+      const quantumShielded = Boolean(quantumCheckbox?.checked) && xmrAtomicDir !== "xmr_to_sol";
+
       const quote = computeBestXmrAtomicSwapQuote({
         direction: xmrAtomicDir,
         amount: amt,
         orderbook: cachedXmrOrderbook,
         prices: cachedXmrPrices,
         appFeeBps: cfg.leg1AppFeeBps,
+        quantumShielded,
       });
 
       if (!quote) {
@@ -1937,11 +1942,12 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       }
       if (metaEl) {
         const neatFeePct = (quote.neatAppFeeBps / 100).toFixed(2);
+        const pqNote = quote.quantumShielded ? ` + ${(quote.quantumShieldFeeBps / 100).toFixed(2)}% Quantum ZK` : "";
         const modeBNote =
           quote.direction === "sol_xmr_sol"
             ? ` · k≥${XMR_MODE_B_MIN_ANONYMITY_SET} gate · ~${Math.round(quote.estimatedMinutes / 60)}h dwell`
             : ` · ~${quote.estimatedMinutes}m`;
-        metaEl.textContent = `${neatFeePct}% Neat (50% $Neat burn) · 0% BasicSwap DEX · ~$${quote.effectiveXmrUsd.toFixed(2)}/XMR${modeBNote}`;
+        metaEl.textContent = `${neatFeePct}% Neat (50% $Neat burn)${pqNote} · 0% BasicSwap DEX · ~$${quote.effectiveXmrUsd.toFixed(2)}/XMR${modeBNote}`;
       }
     } catch {
       outEl.textContent = "Orderbook temporarily unreachable";
@@ -1957,6 +1963,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const statusEl = $("s-xmr-status");
     const vaultSavedEl = $("xmr-vault-saved-addr");
     const unlockBtn = $("s-xmr-unlock-btn");
+    const lockBtn = $("s-xmr-lock-btn");
     const revealBtn = $("s-xmr-reveal-btn");
     const clearBtn = $("s-xmr-clear-btn");
     const passWrap = $("s-xmr-pass-wrap");
@@ -1979,6 +1986,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
           (xmrSettingsRevealed ? activeAddr : `Saved (${encRecord ? "encrypted + unlocked" : "session RAM"}): ${masked}`);
       }
       if (unlockBtn) unlockBtn.hidden = true;
+      if (lockBtn) lockBtn.hidden = !encRecord;
       if (revealBtn) {
         revealBtn.hidden = false;
         revealBtn.textContent = xmrSettingsRevealed ? "Hide" : "Reveal";
@@ -1993,6 +2001,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
           `Encrypted Monero ${encRecord.kind} saved [chk ${encRecord.fingerprint}]. Enter passphrase to unlock.`;
       }
       if (unlockBtn) unlockBtn.hidden = false;
+      if (lockBtn) lockBtn.hidden = true;
       if (revealBtn) revealBtn.hidden = true;
       if (clearBtn) clearBtn.hidden = false;
     } else {
@@ -2000,6 +2009,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (badgeEl) badgeEl.textContent = "Hidden from Neat";
       if (statusEl) statusEl.textContent = statusOverride ?? "No private XMR address set.";
       if (unlockBtn) unlockBtn.hidden = true;
+      if (lockBtn) lockBtn.hidden = true;
       if (revealBtn) revealBtn.hidden = true;
       if (clearBtn) clearBtn.hidden = true;
     }
@@ -2060,6 +2070,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       syncHiddenXmrSettingsUi("Wrong passphrase — could not decrypt saved Monero address.");
     }
   });
+  $("s-xmr-lock-btn")?.addEventListener("click", () => {
+    lockSessionHiddenXmrAddress();
+    xmrSettingsRevealed = false;
+    syncHiddenXmrSettingsUi("Locked hidden Monero address (wiped from session RAM; encrypted vault retained).");
+  });
   $("s-xmr-reveal-btn")?.addEventListener("click", () => {
     xmrSettingsRevealed = !xmrSettingsRevealed;
     syncHiddenXmrSettingsUi();
@@ -2089,6 +2104,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (dir === "xmr_to_sol" && Number(inp.value) >= 2) inp.value = "0.5";
       if (dir !== "xmr_to_sol" && Number(inp.value) < 1) inp.value = "5";
     }
+    const qWrap = $("xmr-quantum-wrap");
+    if (qWrap) qWrap.hidden = dir === "xmr_to_sol";
     void refreshXmrAtomicQuote(false);
   }
 
@@ -2107,6 +2124,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("xmr-dir-sell")?.addEventListener("click", () => setXmrDirUi("xmr_to_sol"));
   $("xmr-dir-route")?.addEventListener("click", () => setXmrDirUi("sol_xmr_sol"));
   $("xmr-atomic-amount")?.addEventListener("input", () => {
+    void refreshXmrAtomicQuote(false);
+  });
+  $("xmr-quantum-shield")?.addEventListener("change", () => {
     void refreshXmrAtomicQuote(false);
   });
   syncHiddenXmrSettingsUi();

@@ -854,6 +854,10 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
           <strong>BasicSwap DEX · Native XMR Atomic Swap</strong>
           <span class="pill" id="xmr-atomic-depth">Loading depth…</span>
         </div>
+        <div class="row">
+          <span class="pill" id="xmr-pq-badge">Post-Quantum · ML-KEM-768 + X25519</span>
+          <span class="fine">HNDL-Resistant · Self-Custodial WAL</span>
+        </div>
         <div class="choices" role="group" aria-label="Atomic swap direction" id="xmr-atomic-dir">
           <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → XMR</button>
           <button id="xmr-dir-sell" type="button" aria-pressed="false">XMR → SOL</button>
@@ -863,15 +867,19 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
           <span id="xmr-atomic-amt-label">Amount (SOL)</span>
           <input id="xmr-atomic-amount" inputmode="decimal" value="5" autocomplete="off" />
         </label>
+        <label class="inline" id="xmr-quantum-wrap">
+          <input type="checkbox" id="xmr-quantum-shield" />
+          <span>Quantum-Shielded Railgun ZK barrier (+0.55% · 20-Yr HNDL immunity)</span>
+        </label>
         <div class="row"><span>Estimated Output</span><strong class="mono" id="xmr-atomic-out">Fetching live P2P book…</strong></div>
         <div class="row"><span>Optimal Trustless Route</span><span class="mono" id="xmr-atomic-route">—</span></div>
-        <div class="row"><span>Fees</span><span id="xmr-atomic-meta">0.30% Neat (50% $Neat burn) · 0% BasicSwap DEX</span></div>
+        <div class="row"><span>Fees</span><span id="xmr-atomic-meta">0.30% Neat (0.15% treasury + 0.15% $Neat burn) · 0% BasicSwap DEX</span></div>
         <div class="row">
           <span>Hidden Settings XMR Address</span>
           <span class="mono" id="xmr-vault-saved-addr">Not set</span>
         </div>
         <button id="xmr-open-settings-btn" type="button">Configure Hidden XMR Address in Settings</button>
-        <p class="fine" id="xmr-atomic-status">Live auto-accepting maker quotes from BasicSwap DEX (LTC/ETH/BTC ⇄ Native XMR). Your XMR address stays encrypted client-side and is never sent in plaintext to Neat servers.</p>
+        <p class="fine" id="xmr-atomic-status">Live auto-accepting maker quotes from BasicSwap DEX (LTC/ETH/BTC ⇄ Native XMR). Every job &amp; recovery WAL is sealed with NIST FIPS 203 ML-KEM-768 + X25519 — your XMR address stays encrypted client-side and is never sent in plaintext to Neat servers.</p>
       </div>
       <label
         >Vault PIN<input
@@ -1097,7 +1105,7 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
           <strong>Private Monero (XMR) Destination</strong>
           <span class="pill" id="s-xmr-hidden-badge">Hidden from Neat</span>
         </div>
-        <p class="fine">Save a mainnet Monero address (<code>4…</code> primary or <code>8…</code> subaddress) for XMR Bridge payouts &amp; privacy residuals. Stored strictly in your browser (Session RAM by default, or AES-256-GCM encrypted with a 12+ char passphrase — never sent in plaintext to Neat).</p>
+        <p class="fine">Save a mainnet Monero address (<code>4…</code> primary or <code>8…</code> subaddress) with strict Base58 + Keccak + Ed25519 curve validation. Stored strictly in your browser (Session RAM or AES-256-GCM encrypted with a 12+ char passphrase) and sealed with Hybrid Post-Quantum <code>ML-KEM-768 + X25519</code> — never sent in plaintext to Neat.</p>
         <label>
           Monero Address (Mainnet 4… or 8…)
           <input id="s-xmr-addr-input" type="password" autocomplete="off" spellcheck="false" placeholder="4… or 8… (95 characters)" />
@@ -1113,6 +1121,7 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
         <div class="row">
           <button id="s-xmr-save-btn" class="primary" type="button">Save Hidden Address</button>
           <button id="s-xmr-unlock-btn" type="button" hidden>Unlock Saved</button>
+          <button id="s-xmr-lock-btn" type="button" hidden>Lock</button>
           <button id="s-xmr-reveal-btn" type="button" hidden>Reveal</button>
           <button id="s-xmr-clear-btn" type="button" hidden>Clear</button>
         </div>

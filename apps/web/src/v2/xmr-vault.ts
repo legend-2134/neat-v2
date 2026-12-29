@@ -9,6 +9,8 @@ export type XmrSwapDirection = "sol_to_xmr" | "xmr_to_sol" | "sol_xmr_sol";
 export const XMR_MODE_B_MIN_ANONYMITY_SET = 8;
 /** Default Neat interface fee (`30 bps` = `0.30%`, split 50/50 treasury + automated `$Neat` SPL burn). */
 export const XMR_DEFAULT_APP_FEE_BPS = 30;
+/** Optional Quantum-Shielded Railgun ZK barrier fee (`55 bps` = `0.55%`, 20-year HNDL immunity). */
+export const XMR_QUANTUM_SHIELD_FEE_BPS = 55;
 
 export interface BasicSwapOfferSummary {
   offerId: string;
@@ -54,6 +56,10 @@ export interface XmrAtomicSwapQuote {
   intermediateXmr?: number;
   /** Neat protocol fee in bps (`30 bps` = `0.30%`, 50% automated `$Neat` SPL buy & burn). */
   neatAppFeeBps: number;
+  /** Whether opt-in Quantum-Shielded Railgun ZK barrier (`+0.55%`, 20-year HNDL) is enabled. */
+  quantumShielded: boolean;
+  /** Railgun ZK barrier fee in bps (`55` when `quantumShielded`, else `0`). */
+  quantumShieldFeeBps: number;
   leg1SpreadBps: number;
   atomicSwapProtocolFeeBps: 0;
   offersMatched: number;
@@ -156,9 +162,12 @@ export function computeBestXmrAtomicSwapQuote(params: {
   orderbook: BasicSwapOrderbookSnapshot;
   prices: XmrVaultBridgePrices;
   appFeeBps?: number;
+  quantumShielded?: boolean;
 }): XmrAtomicSwapQuote | null {
   const { direction, amount, orderbook, prices } = params;
   const appFeeBps = params.appFeeBps ?? XMR_DEFAULT_APP_FEE_BPS;
+  const quantumShielded = Boolean(params.quantumShielded) && direction !== "xmr_to_sol";
+  const quantumShieldFeeBps = quantumShielded ? XMR_QUANTUM_SHIELD_FEE_BPS : 0;
   if (!Number.isFinite(amount) || amount <= 0 || prices.solUsd <= 0) {
     return null;
   }
@@ -172,6 +181,7 @@ export function computeBestXmrAtomicSwapQuote(params: {
       orderbook,
       prices,
       appFeeBps,
+      quantumShielded,
     });
     if (!entry || entry.outputAmount <= 0) return null;
 
@@ -223,13 +233,17 @@ export function computeBestXmrAtomicSwapQuote(params: {
       effectiveXmrUsd: entry.effectiveXmrUsd,
       intermediateXmr: xmrForExit,
       neatAppFeeBps: appFeeBps,
+      quantumShielded,
+      quantumShieldFeeBps,
       leg1SpreadBps: entry.leg1SpreadBps + bestExit.leg1SpreadBps,
       atomicSwapProtocolFeeBps: 0,
       offersMatched: entry.offersMatched + bestExit.offersMatched,
       totalPairDepthUsd: Math.min(entry.totalPairDepthUsd, bestExit.totalPairDepthUsd),
       totalOrderbookDepthUsd: entry.totalOrderbookDepthUsd,
-      routeLabel: `SOL → ${entry.bridgeCoin} → Native XMR (2–3 churns · k≥${XMR_MODE_B_MIN_ANONYMITY_SET}) → ${bestExit.bridgeCoin} → SOL`,
-      estimatedMinutes: entry.estimatedMinutes + bestExit.estimatedMinutes + 240, // >= 4h anti-EAE dwell
+      routeLabel: quantumShielded
+        ? `SOL → Railgun ZK (20-Yr PQ) → ${entry.bridgeCoin} → Native XMR (2–3 churns · k≥${XMR_MODE_B_MIN_ANONYMITY_SET}) → ${bestExit.bridgeCoin} → SOL`
+        : `SOL → ${entry.bridgeCoin} → Native XMR (2–3 churns · k≥${XMR_MODE_B_MIN_ANONYMITY_SET}) → ${bestExit.bridgeCoin} → SOL`,
+      estimatedMinutes: entry.estimatedMinutes + bestExit.estimatedMinutes + 240 + (quantumShielded ? 15 : 0), // >= 4h anti-EAE dwell
     };
   }
 
@@ -255,7 +269,8 @@ export function computeBestXmrAtomicSwapQuote(params: {
       const offers = orderbook.pairs[`XMR->${coin}`] || [];
       if (!offers.length) continue;
       const inputUsd = amount * prices.solUsd;
-      const bridgeAfterLeg1Usd = inputUsd * (1 - (bridgeSpreadBps + appFeeBps) / 10_000);
+      const bridgeAfterLeg1Usd =
+        inputUsd * (1 - (bridgeSpreadBps + appFeeBps + quantumShieldFeeBps) / 10_000);
       const bridgeAmt = bridgeAfterLeg1Usd / bUsd;
       const fill = simulateBasicSwapBookFill(offers, bridgeAmt);
       if (!fill || fill.receivedFrom <= 0) continue;
@@ -275,13 +290,17 @@ export function computeBestXmrAtomicSwapQuote(params: {
         outputUsd: bridgeAfterLeg1Usd,
         effectiveXmrUsd,
         neatAppFeeBps: appFeeBps,
-        leg1SpreadBps: bridgeSpreadBps + appFeeBps,
+        quantumShielded,
+        quantumShieldFeeBps,
+        leg1SpreadBps: bridgeSpreadBps + appFeeBps + quantumShieldFeeBps,
         atomicSwapProtocolFeeBps: 0,
         offersMatched: fill.matchedOffers,
         totalPairDepthUsd: fill.totalDepthTo * bUsd,
         totalOrderbookDepthUsd,
-        routeLabel: `SOL → ${coin} → BasicSwap (${protocol}) → Native XMR`,
-        estimatedMinutes: BRIDGE_SETTLE_MINS[coin],
+        routeLabel: quantumShielded
+          ? `SOL → Railgun ZK (20-Yr PQ) → ${coin} → BasicSwap (${protocol}) → Native XMR`
+          : `SOL → ${coin} → BasicSwap (${protocol}) → Native XMR`,
+        estimatedMinutes: BRIDGE_SETTLE_MINS[coin] + (quantumShielded ? 15 : 0),
       };
       if (!best || candidate.outputAmount > best.outputAmount) {
         best = candidate;
@@ -312,6 +331,8 @@ export function computeBestXmrAtomicSwapQuote(params: {
         outputUsd: netUsdAfterSolBridge,
         effectiveXmrUsd,
         neatAppFeeBps: appFeeBps,
+        quantumShielded: false,
+        quantumShieldFeeBps: 0,
         leg1SpreadBps: bridgeSpreadBps + appFeeBps,
         atomicSwapProtocolFeeBps: 0,
         offersMatched: fill.matchedOffers,
