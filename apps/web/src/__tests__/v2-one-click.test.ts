@@ -61,6 +61,7 @@ import {
   NEAR_INTENTS_ASSET_IDS,
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
   calibrateLeg1SolLamports,
+  checkSolanaDepositArrived,
   computeDepositTargetUsdc,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsDepositQuote,
@@ -1119,5 +1120,54 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       Number(m[1]),
     );
     expect(pillMatches).toEqual([25, 50, 100, 500, 1000, 5000]);
+  });
+
+  it("detects confirmed SOL and SPL USDC deposits directly via Solana RPC without throwing on errors", async () => {
+    const solFunded = await checkSolanaDepositArrived(
+      "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      "SOL",
+      "https://api.mainnet-beta.solana.com",
+      (async (_u, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { method?: string };
+        expect(body.method).toBe("getBalance");
+        return new Response(JSON.stringify({ result: { value: 420_000_000 } }), { status: 200 });
+      }) as typeof fetch,
+    );
+    expect(solFunded).toBe(true);
+
+    const solEmpty = await checkSolanaDepositArrived(
+      "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      "SOL",
+      "https://api.mainnet-beta.solana.com",
+      (async () => new Response(JSON.stringify({ result: { value: 0 } }), { status: 200 })) as typeof fetch,
+    );
+    expect(solEmpty).toBe(false);
+
+    const usdcFunded = await checkSolanaDepositArrived(
+      "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      "USDC",
+      "https://api.mainnet-beta.solana.com",
+      (async (_u, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { method?: string };
+        expect(body.method).toBe("getTokenAccountsByOwner");
+        return new Response(
+          JSON.stringify({
+            result: {
+              value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: "25000000" } } } } } }],
+            },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    );
+    expect(usdcFunded).toBe(true);
+
+    const rpcErr = await checkSolanaDepositArrived(
+      "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg",
+      "SOL",
+      "https://api.mainnet-beta.solana.com",
+      (async () => new Response("rate limited", { status: 429 })) as typeof fetch,
+    );
+    expect(rpcErr).toBe(false);
   });
 });

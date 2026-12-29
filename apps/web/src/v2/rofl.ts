@@ -809,6 +809,67 @@ export async function pollNearIntentsDepositStatus(
   };
 }
 
+const SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+/**
+ * Fast direct Solana RPC check (`confirmed` commitment) so the UI detects a user's
+ * deposit in ~1-3s instead of waiting 15-45s for NEAR Intents finalization indexing.
+ */
+export async function checkSolanaDepositArrived(
+  depositAddress: string,
+  inputAsset: V2InputAsset = "SOL",
+  rpcUrl = "https://api.mainnet-beta.solana.com",
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  try {
+    const body =
+      inputAsset === "USDC"
+        ? {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getTokenAccountsByOwner",
+            params: [
+              depositAddress,
+              { mint: SOLANA_USDC_MINT },
+              { encoding: "jsonParsed", commitment: "confirmed" },
+            ],
+          }
+        : {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getBalance",
+            params: [depositAddress, { commitment: "confirmed" }],
+          };
+    const res = await fetchImpl(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      credentials: "omit",
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!res.ok) return false;
+    const j = (await res.json()) as {
+      result?: {
+        value?:
+          | number
+          | Array<{
+              account?: {
+                data?: { parsed?: { info?: { tokenAmount?: { amount?: string } } } };
+              };
+            }>;
+      };
+    };
+    if (inputAsset === "USDC") {
+      const accts = Array.isArray(j.result?.value) ? j.result.value : [];
+      return accts.some((a) => BigInt(a.account?.data?.parsed?.info?.tokenAmount?.amount || "0") > 0n);
+    }
+    return typeof j.result?.value === "number" && j.result.value > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetches a live Leg 1 (`SOL` or `Solana USDC` -> Native Arbitrum/Ethereum USDC) quote.
  * - Preview mode (`!walletA || !predictedForwarder`): uses NEAR Intents 1Click `EXACT_OUTPUT`

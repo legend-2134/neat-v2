@@ -60,6 +60,7 @@ import {
 import { solveHashcashPowAsync } from "./pow";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
+  checkSolanaDepositArrived,
   discoverRoflEnclaveMetadata,
   fetchNearIntentsExactInputQuote,
   fetchNearIntentsSolUsdPrice,
@@ -101,9 +102,28 @@ function fmtShortHex(hex: string, head = 10, tail = 6): string {
   return `${hex.slice(0, head)}…${hex.slice(-tail)}`;
 }
 
-function statusPillLabel(st: V2TransferRecord["status"]): string {
+function isDepositBridging(rec: Pick<V2TransferRecord, "status" | "depositStatus">): boolean {
+  return (
+    rec.status === "awaiting_deposit" &&
+    (rec.depositStatus === "DETECTED_ON_SOLANA" ||
+      rec.depositStatus === "KNOWN_DEPOSIT_TX" ||
+      rec.depositStatus === "PROCESSING")
+  );
+}
+
+function statusPillLabel(
+  st: V2TransferRecord["status"],
+  depositStatus?: string,
+): string {
   switch (st) {
     case "awaiting_deposit":
+      if (
+        depositStatus === "DETECTED_ON_SOLANA" ||
+        depositStatus === "KNOWN_DEPOSIT_TX" ||
+        depositStatus === "PROCESSING"
+      ) {
+        return "Deposit detected · bridging…";
+      }
       return "Waiting for deposit";
     case "queued":
       return "Queued on Sapphire";
@@ -679,6 +699,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       el.classList.remove("bad");
       return;
     }
+    if (isDepositBridging(activeTransfer)) {
+      el.textContent = "Confirmed on Solana · bridging (~25s)";
+      el.classList.remove("bad");
+      return;
+    }
     const rem = activeTransfer.depositDeadlineUnix - Math.floor(Date.now() / 1000);
     if (rem <= 0) {
       el.textContent = "Quote expired — generate new address";
@@ -700,14 +725,20 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
     card.hidden = false;
     const isDepositMode = activeTransfer.fundingMode === "deposit_address" && Boolean(activeTransfer.depositAddress);
+    const bridging = isDepositBridging(activeTransfer);
     const titleEl = $("v2-confirm-title");
     if (titleEl) {
       titleEl.textContent =
         isDepositMode && activeTransfer.status === "awaiting_deposit"
-          ? "Send to your one-time Solana deposit address"
+          ? bridging
+            ? "Deposit detected — bridging to ShieldForwarder…"
+            : "Send to your one-time Solana deposit address"
           : "Transfer queued — safe to close this tab";
     }
-    $("v2-confirm-status-pill").textContent = statusPillLabel(activeTransfer.status);
+    $("v2-confirm-status-pill").textContent = statusPillLabel(
+      activeTransfer.status,
+      activeTransfer.depositStatus,
+    );
     $("v2-confirm-job-id").textContent = fmtShortHex(activeTransfer.jobId, 14, 10);
     $("v2-confirm-meta").textContent =
       `$${activeTransfer.trancheUsd.toLocaleString()} ${cfg.chains[activeTransfer.chain].label} → ${fmtShortHex(activeTransfer.walletB, 6, 6)} · ${V2_PRIVACY_PRESETS[activeTransfer.privacyLevel].label}`;
@@ -737,8 +768,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
+  let depositPollInFlight = false;
+
   async function pollActiveDepositStatus() {
     if (
+      depositPollInFlight ||
       !activeTransfer ||
       activeTransfer.fundingMode !== "deposit_address" ||
       !activeTransfer.depositAddress ||
@@ -746,25 +780,50 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     ) {
       return;
     }
+    depositPollInFlight = true;
     try {
-      const st = await pollNearIntentsDepositStatus(activeTransfer.depositAddress);
+      const depositAddr = activeTransfer.depositAddress;
+      const asset: V2InputAsset = activeTransfer.inputAsset ?? "SOL";
+      const alreadyDetectedOnSolana = isDepositBridging(activeTransfer);
+
+      const [nearRes, solDetected] = await Promise.all([
+        pollNearIntentsDepositStatus(depositAddr).catch(() => null),
+        alreadyDetectedOnSolana
+          ? Promise.resolve(true)
+          : checkSolanaDepositArrived(depositAddr, asset),
+      ]);
+
       let nextStatus: V2TransferRecord["status"] = activeTransfer.status;
-      if (st.status === "SUCCESS") {
-        nextStatus = "queued";
-      } else if (st.status === "REFUNDED" || st.status === "FAILED") {
-        nextStatus = "refunded";
-      } else if (st.status === "PROCESSING" || st.status === "KNOWN_DEPOSIT_TX") {
-        setStatus("Deposit detected on Solana — settling Native USDC to ShieldForwarder (~25s)…");
+      let nextDepositStatus = activeTransfer.depositStatus || "PENDING_DEPOSIT";
+      let nextOriginTx = activeTransfer.leg1TxSignature;
+
+      if (nearRes) {
+        if (nearRes.originTxHash) nextOriginTx = nearRes.originTxHash;
+        if (nearRes.status === "SUCCESS") {
+          nextStatus = "queued";
+          nextDepositStatus = "SUCCESS";
+        } else if (nearRes.status === "REFUNDED" || nearRes.status === "FAILED") {
+          nextStatus = "refunded";
+          nextDepositStatus = nearRes.status;
+        } else if (nearRes.status === "PROCESSING" || nearRes.status === "KNOWN_DEPOSIT_TX") {
+          nextDepositStatus = nearRes.status;
+        } else if (solDetected && nextDepositStatus === "PENDING_DEPOSIT") {
+          nextDepositStatus = "DETECTED_ON_SOLANA";
+        }
+      } else if (solDetected && nextDepositStatus === "PENDING_DEPOSIT") {
+        nextDepositStatus = "DETECTED_ON_SOLANA";
       }
+
       if (
         nextStatus !== activeTransfer.status ||
-        (st.originTxHash && st.originTxHash !== activeTransfer.leg1TxSignature)
+        nextDepositStatus !== activeTransfer.depositStatus ||
+        nextOriginTx !== activeTransfer.leg1TxSignature
       ) {
         activeTransfer = {
           ...activeTransfer,
           status: nextStatus,
-          depositStatus: st.status,
-          leg1TxSignature: st.originTxHash || activeTransfer.leg1TxSignature,
+          depositStatus: nextDepositStatus,
+          leg1TxSignature: nextOriginTx,
         };
         upsertV2Transfer(activeTransfer);
         renderConfirmationCard();
@@ -772,10 +831,12 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
           setStatus("Deposit settled to ShieldForwarder — safe to close this tab.");
         } else if (nextStatus === "refunded") {
           setStatus("Deposit expired or refunded to your refund Solana address.", true);
+        } else if (isDepositBridging(activeTransfer)) {
+          setStatus("Deposit detected on Solana — bridging Native USDC to ShieldForwarder (~25s)…");
         }
       }
-    } catch {
-      // Transient status poll error — retry next tick
+    } finally {
+      depositPollInFlight = false;
     }
   }
 
@@ -1770,8 +1831,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     syncSolDisplay();
   });
 
-  // Poll active deposit every 10s, Sapphire job status every 30s, and tick quote countdown every 1s
-  depositPollTimer = window.setInterval(() => void pollActiveDepositStatus(), 10_000);
+  // Poll active deposit every 3s (direct Solana RPC + NEAR Intents), Sapphire job status every 30s, countdown every 1s
+  depositPollTimer = window.setInterval(() => void pollActiveDepositStatus(), 3_000);
   pollTimer = window.setInterval(() => void pollActiveTransferStatus(), 30_000);
   countdownTimer = window.setInterval(() => updateDepositCountdown(), 1_000);
   window.addEventListener(
