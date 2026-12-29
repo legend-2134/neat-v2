@@ -3,7 +3,7 @@
 
 use crate::pq_crypto::{
     keccak256, seal_hybrid_pq_bytes, validate_mainnet_monero_address, validate_mlkem768_public_key,
-    HybridPqPublicKey,
+    HybridPqPublicKey, PqEnvelopeContext,
 };
 use crate::sol_splitter::{
     decode_solana_pubkey, NEAT_BURN_COLLECTOR_SOL_ADDR, NEAT_TREASURY_SOL_ADDR,
@@ -118,7 +118,13 @@ pub fn build_verified_pre_lock_wal_checkpoint(
 
     let mut json = serde_json::to_vec(transcript).map_err(|_| "wal_serialize_err")?;
     let state_hash = keccak256(&json);
-    let sealed = seal_hybrid_pq_bytes(user_recovery_pk, job_id, &json, Some(WAL_FIXED_PAD_BODY_BYTES));
+    let sealed = seal_hybrid_pq_bytes(
+        user_recovery_pk,
+        job_id,
+        &json,
+        Some(WAL_FIXED_PAD_BODY_BYTES),
+        PqEnvelopeContext::Wal,
+    );
     json.zeroize();
     Ok((state_hash, sealed?))
 }

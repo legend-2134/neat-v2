@@ -7,6 +7,7 @@
 //   OR HKDF-SHA256 from a deterministic wallet signature — strictly BANS brute-forceable 6-digit numeric PINs.
 // - Never transmitted to any Neat/Vercel API; only sealed inside client-side X25519 enclave ciphertexts.
 
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 import { keccak256, toUtf8Bytes } from "ethers";
@@ -107,6 +108,21 @@ export function validateMainnetMoneroAddress(raw: string): XmrAddressValidationR
     return { ok: false, error: "Monero address checksum mismatch — verify every character." };
   }
 
+  // Real Ed25519 curve-point decompression on BOTH public spend [1..33] and public view [33..65]
+  // keys (rejects off-curve points & identity/low-order torsion points — Neon M3 / Claude M6).
+  try {
+    const spendPt = ed25519.Point.fromBytes(decoded.slice(1, 33));
+    const viewPt = ed25519.Point.fromBytes(decoded.slice(33, 65));
+    if (spendPt.equals(ed25519.Point.ZERO) || viewPt.equals(ed25519.Point.ZERO)) {
+      return { ok: false, error: "Monero address contains an invalid identity curve point." };
+    }
+    if (spendPt.isSmallOrder() || viewPt.isSmallOrder()) {
+      return { ok: false, error: "Monero address contains a weak low-order torsion point." };
+    }
+  } catch {
+    return { ok: false, error: "Monero address contains an off-curve Ed25519 public key." };
+  }
+
   return {
     ok: true,
     address: addr,
@@ -139,21 +155,41 @@ function b64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-/** Rejects weak/short/numeric-only passphrases (fixing Claude C6 / Gemini HIGH-2). */
-export function validateSettingsPassphrase(passphrase: string): string | null {
+/** Rejects weak/short/numeric-only/low-diversity passphrases (Claude C6 & M9 / Neon M6). */
+export function validateSettingsPassphrase(rawPassphrase: string): string | null {
+  const passphrase = rawPassphrase.normalize("NFC");
   if (passphrase.length < XMR_MIN_PASSPHRASE_LENGTH) {
     return `Passphrase must be at least ${XMR_MIN_PASSPHRASE_LENGTH} characters (numeric PINs are not allowed).`;
   }
   if (/^\d+$/.test(passphrase)) {
     return "Numeric-only PINs are blocked — include letters or words in your passphrase.";
   }
+  const uniqueChars = new Set(Array.from(passphrase)).size;
+  if (uniqueChars < 6) {
+    return "Passphrase is too repetitive — use at least 6 distinct characters.";
+  }
+  let classes = 0;
+  if (/[a-z]/.test(passphrase)) classes++;
+  if (/[A-Z]/.test(passphrase)) classes++;
+  if (/\d/.test(passphrase)) classes++;
+  if (/[^A-Za-z0-9]/.test(passphrase)) classes++;
+  if (classes < 2) {
+    return "Passphrase must combine at least 2 character classes (e.g. words + digits or symbols).";
+  }
   return null;
 }
 
+/** Mandatory origin- and salt-bound wallet signature message template (blocks cross-dApp replay — Neon H9 / Claude M9). */
+export function buildHiddenXmrWalletSignMessage(origin: string, saltB64: string): string {
+  return `Neat v3 Private XMR Settings Key\nOrigin: ${origin}\nSalt: ${saltB64}\nVersion: 2`;
+}
+
 async function deriveAesKeyFromPassphrase(
-  passphrase: string,
+  rawPassphrase: string,
   salt: Uint8Array,
 ): Promise<CryptoKey> {
+  if (salt.length !== 16) throw new Error("Invalid KDF salt length (expected 16 bytes).");
+  const passphrase = rawPassphrase.normalize("NFC");
   const baseKey = await crypto.subtle.importKey(
     "raw",
     toUtf8Bytes(passphrase) as BufferSource,
@@ -175,8 +211,9 @@ async function deriveAesKeyFromWalletSig(
   salt: Uint8Array,
   origin: string,
 ): Promise<CryptoKey> {
-  if (walletSignature.length < 32) {
-    throw new Error("Wallet signature must be >= 32 bytes.");
+  if (salt.length !== 16) throw new Error("Invalid KDF salt length (expected 16 bytes).");
+  if (walletSignature.length !== 64) {
+    throw new Error("Wallet signature must be a 64-byte Ed25519 signature.");
   }
   const raw = hkdf(
     sha256,
@@ -237,6 +274,9 @@ export async function decryptHiddenXmrAddressWithPassphrase(
   }
   const salt = b64ToBytes(record.saltB64);
   const iv = b64ToBytes(record.ivB64);
+  if (salt.length !== 16 || iv.length !== 12) {
+    throw new Error("Invalid salt or IV length in encrypted XMR settings record.");
+  }
   const ct = b64ToBytes(record.ctB64);
   const key = await deriveAesKeyFromPassphrase(passphrase, salt);
   const aad = toUtf8Bytes(`neat-xmr-settings-v1:${record.fingerprint}`);
@@ -296,6 +336,9 @@ export async function decryptHiddenXmrAddressWithWalletSig(
   }
   const salt = b64ToBytes(record.saltB64);
   const iv = b64ToBytes(record.ivB64);
+  if (salt.length !== 16 || iv.length !== 12) {
+    throw new Error("Invalid salt or IV length in encrypted XMR settings record.");
+  }
   const ct = b64ToBytes(record.ctB64);
   const key = await deriveAesKeyFromWalletSig(walletSignature, salt, origin);
   const aad = toUtf8Bytes(`neat-xmr-settings-v1:${record.fingerprint}`);
@@ -326,6 +369,11 @@ export function setSessionHiddenXmrAddress(raw: string): XmrAddressValidationRes
 
 export function getSessionHiddenXmrAddress(): string | null {
   return sessionOnlyXmrAddress;
+}
+
+/** Wipes unlocked Monero address from browser RAM ONLY without deleting persisted encrypted storage (Neon M6). */
+export function lockSessionHiddenXmrAddress(): void {
+  sessionOnlyXmrAddress = null;
 }
 
 export function clearHiddenXmrAddress(storage?: Storage): void {

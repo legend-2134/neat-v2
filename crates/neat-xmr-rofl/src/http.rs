@@ -6,15 +6,15 @@
 //!   job's deterministic `job_sol_ingress_addr` (eliminates garbage-ciphertext DoS & ingress oracle).
 
 use crate::pq_crypto::{
-    open_hybrid_pq_bytes, HybridPqKeypair, MAX_SEALED_PAYLOAD_BYTES, PQ_HYBRID_ENVELOPE_VERSION,
-    PQ_HYBRID_OVERHEAD_BYTES,
+    open_hybrid_pq_bytes, HybridPqKeypair, PqEnvelopeContext, MAX_SEALED_PAYLOAD_BYTES,
+    PQ_HYBRID_ENVELOPE_VERSION, PQ_HYBRID_OVERHEAD_BYTES,
 };
 use crate::sol_splitter::{
     JobSolIngressKey, NEAT_BURN_COLLECTOR_SOL_ADDR, NEAT_TREASURY_SOL_ADDR,
 };
 use crate::wal::{validate_xmr_job_payload, XmrJobPayload};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -303,9 +303,10 @@ async fn submit_job_inner(
             .into_response();
     }
 
-    // HARD AUTHENTICATION GATE (Neon C2 & H4): decrypt Hybrid PQ ciphertext AND validate the
-    // decrypted payload BEFORE accepting the job or returning `job_sol_ingress_addr`!
-    let mut plaintext = match open_hybrid_pq_bytes(&st.pq_keypair, &id_raw, &ct) {
+    // HARD AUTHENTICATION GATE (Neon C2 & H4 + Claude M3): decrypt Hybrid PQ ciphertext with
+    // strict `PqEnvelopeContext::Job` domain separation BEFORE accepting or returning ingress addr!
+    let mut plaintext =
+        match open_hybrid_pq_bytes(&st.pq_keypair, &id_raw, &ct, PqEnvelopeContext::Job) {
         Ok(p) => p,
         Err(_) => {
             return (
@@ -393,5 +394,6 @@ pub fn build_xmr_relay_router(state: XmrRelayState) -> Router {
     Router::new()
         .route("/v1/xmr/health", get(health).options(preflight))
         .route("/v1/xmr/jobs", post(submit_job).options(preflight))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }

@@ -11,7 +11,7 @@ mod tests {
     use crate::pq_crypto::{
         open_hybrid_pq_bytes, seal_hybrid_pq_bytes, validate_mainnet_monero_address,
         validate_mlkem768_public_key, HybridPqKeypair, HybridPqPublicKey, MoneroMainnetAddressKind,
-        MLKEM768_CIPHERTEXT_BYTES, PQ_HYBRID_ENVELOPE_VERSION,
+        PqEnvelopeContext, MLKEM768_CIPHERTEXT_BYTES, PQ_HYBRID_ENVELOPE_VERSION,
     };
     use crate::sapphire_queue::{
         encode_batch_finalize, encode_checkpoint_transcript, encode_claim_lease,
@@ -42,20 +42,22 @@ mod tests {
         let msg1 = br#"{"dest":"84zi..."}"#;
         let msg2 = br#"{"dest":"84zi...","extra":"longer payload for constant-size check"}"#;
 
-        let ct1 = seal_hybrid_pq_bytes(&kp1.public_key, &job_id, msg1, Some(4096)).unwrap();
-        let ct2 = seal_hybrid_pq_bytes(&kp1.public_key, &job_id, msg2, Some(4096)).unwrap();
+        let ct1 = seal_hybrid_pq_bytes(&kp1.public_key, &job_id, msg1, Some(4096), PqEnvelopeContext::Job).unwrap();
+        let ct2 = seal_hybrid_pq_bytes(&kp1.public_key, &job_id, msg2, Some(4096), PqEnvelopeContext::Job).unwrap();
         assert_eq!(ct1[0], PQ_HYBRID_ENVELOPE_VERSION);
         assert_eq!(ct1.len(), ct2.len());
         assert_eq!(ct1.len(), 1 + 32 + MLKEM768_CIPHERTEXT_BYTES + 12 + 4096 + 16);
 
         // Fail-closed fixed pad bucket: oversized plaintext MUST error instead of silently leaking size
         assert_eq!(
-            seal_hybrid_pq_bytes(&kp1.public_key, &job_id, &[1u8; 100], Some(64)).unwrap_err(),
+            seal_hybrid_pq_bytes(&kp1.public_key, &job_id, &[1u8; 100], Some(64), PqEnvelopeContext::Job).unwrap_err(),
             "plaintext_exceeds_fixed_pad_bucket"
         );
 
-        assert_eq!(open_hybrid_pq_bytes(&kp2, &job_id, &ct1).unwrap(), msg1);
-        assert_eq!(open_hybrid_pq_bytes(&kp2, &job_id, &ct2).unwrap(), msg2);
+        assert_eq!(open_hybrid_pq_bytes(&kp2, &job_id, &ct1, PqEnvelopeContext::Job).unwrap(), msg1);
+        assert_eq!(open_hybrid_pq_bytes(&kp2, &job_id, &ct2, PqEnvelopeContext::Job).unwrap(), msg2);
+        // Cross-context replay (Job ciphertext opened as Wal) MUST FAIL (Claude M3)!
+        assert!(open_hybrid_pq_bytes(&kp2, &job_id, &ct1, PqEnvelopeContext::Wal).is_err());
 
         // FIPS 203 §7.2 ML-KEM modulus check rejects coeff >= 3329 (`0xfff` = 4095)
         let mut bad_ek = kp1.public_key.ml_kem768_public_key.clone();
@@ -72,21 +74,21 @@ mod tests {
             ml_kem768_public_key: kp1.public_key.ml_kem768_public_key.clone(),
         };
         assert_eq!(
-            seal_hybrid_pq_bytes(&bad_x_pk, &job_id, msg1, Some(4096)).unwrap_err(),
+            seal_hybrid_pq_bytes(&bad_x_pk, &job_id, msg1, Some(4096), PqEnvelopeContext::Job).unwrap_err(),
             "non_contributory_x25519_pubkey"
         );
 
         // Tamper ML-KEM ct / X25519 pub / AAD -> MUST fail
         let mut bad_kem = ct1.clone();
         bad_kem[50] ^= 0x01;
-        assert!(open_hybrid_pq_bytes(&kp2, &job_id, &bad_kem).is_err());
+        assert!(open_hybrid_pq_bytes(&kp2, &job_id, &bad_kem, PqEnvelopeContext::Job).is_err());
 
         let mut bad_x = ct1.clone();
         bad_x[4] ^= 0x80;
-        assert!(open_hybrid_pq_bytes(&kp2, &job_id, &bad_x).is_err());
+        assert!(open_hybrid_pq_bytes(&kp2, &job_id, &bad_x, PqEnvelopeContext::Job).is_err());
 
         let bad_job = [0xBBu8; 32];
-        assert!(open_hybrid_pq_bytes(&kp2, &bad_job, &ct1).is_err());
+        assert!(open_hybrid_pq_bytes(&kp2, &bad_job, &ct1, PqEnvelopeContext::Job).is_err());
     }
 
     #[test]
@@ -190,7 +192,7 @@ mod tests {
         wal.lock_a_timelock_secs = 86_400;
         let (state_hash, pq_ct) =
             build_verified_pre_lock_wal_checkpoint(&job_id, &parsed_pk, &wal).unwrap();
-        let opened = open_hybrid_pq_bytes(&user_kp, &job_id, &pq_ct).unwrap();
+        let opened = open_hybrid_pq_bytes(&user_kp, &job_id, &pq_ct, PqEnvelopeContext::Wal).unwrap();
         let recovered: PreLockWalTranscript = serde_json::from_slice(&opened).unwrap();
         assert_eq!(recovered.taker_xmr_spend_privkey_hex, "22".repeat(32));
 

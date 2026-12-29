@@ -17,6 +17,23 @@ export const MLKEM768_CIPHERTEXT_BYTES = 1088;
 export const PQ_HYBRID_OVERHEAD_BYTES = 1 + 32 + MLKEM768_CIPHERTEXT_BYTES + 12 + 16; // 1149 bytes
 
 const HKDF_PQ_SALT = toUtf8Bytes("neat-pq-hybrid-mlkem768-x25519-v2");
+const CTX_JOB_TAG = toUtf8Bytes("neat-pq-ctx-job-v2");
+const CTX_WAL_TAG = toUtf8Bytes("neat-pq-ctx-wal-v2");
+
+export type PqEnvelopeContext = "job" | "wal";
+
+function contextTagBytes(ctx: PqEnvelopeContext): Uint8Array {
+  return ctx === "wal" ? CTX_WAL_TAG : CTX_JOB_TAG;
+}
+
+function buildContextAad(jobIdBytes: Uint8Array, ctx: PqEnvelopeContext): Uint8Array {
+  const tag = contextTagBytes(ctx);
+  const aad = new Uint8Array(1 + 32 + tag.length);
+  aad[0] = PQ_HYBRID_ENVELOPE_VERSION;
+  aad.set(jobIdBytes, 1);
+  aad.set(tag, 33);
+  return aad;
+}
 
 export interface HybridPqPublicKey {
   x25519PublicKey: Uint8Array; // 32 bytes
@@ -71,16 +88,20 @@ function deriveHybridPqAeadKey(
   rxX25519Pub: Uint8Array,
   mlKemCt: Uint8Array,
   rxMlKemPub: Uint8Array,
+  ctx: PqEnvelopeContext,
 ): Uint8Array {
   const ikm = new Uint8Array(64);
   ikm.set(mlKemShared, 0);
   ikm.set(x25519Shared, 32);
 
-  const info = new Uint8Array(128);
+  const tag = contextTagBytes(ctx);
+  const info = new Uint8Array(128 + 1 + tag.length);
   info.set(ephX25519Pub, 0);
   info.set(rxX25519Pub, 32);
   info.set(sha256(mlKemCt), 64);
   info.set(sha256(rxMlKemPub), 96);
+  info[128] = PQ_HYBRID_ENVELOPE_VERSION;
+  info.set(tag, 129);
 
   try {
     return hkdf(sha256, ikm, HKDF_PQ_SALT, info, 32);
@@ -135,6 +156,7 @@ export function sealHybridPqBytes(
   jobIdBytes: Uint8Array,
   plaintext: Uint8Array,
   padToBodyBytes?: number,
+  ctx: PqEnvelopeContext = "job",
 ): Uint8Array {
   if (recipient.x25519PublicKey.length !== 32) {
     throw new Error("recipient x25519PublicKey must be 32 bytes");
@@ -173,9 +195,11 @@ export function sealHybridPqBytes(
       recipient.x25519PublicKey,
       mlKemCt,
       recipient.mlKem768PublicKey,
+      ctx,
     );
 
-    const ct = gcm(aeadKey, nonce, jobIdBytes).encrypt(framed);
+    const aad = buildContextAad(jobIdBytes, ctx);
+    const ct = gcm(aeadKey, nonce, aad).encrypt(framed);
     const out = new Uint8Array(1 + 32 + MLKEM768_CIPHERTEXT_BYTES + 12 + ct.length);
     out[0] = PQ_HYBRID_ENVELOPE_VERSION;
     out.set(ephX25519Pub, 1);
@@ -206,6 +230,7 @@ export function openHybridPqBytes(
   recipientPublicKey: HybridPqPublicKey,
   jobIdBytes: Uint8Array,
   sealed: Uint8Array,
+  ctx: PqEnvelopeContext = "job",
 ): Uint8Array {
   if (sealed.length < PQ_HYBRID_OVERHEAD_BYTES + 4 || sealed.length > MAX_SEALED_PAYLOAD_BYTES) {
     throw new Error("Invalid PQ hybrid sealed payload length");
@@ -238,9 +263,11 @@ export function openHybridPqBytes(
       recipientPublicKey.x25519PublicKey,
       mlKemCt,
       recipientPublicKey.mlKem768PublicKey,
+      ctx,
     );
 
-    framed = gcm(aeadKey, nonce, jobIdBytes).decrypt(ct);
+    const aad = buildContextAad(jobIdBytes, ctx);
+    framed = gcm(aeadKey, nonce, aad).decrypt(ct);
     return unframePlaintext(framed);
   } finally {
     x25519Shared?.fill(0);

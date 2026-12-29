@@ -5,6 +5,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
+use ed25519_dalek::VerifyingKey;
 use hkdf::Hkdf;
 use ml_kem::{
     kem::{Decapsulate, Encapsulate},
@@ -23,6 +24,33 @@ pub const PQ_HYBRID_OVERHEAD_BYTES: usize = 1 + 32 + MLKEM768_CIPHERTEXT_BYTES +
 pub const MAX_SEALED_PAYLOAD_BYTES: usize = 16_384;
 
 const HKDF_PQ_SALT: &[u8] = b"neat-pq-hybrid-mlkem768-x25519-v2";
+const CTX_JOB_TAG: &[u8] = b"neat-pq-ctx-job-v2";
+const CTX_WAL_TAG: &[u8] = b"neat-pq-ctx-wal-v2";
+
+/// Domain-separated Hybrid PQ envelope context preventing cross-context ciphertext replay (Claude M3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqEnvelopeContext {
+    Job,
+    Wal,
+}
+
+impl PqEnvelopeContext {
+    fn tag_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Job => CTX_JOB_TAG,
+            Self::Wal => CTX_WAL_TAG,
+        }
+    }
+}
+
+fn build_context_aad(job_id: &[u8; 32], ctx: PqEnvelopeContext) -> Vec<u8> {
+    let tag = ctx.tag_bytes();
+    let mut aad = Vec::with_capacity(1 + 32 + tag.len());
+    aad.push(PQ_HYBRID_ENVELOPE_VERSION);
+    aad.extend_from_slice(job_id);
+    aad.extend_from_slice(tag);
+    aad
+}
 
 /// Monero mainnet address type (strictly rejects stagenet/testnet/integrated addresses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,16 +174,20 @@ fn derive_hybrid_pq_aead_key(
     rx_x25519_pub: &[u8; 32],
     ml_kem_ct: &[u8],
     rx_ml_kem_pk: &[u8],
+    ctx: PqEnvelopeContext,
 ) -> Result<[u8; 32], &'static str> {
     let mut ikm = [0u8; 64];
     ikm[..32].copy_from_slice(ml_kem_ss);
     ikm[32..].copy_from_slice(x25519_ss);
 
-    let mut info = [0u8; 128];
-    info[0..32].copy_from_slice(eph_x25519_pub);
-    info[32..64].copy_from_slice(rx_x25519_pub);
-    info[64..96].copy_from_slice(&Sha256::digest(ml_kem_ct));
-    info[96..128].copy_from_slice(&Sha256::digest(rx_ml_kem_pk));
+    let tag = ctx.tag_bytes();
+    let mut info = Vec::with_capacity(128 + 1 + tag.len());
+    info.extend_from_slice(eph_x25519_pub);
+    info.extend_from_slice(rx_x25519_pub);
+    info.extend_from_slice(&Sha256::digest(ml_kem_ct));
+    info.extend_from_slice(&Sha256::digest(rx_ml_kem_pk));
+    info.push(PQ_HYBRID_ENVELOPE_VERSION);
+    info.extend_from_slice(tag);
 
     let hk = Hkdf::<Sha256>::new(Some(HKDF_PQ_SALT), &ikm);
     let mut aead_key = [0u8; 32];
@@ -205,6 +237,7 @@ pub fn seal_hybrid_pq_bytes(
     job_id: &[u8; 32],
     plaintext: &[u8],
     pad_to_body_bytes: Option<usize>,
+    ctx: PqEnvelopeContext,
 ) -> Result<Vec<u8>, &'static str> {
     validate_mlkem768_public_key(&recipient.ml_kem768_public_key)?;
     let ek_arr: ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey> =
@@ -241,15 +274,17 @@ pub fn seal_hybrid_pq_bytes(
         &recipient.x25519_public_key,
         ml_ct.as_slice(),
         &recipient.ml_kem768_public_key,
+        ctx,
     )?;
 
     let mut framed = frame_and_pad_plaintext(plaintext, pad_to_body_bytes)?;
+    let aad = build_context_aad(job_id, ctx);
     let cipher = Aes256Gcm::new_from_slice(&aead_key).map_err(|_| "aes_init_err")?;
     let ct_res = cipher.encrypt(
         Nonce::from_slice(&nonce_bytes),
         Payload {
             msg: &framed,
-            aad: job_id,
+            aad: &aad,
         },
     );
 
@@ -278,6 +313,7 @@ pub fn open_hybrid_pq_bytes(
     kp: &HybridPqKeypair,
     job_id: &[u8; 32],
     sealed: &[u8],
+    ctx: PqEnvelopeContext,
 ) -> Result<Vec<u8>, &'static str> {
     if sealed.len() < PQ_HYBRID_OVERHEAD_BYTES + 4 || sealed.len() > MAX_SEALED_PAYLOAD_BYTES {
         return Err("invalid_sealed_len");
@@ -318,14 +354,16 @@ pub fn open_hybrid_pq_bytes(
         &kp.public_key.x25519_public_key,
         ml_ct_slice,
         &kp.public_key.ml_kem768_public_key,
+        ctx,
     )?;
 
+    let aad = build_context_aad(job_id, ctx);
     let cipher = Aes256Gcm::new_from_slice(&aead_key).map_err(|_| "aes_init_err")?;
     let dec_res = cipher.decrypt(
         Nonce::from_slice(nonce_bytes),
         Payload {
             msg: ct,
-            aad: job_id,
+            aad: &aad,
         },
     );
 
@@ -398,6 +436,15 @@ pub fn validate_mainnet_monero_address(addr: &str) -> Result<MoneroMainnetAddres
     let checksum = keccak256(&decoded[..65]);
     if checksum[..4] != decoded[65..69] {
         return Err("monero_bad_checksum");
+    }
+    // Verify BOTH public spend key [1..33] and public view key [33..65] are valid canonical
+    // non-weak Ed25519 curve points (rejects off-curve & low-order torsion points — Neon M3 / Claude M6).
+    let spend_arr: [u8; 32] = decoded[1..33].try_into().map_err(|_| "monero_bad_spend_key")?;
+    let view_arr: [u8; 32] = decoded[33..65].try_into().map_err(|_| "monero_bad_view_key")?;
+    let spend_vk = VerifyingKey::from_bytes(&spend_arr).map_err(|_| "monero_off_curve_spend_key")?;
+    let view_vk = VerifyingKey::from_bytes(&view_arr).map_err(|_| "monero_off_curve_view_key")?;
+    if spend_vk.is_weak() || view_vk.is_weak() {
+        return Err("monero_weak_torsion_key");
     }
     match decoded[0] {
         18 => Ok(MoneroMainnetAddressKind::Primary),
