@@ -867,7 +867,7 @@ const SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export async function checkSolanaDepositArrived(
   depositAddress: string,
   inputAsset: V2InputAsset = "SOL",
-  rpcUrl = "https://api.mainnet-beta.solana.com",
+  rpcUrl = "https://solana-rpc.publicnode.com",
   fetchImpl: typeof fetch = fetch,
 ): Promise<boolean> {
   try {

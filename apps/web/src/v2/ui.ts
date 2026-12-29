@@ -18,8 +18,6 @@ import {
   type StdWallet,
 } from "../wallet";
 import {
-  NEAT_TOKEN_INITIAL_SUPPLY,
-  NEAT_TOKEN_MINT,
   V2_PRIVACY_PRESETS,
   V2_REFUND_DELAY_SECS,
   ZERO_MAYAN_REFERRER,
@@ -1806,31 +1804,23 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       const burnedEl = $("verify-neat-burned-val");
       if (burnedEl) {
         try {
-          const supRes = await fetch("https://api.mainnet-beta.solana.com", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "getTokenSupply",
-              params: [NEAT_TOKEN_MINT],
-            }),
+          const supRes = await fetch("/api/neat-supply", {
             cache: "no-store",
             credentials: "omit",
             signal: AbortSignal.timeout(8_000),
           });
           if (supRes.ok) {
-            const sj = (await supRes.json()) as {
-              result?: { value?: { uiAmount?: number; uiAmountString?: string } };
-            };
-            const cur = Number(sj.result?.value?.uiAmountString ?? sj.result?.value?.uiAmount ?? NaN);
-            if (Number.isFinite(cur) && cur > 0) {
-              const burned = Math.max(0, NEAT_TOKEN_INITIAL_SUPPLY - cur);
-              burnedEl.textContent = `${burned.toLocaleString("en-US", { maximumFractionDigits: 2 })} $Neat`;
+            const sj = (await supRes.json()) as { burned?: number };
+            if (typeof sj.burned === "number" && Number.isFinite(sj.burned)) {
+              burnedEl.textContent = `${sj.burned.toLocaleString("en-US", { maximumFractionDigits: 2 })} $Neat`;
+            } else {
+              burnedEl.textContent = "See Solscan ↗";
             }
+          } else {
+            burnedEl.textContent = "See Solscan ↗";
           }
         } catch {
-          burnedEl.textContent = "Unavailable";
+          burnedEl.textContent = "See Solscan ↗";
         }
       }
     } finally {
