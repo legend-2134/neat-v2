@@ -2,7 +2,7 @@
 
 **Zero-Custody, Permanently Immutable Private Solana Routing — True Any-Amount, Auto-Staggered `1 → 1` & `1 → 100` Multi-Wallet Splits, Dual-Gate Enclave Screening (Solana OFAC/GoPlus + Railgun PPOI), and 22 Lean 4 Model Proofs.**
 
-- **Live App:** [`https://neat-web-gules.vercel.app`](https://neat-web-gules.vercel.app) *(OFAC-sanctioned jurisdictions geoblocked at Vercel Edge with HTTP 451)*
+- **Live App:** [`https://www.neat.exchange`](https://www.neat.exchange) *(OFAC-sanctioned jurisdictions geoblocked at Vercel Edge with HTTP 451)*
 - **Review & Scope Boundaries:** See [docs/NEAT_REVIEW.md](docs/NEAT_REVIEW.md) for proof scope, assumptions, and release verification checklists. Lean 4 proofs cover the formalized mathematical models; verify on-chain contracts and live enclave measurements independently using the commands below.
 - **Recovery Backup Warning:** **Before closing a one-time deposit session**, save the separate **private backup** (`neat-PRIVATE-recovery-*.json`) securely and **never share it** (it contains plaintext recovery keys). Use the separate key-free **transfer summary** (`neat-compliance-receipt-*.json`) for accounting/review.
 
@@ -69,6 +69,10 @@ curl -s https://p8080.m361.opf-mainnet-rofl-55.rofl.app/health | jq .
    - **Gate 1 (Solana Ingress, inside Intel TDX before shielding):** Resolves the **actual on-chain 0-hop + 1-hop Solana funder(s)** of the deposit address (both SOL and SPL USDC) and screens fail-closed against the **Official U.S. Treasury OFAC SDN Solana list** (daily-synced feed) + **GoPlus Malicious Address Security API** (hacks, drainers, phishing, cybercrime, money laundering, sanctions). Wallet Connect senders are also pre-screened via enclave `GET /v1/screen` before signing.
    - **Gate 2 (EVM Privacy Pool, inside Intel TDX before exit):** Mandatory **Railgun PPOI** (`ppoi.fdi.network`, Chainalysis OFAC Active List) clean-set verification after `>= 1h` dwell.
    - **Automatic Solana Origin Refund (Zero Mixing, Never Routed to `Wallet B`):** If either gate flags a deposit, the enclave refuses privacy routing to `Wallet B`, sweeps USDC via `emergencyRefund` / `unshieldToOrigin` to `originRecoveryEoa`, and **autonomously bridges 100% of it straight back to the sender's actual Solana origin wallet** via `NeatExitRouter.executeWithAuth` (enforced by Lean Theorem 22 & `refund_dest_collides_wallet_b` guard).
+4. **Transparent Fee Structure (Zero Exit Fingerprint):**
+   - **Neat Interface Fee (Leg 1 only):** `0.15%` (`15 bps`) collected on Leg 1 bridge quotes (both one-time Deposit Address via NEAR Intents `appFees` and Wallet Connect via deBridge/LI.FI).
+   - **Leg 2 Exit (`Mayan SWIFT V2`):** `0%` Neat fee (`referrer = 0x0`) — zero Neat tag on exit transactions.
+   - **Third-Party Protocol & Gas Costs:** Railgun `0.50%` (`0.25%` shield + `0.25%` unshield), Leg 1/Leg 2 bridge spread (`~0.20%–0.30%`), and enclave keeper gas tips (`$0.10/leg` Arbitrum, dynamic `$0.35–$1.50/leg` Ethereum L1).
 
 ---
 
