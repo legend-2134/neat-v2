@@ -9,10 +9,22 @@ pragma solidity ^0.8.24;
 library SapphireSubcall {
     /// @dev Oasis Sapphire subcall precompile address.
     address internal constant SUBCALL_PRECOMPILE = 0x0100000000000000000000000000000000000103;
+    /// @dev Official Oasis Sapphire `Sapphire.PAD_GAS` precompile (mitigates gasUsed side-channels).
+    address internal constant PAD_GAS_PRECOMPILE = 0x010000000000000000000000000000000000000a;
     string internal constant ROFL_IS_AUTHORIZED_ORIGIN = "rofl.IsAuthorizedOrigin";
 
     error RoflSubcallFailed(uint64 status);
     error RoflUnauthorizedOrigin();
+    error PadGasFailed();
+
+    /// @notice Pads transaction gas consumption up to `toAmount` on Oasis Sapphire Mainnet/Testnet
+    ///         so public `gasUsed` never leaks swap-and-pop removal indices or internal branches.
+    function padGas(uint128 toAmount) internal view {
+        if (block.chainid == 0x5afe || block.chainid == 0x5aff) {
+            (bool ok, ) = PAD_GAS_PRECOMPILE.staticcall(abi.encode(toAmount));
+            if (!ok) revert PadGasFailed();
+        }
+    }
 
     /// @notice Verifies that `tx.origin` / caller is an attested enclave instance of `appId`.
     ///         Reverts if invoked outside an authorized Oasis ROFL enclave transaction.

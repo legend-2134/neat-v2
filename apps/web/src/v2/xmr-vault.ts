@@ -265,6 +265,8 @@ export function computeBestXmrAtomicSwapQuote(params: {
     const bridgeSpreadBps = NEAR_INTENTS_BRIDGE_SPREAD_BPS[coin];
 
     if (direction === "sol_to_xmr") {
+      // Mode A uses BasicSwap `xmr_swap_1` direct `destination_address` redeem (LTC/BTC only; zero shared XMR wallet withdraw)
+      if (coin === "ETH") continue;
       // Maker offers XMR->BRIDGE; taker pays BRIDGE, receives native XMR
       const offers = orderbook.pairs[`XMR->${coin}`] || [];
       if (!offers.length) continue;
@@ -277,7 +279,7 @@ export function computeBestXmrAtomicSwapQuote(params: {
 
       const xmrOut = fill.receivedFrom;
       const effectiveXmrUsd = bridgeAfterLeg1Usd / xmrOut;
-      const protocol = offers[0]?.protocol ?? (coin === "ETH" ? "evm_xmr_swap_1" : "xmr_swap_1");
+      const protocol = offers[0]?.protocol ?? "xmr_swap_1";
       const candidate: XmrAtomicSwapQuote = {
         direction,
         bridgeCoin: coin,
@@ -317,7 +319,7 @@ export function computeBestXmrAtomicSwapQuote(params: {
       const effectiveXmrUsd = bridgeUsd / amount;
       const netUsdAfterSolBridge = bridgeUsd * (1 - (bridgeSpreadBps + appFeeBps) / 10_000);
       const solOut = netUsdAfterSolBridge / prices.solUsd;
-      const protocol = offers[0]?.protocol ?? (coin === "ETH" ? "evm_xmr_swap_1" : "xmr_swap_1");
+      const protocol = offers[0]?.protocol ?? "xmr_swap_1";
       const pairDepthUsd = offers.reduce((acc, o) => acc + o.amountFrom * bUsd, 0);
       const candidate: XmrAtomicSwapQuote = {
         direction,

@@ -3,28 +3,25 @@ pragma solidity ^0.8.24;
 
 import {SapphireSubcall} from "./SapphireSubcall.sol";
 
-/// @title NeatXmrJobQueue (v3.2 Post-Quantum Zero-Leak Silent + Epoch-Fenced WAL Edition)
-/// @notice Ownerless, immutable Oasis Sapphire encrypted job queue for Neat v3 Native Monero (XMR)
+/// @title NeatXmrJobQueue (v3.4 Post-Quantum Zero-Leak Silent + Paginated Header + TTL Edition)
+/// @notice Ownerless, immutable Oasis Sapphire encrypted job queue for Neat v3.4 Native Monero (XMR)
 ///         atomic swaps (`neat-xmr-rofl` TDX enclaves).
-/// @dev Hardened against all Neon & Claude Code red-team findings:
-///      1. ZERO emitted EVM events (zero metadata on Oasis Nexus).
-///      2. On-chain PQ pubkey commitment (`pqPubkeyHash = keccak256(x25519_pub || mlkem768_pub)`)
-///         set strictly by attested `ROFL_APP_ID` so browser clients verify enclave PQ keys against
-///         Sapphire (eliminates `/v1/xmr/health` MITM key substitution — H2).
-///      3. `submitJob` gated by `roflEnsureAuthorizedOrigin(ROFL_APP_ID)` (enclave verifies PoW +
-///         PQ decryption BEFORE persisting on Sapphire — eliminates permissionless queue flooding &
-///         jobId squatting — H3).
-///      4. Strict CAS `leaseHolder` + monotonic `leaseEpoch` fencing (`claimLease`) — prevents active
-///         lease hijacking and stale-worker renewal bypass (C4).
-///      5. Non-destructive per-epoch WAL transcripts (`_transcripts[jobId][leaseEpoch]`) — a failover
-///         worker at epoch N+1 NEVER overwrites epoch N's live `Lock Tx A` recovery transcript (C4).
-///      6. Lease-epoch-fenced `batchFinalize(jobIds, expectedEpochs, finalStatuses)` + 48h recovery
-///         transcript retention grace before optional prune (C4).
+/// @dev Hardened against all Claude Code & Gemini Neon v3.3 live-stack red-team findings:
+///      - C7: Gas-safe `getPendingJobHeaders(authToken, offset, limit)` + `getJobPayload(authToken, jobId)`
+///            so pending-queue scans NEVER OOG at ~23 jobs!
+///      - C8: `createdAt` + `expireUnfundedJob(jobId)` (2h TTL while `leaseEpoch == 0`) prevents
+///            unfunded PoW spam from permanently starving the queue.
+///      - H1 / C-6: Dedicated `renewLease(jobId, activeEpoch, duration)` that strictly requires
+///            `msg.sender == leaseHolder && activeEpoch == leaseEpoch && block.timestamp < leaseExpiresAt`
+///            (reverts `LeaseExpired` instead of silently bumping epoch).
+///      - H2: `getJobStatus(jobId)` returns `leaseHolder` and `leaseExpiresAt` for strict ownership checks.
+///      - M1 / H-7: `verifyReadAuth(authToken)` + `currentTimestamp()` for attested local `rofl-appd` reads.
 contract NeatXmrJobQueue {
     uint256 public constant MAX_PAYLOAD_BYTES = 16384;
     uint256 public constant MAX_TRANSCRIPT_BYTES = 16384;
     uint64 public constant MIN_LEASE_SECS = 300;
     uint64 public constant MAX_LEASE_SECS = 7200;
+    uint64 public constant UNFUNDED_TTL_SECS = 7200; // 2 hours for unfunded AwaitingDeposit jobs
     uint64 public constant TRANSCRIPT_RETENTION_SECS = 172_800; // 48 hours after COMPLETED
 
     uint8 public constant STATUS_NONE = 0;
@@ -42,10 +39,21 @@ contract NeatXmrJobQueue {
         address leaseHolder;
         uint64 leaseEpoch;
         uint64 leaseExpiresAt;
+        uint64 createdAt;
         uint64 finalizedAt;
         uint64 latestTranscriptEpoch;
         bytes32 latestTranscriptStateHash;
         bytes encryptedPayload;
+    }
+
+    struct PendingXmrJobHeader {
+        bytes32 jobId;
+        address leaseHolder;
+        uint64 leaseEpoch;
+        uint64 leaseExpiresAt;
+        uint64 createdAt;
+        uint64 latestTranscriptEpoch;
+        bytes32 latestTranscriptStateHash;
     }
 
     struct PendingXmrJob {
@@ -80,6 +88,8 @@ contract NeatXmrJobQueue {
     error StaleLeaseEpoch(uint64 expected, uint64 provided);
     error ArrayLengthMismatch();
     error RetentionWindowActive(uint64 unlockAt);
+    error UnfundedTtlActive(uint64 unlockAt);
+    error JobAlreadyLeased(uint64 leaseEpoch);
 
     constructor(bytes21 roflAppId) {
         if (roflAppId == bytes21(0)) revert InvalidRoflAppId();
@@ -98,6 +108,16 @@ contract NeatXmrJobQueue {
         return _readAuthHash != bytes32(0) && pqPubkeyCommitment != bytes32(0);
     }
 
+    /// @notice Verify an enclave's read-auth token matches the stored `_readAuthHash` (call via local `rofl-appd` only).
+    function verifyReadAuth(bytes32 authToken) external view returns (bool) {
+        return _readAuthHash != bytes32(0) && keccak256(abi.encodePacked(authToken)) == _readAuthHash;
+    }
+
+    /// @notice Attested Sapphire `block.timestamp` readable locally via `rofl-appd` `evm.SimulateCall` (fixes H-7).
+    function currentTimestamp() external view returns (uint64) {
+        return uint64(block.timestamp);
+    }
+
     /// @notice Enqueue a PoW- and PQ-validated job strictly from an attested ROFL enclave (zero events).
     function submitJob(bytes32 jobId, bytes calldata encryptedPayload) external {
         SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
@@ -112,6 +132,7 @@ contract NeatXmrJobQueue {
             leaseHolder: address(0),
             leaseEpoch: 0,
             leaseExpiresAt: 0,
+            createdAt: uint64(block.timestamp),
             finalizedAt: 0,
             latestTranscriptEpoch: 0,
             latestTranscriptStateHash: bytes32(0),
@@ -122,9 +143,18 @@ contract NeatXmrJobQueue {
         _pendingIndexPlusOne[jobId] = _pendingIds.length;
     }
 
-    /// @notice Strict compare-and-swap exclusive lease acquisition / renewal.
-    /// @dev Always enforces `expectedEpoch == rec.leaseEpoch` (eliminates stale renewal bypass).
-    ///      Early renewal (`block.timestamp < rec.leaseExpiresAt`) allowed ONLY by current `leaseHolder`.
+    /// @notice Expire an unfunded, never-leased job strictly after `UNFUNDED_TTL_SECS` (fixes C8 / C-7).
+    function expireUnfundedJob(bytes32 jobId) external {
+        SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
+        XmrJobRecord storage rec = _jobs[jobId];
+        if (rec.status != STATUS_PENDING) revert JobNotPending(jobId, rec.status);
+        if (rec.leaseEpoch != 0) revert JobAlreadyLeased(rec.leaseEpoch);
+        uint64 unlockAt = rec.createdAt + UNFUNDED_TTL_SECS;
+        if (block.timestamp < unlockAt) revert UnfundedTtlActive(unlockAt);
+        _finalizePendingJob(jobId, STATUS_ABORTED_TO_ORIGIN);
+    }
+
+    /// @notice Strict compare-and-swap exclusive lease acquisition (bumps `leaseEpoch` by 1 on new claim/takeover).
     function claimLease(bytes32 jobId, uint64 expectedEpoch, uint64 leaseDurationSecs)
         external
         returns (uint64 newEpoch)
@@ -143,8 +173,6 @@ contract NeatXmrJobQueue {
             if (msg.sender != rec.leaseHolder) {
                 revert LeaseActive(rec.leaseExpiresAt);
             }
-            // Same holder renewing an active lease: extend expiry WITHOUT bumping epoch
-            // so in-flight checkpoints for `rec.leaseEpoch` never revert as stale (Claude H1).
             rec.leaseExpiresAt = uint64(block.timestamp) + leaseDurationSecs;
             return rec.leaseEpoch;
         }
@@ -157,8 +185,27 @@ contract NeatXmrJobQueue {
         rec.leaseExpiresAt = uint64(block.timestamp) + leaseDurationSecs;
     }
 
+    /// @notice Dedicated lease renewal without ever bumping `leaseEpoch` (reverts `LeaseExpired` if expired — fixes H1/C-6).
+    function renewLease(bytes32 jobId, uint64 activeEpoch, uint64 leaseDurationSecs) external {
+        SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
+        if (leaseDurationSecs < MIN_LEASE_SECS || leaseDurationSecs > MAX_LEASE_SECS) {
+            revert InvalidLeaseDuration(leaseDurationSecs);
+        }
+        XmrJobRecord storage rec = _jobs[jobId];
+        if (rec.status != STATUS_PENDING) revert JobNotPending(jobId, rec.status);
+        if (activeEpoch == 0 || activeEpoch != rec.leaseEpoch) {
+            revert StaleLeaseEpoch(rec.leaseEpoch, activeEpoch);
+        }
+        if (msg.sender != rec.leaseHolder) {
+            revert NotLeaseHolder(rec.leaseHolder, msg.sender);
+        }
+        if (block.timestamp >= rec.leaseExpiresAt) {
+            revert LeaseExpired(rec.leaseExpiresAt);
+        }
+        rec.leaseExpiresAt = uint64(block.timestamp) + leaseDurationSecs;
+    }
+
     /// @notice Non-destructive pre-`Lock Tx A` WAL checkpoint keyed strictly by `(jobId, leaseEpoch)`.
-    /// @dev Enforces active unexpired lease + `msg.sender == rec.leaseHolder` + exact `leaseEpoch`.
     function checkpointTranscript(
         bytes32 jobId,
         uint64 leaseEpoch,
@@ -193,14 +240,11 @@ contract NeatXmrJobQueue {
         rec.status = finalStatus;
         rec.finalizedAt = uint64(block.timestamp);
         delete rec.encryptedPayload;
-        // NOTE: Recovery transcripts are NEVER deleted on finalize — retained for >= 48h grace!
 
         uint256 idxPlusOne = _pendingIndexPlusOne[jobId];
         if (idxPlusOne != 0) {
             uint256 idx = idxPlusOne - 1;
             uint256 lastIdx = _pendingIds.length - 1;
-            // Always perform swap-and-pop write (even when idx == lastIdx) so tail finalization
-            // has identical gas profile to interior finalization (closes swap-and-pop gas delta).
             bytes32 lastId = _pendingIds[lastIdx];
             _pendingIds[idx] = lastId;
             _pendingIndexPlusOne[lastId] = idx + 1;
@@ -210,8 +254,6 @@ contract NeatXmrJobQueue {
     }
 
     /// @notice Lease-epoch-fenced coarse-epoch batch finalization (zero events, idempotent across replicas).
-    /// @dev Reverts if a pending job's `leaseEpoch` does not match `expectedEpochs[i]` (prevents zombie
-    ///      replicas from finalizing an actively leased job).
     function batchFinalize(
         bytes32[] calldata jobIds,
         uint64[] calldata expectedEpochs,
@@ -235,6 +277,8 @@ contract NeatXmrJobQueue {
                 _finalizePendingJob(id, st);
             }
         }
+        // Constant-gas batch padding on Sapphire Mainnet/Testnet eliminates swap-and-pop gasUsed leak!
+        SapphireSubcall.padGas(uint128(120_000 + n * 180_000));
     }
 
     /// @notice Optional state-reclaim prune of a COMPLETED job's transcript strictly after 48h retention grace.
@@ -250,10 +294,26 @@ contract NeatXmrJobQueue {
     function getJobStatus(bytes32 jobId)
         external
         view
-        returns (uint8 status, uint64 leaseEpoch, uint64 latestTranscriptEpoch, bytes32 latestStateHash)
+        returns (
+            uint8 status,
+            address leaseHolder,
+            uint64 leaseEpoch,
+            uint64 leaseExpiresAt,
+            uint64 createdAt,
+            uint64 latestTranscriptEpoch,
+            bytes32 latestStateHash
+        )
     {
         XmrJobRecord storage rec = _jobs[jobId];
-        return (rec.status, rec.leaseEpoch, rec.latestTranscriptEpoch, rec.latestTranscriptStateHash);
+        return (
+            rec.status,
+            rec.leaseHolder,
+            rec.leaseEpoch,
+            rec.leaseExpiresAt,
+            rec.createdAt,
+            rec.latestTranscriptEpoch,
+            rec.latestTranscriptStateHash
+        );
     }
 
     /// @notice Self-custodial WAL transcript retrieval for ANY epoch `1..latestTranscriptEpoch`
@@ -273,11 +333,50 @@ contract NeatXmrJobQueue {
         );
     }
 
-    function pendingCount(bytes32 authToken) external view returns (uint256) {
+    function _requireReadAuth(bytes32 authToken) internal view {
         if (_readAuthHash == bytes32(0) || keccak256(abi.encodePacked(authToken)) != _readAuthHash) {
             revert UnauthorizedRead();
         }
+    }
+
+    function pendingCount(bytes32 authToken) external view returns (uint256) {
+        _requireReadAuth(authToken);
         return _pendingIds.length;
+    }
+
+    /// @notice Gas-safe paginated header scan (zero payload reads -> scales past 100+ pending jobs — fixes C7).
+    function getPendingJobHeaders(bytes32 authToken, uint256 offset, uint256 limit)
+        external
+        view
+        returns (PendingXmrJobHeader[] memory out)
+    {
+        _requireReadAuth(authToken);
+        uint256 total = _pendingIds.length;
+        if (offset >= total || limit == 0) {
+            return new PendingXmrJobHeader[](0);
+        }
+        uint256 remaining = total - offset;
+        uint256 count = remaining < limit ? remaining : limit;
+        out = new PendingXmrJobHeader[](count);
+        for (uint256 i = 0; i < count; ++i) {
+            bytes32 id = _pendingIds[offset + i];
+            XmrJobRecord storage rec = _jobs[id];
+            out[i] = PendingXmrJobHeader({
+                jobId: id,
+                leaseHolder: rec.leaseHolder,
+                leaseEpoch: rec.leaseEpoch,
+                leaseExpiresAt: rec.leaseExpiresAt,
+                createdAt: rec.createdAt,
+                latestTranscriptEpoch: rec.latestTranscriptEpoch,
+                latestTranscriptStateHash: rec.latestTranscriptStateHash
+            });
+        }
+    }
+
+    /// @notice Fetch a single pending job's encrypted PQ payload (paired with `getPendingJobHeaders`).
+    function getJobPayload(bytes32 authToken, bytes32 jobId) external view returns (bytes memory) {
+        _requireReadAuth(authToken);
+        return _jobs[jobId].encryptedPayload;
     }
 
     function getPendingJobs(bytes32 authToken, uint256 offset, uint256 limit)
@@ -285,9 +384,7 @@ contract NeatXmrJobQueue {
         view
         returns (PendingXmrJob[] memory out)
     {
-        if (_readAuthHash == bytes32(0) || keccak256(abi.encodePacked(authToken)) != _readAuthHash) {
-            revert UnauthorizedRead();
-        }
+        _requireReadAuth(authToken);
         uint256 total = _pendingIds.length;
         if (offset >= total || limit == 0) {
             return new PendingXmrJob[](0);

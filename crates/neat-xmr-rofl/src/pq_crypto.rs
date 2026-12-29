@@ -6,7 +6,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use ml_kem::{
     kem::{Decapsulate, Encapsulate},
@@ -74,6 +74,9 @@ pub struct HybridPqKeypair {
     x25519_secret_bytes: [u8; 32],
     ml_kem768_dk_bytes: Vec<u8>, // 2400 bytes
     queue_read_auth_token_bytes: [u8; 32],
+    attest_ed25519_secret_bytes: [u8; 32],
+    #[zeroize(skip)]
+    pub attest_ed25519_pubkey: [u8; 32],
     #[zeroize(skip)]
     pub public_key: HybridPqPublicKey,
 }
@@ -151,15 +154,20 @@ impl HybridPqKeypair {
         let mut d = Zeroizing::new([0u8; 32]);
         let mut z = Zeroizing::new([0u8; 32]);
         let mut read_tok = Zeroizing::new([0u8; 32]);
+        let mut attest_sk = Zeroizing::new([0u8; 32]);
         hk.expand(b"x25519", &mut *x_sk).map_err(|_| "hkdf_err")?;
         hk.expand(b"mlkem768-d", &mut *d).map_err(|_| "hkdf_err")?;
         hk.expand(b"mlkem768-z", &mut *z).map_err(|_| "hkdf_err")?;
         hk.expand(b"queue-read-auth", &mut *read_tok)
             .map_err(|_| "hkdf_err")?;
+        hk.expand(b"attest-ed25519", &mut *attest_sk)
+            .map_err(|_| "hkdf_err")?;
 
         let x_static = X25519StaticSecret::from(*x_sk);
         let x_pub = X25519PublicKey::from(&x_static);
         let (dk, ek) = MlKem768::generate_deterministic(&(*d).into(), &(*z).into());
+        let attest_signing = SigningKey::from_bytes(&attest_sk);
+        let attest_pub = attest_signing.verifying_key().to_bytes();
 
         let ek_bytes = ek.as_bytes().as_slice().to_vec();
         let mut dk_encoded = dk.as_bytes();
@@ -171,6 +179,8 @@ impl HybridPqKeypair {
             x25519_secret_bytes: *x_sk,
             ml_kem768_dk_bytes: dk_bytes,
             queue_read_auth_token_bytes: *read_tok,
+            attest_ed25519_secret_bytes: *attest_sk,
+            attest_ed25519_pubkey: attest_pub,
             public_key: HybridPqPublicKey {
                 x25519_public_key: *x_pub.as_bytes(),
                 ml_kem768_public_key: ek_bytes,
@@ -196,13 +206,43 @@ impl HybridPqKeypair {
         keccak256(&self.queue_read_auth_token_bytes)
     }
 
-    /// On-chain PQ pubkey commitment `keccak256(x25519_pub[32] || mlkem768_pub[1184])` verified by clients.
+    /// On-chain PQ + Attestation pubkey commitment
+    /// `keccak256(x25519_pub[32] || mlkem768_pub[1184] || attest_ed25519_pub[32])` verified by clients.
     pub fn pq_pubkey_commitment(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(32 + MLKEM768_PUBLIC_KEY_BYTES);
+        let mut buf = Vec::with_capacity(32 + MLKEM768_PUBLIC_KEY_BYTES + 32);
         buf.extend_from_slice(&self.public_key.x25519_public_key);
         buf.extend_from_slice(&self.public_key.ml_kem768_public_key);
+        buf.extend_from_slice(&self.attest_ed25519_pubkey);
         keccak256(&buf)
     }
+
+    /// Signs `("neat-xmr-ingress-v3:" || job_id[32] || ingress_sol_addr_utf8)` with the enclave's
+    /// Sapphire-committed Ed25519 attestation key to defeat HTTPS relay / MITM deposit substitution (H-1 / H9).
+    pub fn sign_ingress_attestation(&self, job_id: &[u8; 32], ingress_sol_addr: &str) -> [u8; 64] {
+        let mut msg = Vec::with_capacity(20 + 32 + ingress_sol_addr.len());
+        msg.extend_from_slice(b"neat-xmr-ingress-v3:");
+        msg.extend_from_slice(job_id);
+        msg.extend_from_slice(ingress_sol_addr.as_bytes());
+        let sk = SigningKey::from_bytes(&self.attest_ed25519_secret_bytes);
+        sk.sign(&msg).to_bytes()
+    }
+}
+
+pub fn verify_ingress_attestation(
+    attest_ed25519_pubkey: &[u8; 32],
+    job_id: &[u8; 32],
+    ingress_sol_addr: &str,
+    sig_bytes: &[u8; 64],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(attest_ed25519_pubkey) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(sig_bytes);
+    let mut msg = Vec::with_capacity(20 + 32 + ingress_sol_addr.len());
+    msg.extend_from_slice(b"neat-xmr-ingress-v3:");
+    msg.extend_from_slice(job_id);
+    msg.extend_from_slice(ingress_sol_addr.as_bytes());
+    vk.verify(&msg, &sig).is_ok()
 }
 
 pub fn keccak256(data: &[u8]) -> [u8; 32] {

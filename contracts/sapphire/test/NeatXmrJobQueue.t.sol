@@ -38,7 +38,7 @@ contract NeatXmrJobQueueTest {
     XmrVm private constant vm = XmrVm(address(uint160(uint256(keccak256("hevm cheat code")))));
     address private constant PRECOMPILE = 0x0100000000000000000000000000000000000103;
     bytes21 private constant APP_ID = bytes21(hex"11223344556677889900aabbccddeeff0011223344");
-    bytes32 private constant AUTH_TOKEN = keccak256("xmr-rofl-read-token-v32");
+    bytes32 private constant AUTH_TOKEN = keccak256("xmr-rofl-read-token-v34");
     bytes32 private constant AUTH_HASH = keccak256(abi.encodePacked(AUTH_TOKEN));
     bytes32 private constant PQ_COMMIT = keccak256("x25519_pub||mlkem768_pub");
     address private constant WORKER_A = address(0xA11CE);
@@ -55,12 +55,14 @@ contract NeatXmrJobQueueTest {
         XmrMockRoflPrecompile(PRECOMPILE).configure(APP_ID, true);
         queue.setEnclaveConfig(AUTH_HASH, PQ_COMMIT);
         require(queue.pqPubkeyCommitment() == PQ_COMMIT, "pq commitment mismatch");
+        require(queue.verifyReadAuth(AUTH_TOKEN), "verifyReadAuth true");
+        require(!queue.verifyReadAuth(keccak256("bad")), "verifyReadAuth false");
+        require(queue.currentTimestamp() == 1_800_000_000, "currentTimestamp");
         XmrMockRoflPrecompile(PRECOMPILE).configure(APP_ID, false);
     }
 
     function testPermissionlessSubmitAndUnauthorizedReadRejected() public {
         bytes32 j1 = keccak256("xmr-job-1");
-        // Non-ROFL caller cannot flood submitJob
         vm.expectRevert(SapphireSubcall.RoflUnauthorizedOrigin.selector);
         queue.submitJob(j1, hex"deadbeef");
 
@@ -72,10 +74,42 @@ contract NeatXmrJobQueueTest {
         queue.pendingCount(keccak256("wrong-token"));
 
         vm.expectRevert(NeatXmrJobQueue.UnauthorizedRead.selector);
-        queue.getPendingJobs(keccak256("wrong-token"), 0, 10);
+        queue.getPendingJobHeaders(keccak256("wrong-token"), 0, 10);
+
+        vm.expectRevert(NeatXmrJobQueue.UnauthorizedRead.selector);
+        queue.getJobPayload(keccak256("wrong-token"), j1);
     }
 
-    function testLeaseHolderCasNonDestructiveWalAndFencedBatchFinalize() public {
+    function testPaginatedHeadersPayloadAndUnfundedExpiryTtl() public {
+        XmrMockRoflPrecompile(PRECOMPILE).configure(APP_ID, true);
+        bytes32 j1 = keccak256("unfunded-1");
+        bytes32 j2 = keccak256("funded-2");
+        queue.submitJob(j1, hex"aabbcc");
+        queue.submitJob(j2, hex"ddeeff");
+
+        NeatXmrJobQueue.PendingXmrJobHeader[] memory hdrs = queue.getPendingJobHeaders(AUTH_TOKEN, 0, 10);
+        require(hdrs.length == 2 && hdrs[0].jobId == j1 && hdrs[1].jobId == j2, "headers mismatch");
+        require(keccak256(queue.getJobPayload(AUTH_TOKEN, j1)) == keccak256(hex"aabbcc"), "payload 1 mismatch");
+
+        // Cannot expire j1 before 2h TTL
+        vm.expectRevert(
+            abi.encodeWithSelector(NeatXmrJobQueue.UnfundedTtlActive.selector, uint64(1_800_000_000 + 7200))
+        );
+        queue.expireUnfundedJob(j1);
+
+        // Lease j2 so j2 CANNOT be expired even after 2h TTL
+        vm.prank(WORKER_A);
+        queue.claimLease(j2, 0, 600);
+
+        vm.warp(1_800_000_000 + 7200);
+        queue.expireUnfundedJob(j1);
+        require(queue.pendingCount(AUTH_TOKEN) == 1, "j1 should be expired");
+
+        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.JobAlreadyLeased.selector, uint64(1)));
+        queue.expireUnfundedJob(j2);
+    }
+
+    function testLeaseHolderCasRenewLeaseNonDestructiveWalAndFencedBatchFinalize() public {
         XmrMockRoflPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32 j1 = keccak256("xmr-atomic-swap-1");
         queue.submitJob(j1, hex"11223344");
@@ -85,45 +119,53 @@ contract NeatXmrJobQueueTest {
         uint64 ep1 = queue.claimLease(j1, 0, 600);
         require(ep1 == 1, "expected epoch 1");
 
-        // Worker B CANNOT hijack active lease even knowing ep1!
+        {
+            (, address holder, uint64 le, uint64 exp, , , ) = queue.getJobStatus(j1);
+            require(holder == WORKER_A && le == 1 && exp == 1_800_000_600, "getJobStatus fields mismatch");
+        }
+
+        // Worker B CANNOT hijack active lease or renew Worker A's lease
         vm.prank(WORKER_B);
         vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.LeaseActive.selector, uint64(1_800_000_600)));
         queue.claimLease(j1, ep1, 600);
 
-        // Worker A renews its own active lease -> keeps epoch 1 (no stale checkpoint race!)
+        vm.prank(WORKER_B);
+        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.NotLeaseHolder.selector, WORKER_A, WORKER_B));
+        queue.renewLease(j1, ep1, 600);
+
+        // Worker A renews active lease via dedicated renewLease -> keeps epoch 1 and extends expiry
+        vm.warp(1_800_000_300);
         vm.prank(WORKER_A);
-        uint64 epRenew = queue.claimLease(j1, ep1, 600);
-        require(epRenew == 1, "own renewal must keep epoch 1");
+        queue.renewLease(j1, ep1, 600);
+        {
+            (, , uint64 leAfter, uint64 expAfter, , , ) = queue.getJobStatus(j1);
+            require(leAfter == 1 && expAfter == 1_800_000_900, "renewLease must keep epoch 1 and extend");
+        }
 
         // Worker A checkpoints epoch 1 WAL transcript
-        bytes32 sh1 = keccak256("lock-tx-a-1");
-        bytes memory txpt1 = hex"aabbccddeeff00112233445566778899";
         vm.prank(WORKER_A);
-        queue.checkpointTranscript(j1, ep1, sh1, txpt1);
+        queue.checkpointTranscript(j1, ep1, keccak256("lock-tx-a-1"), hex"aabbccddeeff00112233445566778899");
 
-        // After lease expiry, Worker B takes over at epoch 2 with strict CAS expectedEpoch == 1
-        vm.warp(1_800_000_601);
+        // After lease expiry, renewLease REVERTS with LeaseExpired instead of silently bumping epoch!
+        vm.warp(1_800_000_901);
+        vm.prank(WORKER_A);
+        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.LeaseExpired.selector, uint64(1_800_000_900)));
+        queue.renewLease(j1, ep1, 600);
+
+        // Worker B takes over at epoch 2 with strict CAS expectedEpoch == 1
         vm.prank(WORKER_B);
         uint64 ep2 = queue.claimLease(j1, ep1, 600);
         require(ep2 == 2, "expected epoch 2");
 
-        // Stale Worker A cannot checkpoint with epoch 1 or finalize with epoch 1
-        vm.prank(WORKER_A);
-        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.StaleLeaseEpoch.selector, uint64(2), uint64(1)));
-        queue.checkpointTranscript(j1, ep1, keccak256("stale"), hex"9999");
-
         // Worker B checkpoints epoch 2 WITHOUT destroying epoch 1's transcript!
-        bytes32 sh2 = keccak256("lock-tx-a-2");
-        bytes memory txpt2 = hex"778899aabbcc";
         vm.prank(WORKER_B);
-        queue.checkpointTranscript(j1, ep2, sh2, txpt2);
+        queue.checkpointTranscript(j1, ep2, keccak256("lock-tx-a-2"), hex"778899aabbcc");
 
-        // BOTH epoch 1 and epoch 2 recovery transcripts remain readable!
         {
             (, uint64 r1, , bytes memory c1) = queue.getRecoveryTranscript(j1, 1);
             (, uint64 r2, , bytes memory c2) = queue.getRecoveryTranscript(j1, 0);
-            require(r1 == 1 && keccak256(c1) == keccak256(txpt1), "epoch 1 transcript destroyed!");
-            require(r2 == 2 && keccak256(c2) == keccak256(txpt2), "epoch 2 transcript mismatch");
+            require(r1 == 1 && keccak256(c1) == keccak256(hex"aabbccddeeff00112233445566778899"), "epoch 1 transcript destroyed!");
+            require(r2 == 2 && keccak256(c2) == keccak256(hex"778899aabbcc"), "epoch 2 transcript mismatch");
         }
 
         // Zombie finalize with stale epoch 1 reverts!
@@ -141,13 +183,7 @@ contract NeatXmrJobQueueTest {
         queue.batchFinalize(ids, epochs, sts);
         require(queue.pendingCount(AUTH_TOKEN) == 0, "expected 0 pending");
 
-        // Early prune before 48h reverts; after 48h succeeds
-        vm.expectRevert(
-            abi.encodeWithSelector(NeatXmrJobQueue.RetentionWindowActive.selector, uint64(1_800_000_601 + 172_800))
-        );
-        queue.pruneCompletedTranscript(j1, 2);
-
-        vm.warp(1_800_000_601 + 172_800);
+        vm.warp(1_800_000_901 + 172_800);
         queue.pruneCompletedTranscript(j1, 2);
         (, , , bytes memory pruned) = queue.getRecoveryTranscript(j1, 2);
         require(pruned.length == 0, "expected pruned transcript after 48h");

@@ -92,6 +92,15 @@ impl JobSolIngressKey {
         Self::derive_with_domain(b"neat-xmr-sol-egress-v33", enclave_sol_seed, job_id)
     }
 
+    /// Deterministically derive an independent per-job NEAR Intents Leg 1 refund Solana keypair
+    /// (`neat-xmr-sol-leg1-refund-v34`) so every job has an unlinkable refund address (fixes H-1/H8).
+    pub fn derive_leg1_refund(
+        enclave_sol_seed: &[u8; 32],
+        job_id: &[u8; 32],
+    ) -> Result<Self, &'static str> {
+        Self::derive_with_domain(b"neat-xmr-sol-leg1-refund-v34", enclave_sol_seed, job_id)
+    }
+
     fn derive_with_domain(
         salt: &[u8],
         enclave_sol_seed: &[u8; 32],

@@ -1,6 +1,7 @@
-//! ABI encoders/decoders for silent `contracts/sapphire/NeatXmrJobQueue.sol`
-//! (zero emitted events, auth-gated reads, monotonic `leaseEpoch` fencing, pre-`Lock Tx A` WAL
-//! recovery transcript checkpointing, and coarse 15-min UTC epoch `batchFinalize`).
+//! ABI encoders/decoders for silent `contracts/sapphire/NeatXmrJobQueue.sol` (`v3.4`):
+//! zero emitted events, auth-gated paginated header reads (`getPendingJobHeaders` + `getJobPayload`),
+//! unfunded 2h TTL expiry (`expireUnfundedJob`), dedicated `renewLease`, attested `currentTimestamp()`,
+//! monotonic `leaseEpoch` fencing, pre-`Lock Tx A` WAL checkpointing, and 15-min UTC `batchFinalize`.
 
 use crate::pq_crypto::keccak256;
 
@@ -11,8 +12,21 @@ pub const XMR_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
 
 pub const XMR_FINALIZE_EPOCH_SECS: u64 = 900; // 15-min UTC boundary
 pub const XMR_BATCH_FINALIZE_MAX_ITEMS: usize = 8;
+pub const XMR_UNFUNDED_TTL_SECS: u64 = 7_200; // 2h unfunded job expiry
 
-/// Decoded row from `NeatXmrJobQueue.getPendingJobs(bytes32,uint256,uint256)`.
+/// Lightweight header row from `NeatXmrJobQueue.getPendingJobHeaders(authToken, offset, limit)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSapphireXmrJobHeader {
+    pub job_id: [u8; 32],
+    pub lease_holder: [u8; 20],
+    pub lease_epoch: u64,
+    pub lease_expires_at: u64,
+    pub created_at: u64,
+    pub latest_transcript_epoch: u64,
+    pub latest_transcript_state_hash: [u8; 32],
+}
+
+/// Decoded full row from legacy `getPendingJobs` or paired header + `getJobPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSapphireXmrJob {
     pub job_id: [u8; 32],
@@ -23,11 +37,14 @@ pub struct PendingSapphireXmrJob {
     pub encrypted_payload: Vec<u8>,
 }
 
-/// Decoded tuple from `NeatXmrJobQueue.getJobStatus(bytes32)`.
+/// Decoded 7-field tuple from `NeatXmrJobQueue.getJobStatus(bytes32)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SapphireJobStatusInfo {
     pub status: u8,
+    pub lease_holder: [u8; 20],
     pub lease_epoch: u64,
+    pub lease_expires_at: u64,
+    pub created_at: u64,
     pub latest_transcript_epoch: u64,
     pub latest_state_hash: [u8; 32],
 }
@@ -77,8 +94,28 @@ pub fn encode_is_read_auth_initialized() -> Vec<u8> {
     keccak256(b"isReadAuthInitialized()")[..4].to_vec()
 }
 
+pub fn encode_verify_read_auth(auth_token: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"verifyReadAuth(bytes32)")[..4];
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(auth_token);
+    out
+}
+
+pub fn encode_current_timestamp() -> Vec<u8> {
+    keccak256(b"currentTimestamp()")[..4].to_vec()
+}
+
 pub fn encode_pq_pubkey_commitment() -> Vec<u8> {
     keccak256(b"pqPubkeyCommitment()")[..4].to_vec()
+}
+
+pub fn encode_pending_count(auth_token: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"pendingCount(bytes32)")[..4];
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(auth_token);
+    out
 }
 
 pub fn encode_submit_job(job_id: &[u8; 32], encrypted_payload: &[u8]) -> Vec<u8> {
@@ -94,12 +131,30 @@ pub fn encode_submit_job(job_id: &[u8; 32], encrypted_payload: &[u8]) -> Vec<u8>
     out
 }
 
+pub fn encode_expire_unfunded_job(job_id: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"expireUnfundedJob(bytes32)")[..4];
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(job_id);
+    out
+}
+
 pub fn encode_claim_lease(job_id: &[u8; 32], expected_epoch: u64, duration_secs: u64) -> Vec<u8> {
     let sel = &keccak256(b"claimLease(bytes32,uint64,uint64)")[..4];
     let mut out = Vec::with_capacity(4 + 96);
     out.extend_from_slice(sel);
     out.extend_from_slice(job_id);
     push_u256_u64(&mut out, expected_epoch);
+    push_u256_u64(&mut out, duration_secs);
+    out
+}
+
+pub fn encode_renew_lease(job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Vec<u8> {
+    let sel = &keccak256(b"renewLease(bytes32,uint64,uint64)")[..4];
+    let mut out = Vec::with_capacity(4 + 96);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(job_id);
+    push_u256_u64(&mut out, active_epoch);
     push_u256_u64(&mut out, duration_secs);
     out
 }
@@ -157,6 +212,25 @@ pub fn encode_get_job_status(job_id: &[u8; 32]) -> Vec<u8> {
     out
 }
 
+pub fn encode_get_pending_job_headers(auth_token: &[u8; 32], offset: u64, limit: u64) -> Vec<u8> {
+    let sel = &keccak256(b"getPendingJobHeaders(bytes32,uint256,uint256)")[..4];
+    let mut out = Vec::with_capacity(4 + 96);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(auth_token);
+    push_u256_u64(&mut out, offset);
+    push_u256_u64(&mut out, limit);
+    out
+}
+
+pub fn encode_get_job_payload(auth_token: &[u8; 32], job_id: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"getJobPayload(bytes32,bytes32)")[..4];
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(auth_token);
+    out.extend_from_slice(job_id);
+    out
+}
+
 pub fn encode_get_pending_jobs(auth_token: &[u8; 32], offset: u64, limit: u64) -> Vec<u8> {
     let sel = &keccak256(b"getPendingJobs(bytes32,uint256,uint256)")[..4];
     let mut out = Vec::with_capacity(4 + 96);
@@ -183,6 +257,13 @@ pub fn decode_bool_return(raw: &[u8]) -> Result<bool, &'static str> {
     Ok(read_u256_u64(raw, 0)? != 0)
 }
 
+pub fn decode_u64_return(raw: &[u8]) -> Result<u64, &'static str> {
+    if raw.len() < 32 {
+        return Err("abi_u64_short");
+    }
+    read_u256_u64(raw, 0)
+}
+
 pub fn decode_bytes32_return(raw: &[u8]) -> Result<[u8; 32], &'static str> {
     if raw.len() < 32 {
         return Err("abi_bytes32_short");
@@ -192,25 +273,93 @@ pub fn decode_bytes32_return(raw: &[u8]) -> Result<[u8; 32], &'static str> {
     Ok(out)
 }
 
+pub fn decode_bytes_return(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if raw.len() < 64 {
+        return Err("abi_bytes_short");
+    }
+    let off = read_u256_usize(raw, 0)?;
+    let len = read_u256_usize(raw, off)?;
+    if len > 16_384 {
+        return Err("abi_bytes_too_large");
+    }
+    let start = off.checked_add(32).ok_or("abi_offset_overflow")?;
+    let end = start.checked_add(len).ok_or("abi_offset_overflow")?;
+    if end > raw.len() {
+        return Err("abi_bytes_oob");
+    }
+    Ok(raw[start..end].to_vec())
+}
+
 pub fn decode_get_job_status(raw: &[u8]) -> Result<SapphireJobStatusInfo, &'static str> {
-    if raw.len() < 128 {
+    if raw.len() < 224 {
         return Err("abi_job_status_short");
     }
     let status_u64 = read_u256_u64(raw, 0)?;
     let status = u8::try_from(status_u64).map_err(|_| "abi_status_overflow")?;
-    let lease_epoch = read_u256_u64(raw, 32)?;
-    let latest_transcript_epoch = read_u256_u64(raw, 64)?;
+    let mut lease_holder = [0u8; 20];
+    lease_holder.copy_from_slice(&raw[32 + 12..64]);
+    let lease_epoch = read_u256_u64(raw, 64)?;
+    let lease_expires_at = read_u256_u64(raw, 96)?;
+    let created_at = read_u256_u64(raw, 128)?;
+    let latest_transcript_epoch = read_u256_u64(raw, 160)?;
     let mut latest_state_hash = [0u8; 32];
-    latest_state_hash.copy_from_slice(&raw[96..128]);
+    latest_state_hash.copy_from_slice(&raw[192..224]);
     Ok(SapphireJobStatusInfo {
         status,
+        lease_holder,
         lease_epoch,
+        lease_expires_at,
+        created_at,
         latest_transcript_epoch,
         latest_state_hash,
     })
 }
 
-/// Decode `PendingXmrJob[]` returned by `NeatXmrJobQueue.getPendingJobs(authToken, offset, limit)`.
+/// Decode `PendingXmrJobHeader[]` (static 7-word structs = 224 bytes each, no inner offset indirection!).
+pub fn decode_get_pending_job_headers(
+    raw: &[u8],
+) -> Result<Vec<PendingSapphireXmrJobHeader>, &'static str> {
+    if raw.len() < 64 {
+        return Err("abi_pending_headers_short");
+    }
+    let array_off = read_u256_usize(raw, 0)?;
+    let count = read_u256_usize(raw, array_off)?;
+    if count > 256 {
+        return Err("abi_pending_headers_too_many");
+    }
+    let elems_base = array_off.checked_add(32).ok_or("abi_offset_overflow")?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let st = elems_base
+            .checked_add(i.checked_mul(224).ok_or("abi_offset_overflow")?)
+            .ok_or("abi_offset_overflow")?;
+        if st.checked_add(224).is_none_or(|end| end > raw.len()) {
+            return Err("abi_header_oob");
+        }
+        let mut job_id = [0u8; 32];
+        job_id.copy_from_slice(&raw[st..st + 32]);
+        let mut lease_holder = [0u8; 20];
+        lease_holder.copy_from_slice(&raw[st + 32 + 12..st + 64]);
+        let lease_epoch = read_u256_u64(raw, st + 64)?;
+        let lease_expires_at = read_u256_u64(raw, st + 96)?;
+        let created_at = read_u256_u64(raw, st + 128)?;
+        let latest_transcript_epoch = read_u256_u64(raw, st + 160)?;
+        let mut latest_transcript_state_hash = [0u8; 32];
+        latest_transcript_state_hash.copy_from_slice(&raw[st + 192..st + 224]);
+        out.push(PendingSapphireXmrJobHeader {
+            job_id,
+            lease_holder,
+            lease_epoch,
+            lease_expires_at,
+            created_at,
+            latest_transcript_epoch,
+            latest_transcript_state_hash,
+        });
+    }
+    Ok(out)
+}
+
+/// Decode legacy `PendingXmrJob[]` returned by `getPendingJobs`.
 pub fn decode_get_pending_jobs(raw: &[u8]) -> Result<Vec<PendingSapphireXmrJob>, &'static str> {
     if raw.len() < 64 {
         return Err("abi_pending_jobs_short");
@@ -230,13 +379,6 @@ pub fn decode_get_pending_jobs(raw: &[u8]) -> Result<Vec<PendingSapphireXmrJob>,
         let st = elems_base
             .checked_add(rel_struct_off)
             .ok_or("abi_offset_overflow")?;
-        // PendingXmrJob tuple has 6 head words (192 bytes):
-        // 0: bytes32 jobId
-        // 1: address leaseHolder
-        // 2: uint64 leaseEpoch
-        // 3: uint64 leaseExpiresAt
-        // 4: bytes32 latestTranscriptStateHash
-        // 5: offset to bytes encryptedPayload (relative to struct start `st`)
         if st.checked_add(192).is_none_or(|end| end > raw.len()) {
             return Err("abi_struct_oob");
         }

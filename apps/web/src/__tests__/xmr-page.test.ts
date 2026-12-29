@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { generateHybridPqKeypair, openHybridPqBytes } from "../v2/pq-seal";
 import {
   computePqPubkeyCommitment,
@@ -66,11 +67,15 @@ describe("dedicated Monero page", () => {
     expect(missing).toEqual([]);
   });
 
-  it("verifies Sapphire PQ enclave commitment, rejects MITM mismatch, and seals live XMR swap job", async () => {
+  it("verifies Sapphire PQ+Ed25519 enclave commitment, rejects MITM mismatch & forged deposit address, and seals live XMR swap job", async () => {
     const enclaveKp = generateHybridPqKeypair();
+    const attestSk = new Uint8Array(32).fill(0x5a);
+    const attestPk = ed25519.getPublicKey(attestSk);
     const xHex = `0x${Buffer.from(enclaveKp.publicKey.x25519PublicKey).toString("hex")}`;
     const mlHex = `0x${Buffer.from(enclaveKp.publicKey.mlKem768PublicKey).toString("hex")}`;
-    const commitment = computePqPubkeyCommitment(enclaveKp.publicKey);
+    const attestHex = `0x${Buffer.from(attestPk).toString("hex")}`;
+    const commitment = computePqPubkeyCommitment(enclaveKp.publicKey, attestPk);
+    const pendingWord = `0x${"0".repeat(63)}1${"0".repeat(64 * 6)}`;
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -78,13 +83,14 @@ describe("dedicated Monero page", () => {
         return new Response(
           JSON.stringify({
             status: "ok",
-            version: "v3.3",
+            version: "v3.5",
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: 8,
             neat_x25519_pubkey: xHex,
             neat_mlkem768_pubkey: mlHex,
+            neat_attest_ed25519_pubkey: attestHex,
             pq_pubkey_commitment: commitment,
-            sapphire_job_queue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+            sapphire_job_queue: "0x0844Be0C6B3535AeE1Dd11ff2380058D53Cdc4C4",
             basicswap_ready: true,
             supported_modes: ["sol_to_xmr"],
             quantum_shield_enabled: false,
@@ -93,8 +99,12 @@ describe("dedicated Monero page", () => {
           { status: 200 },
         );
       }
-      if (url.includes("sapphire")) {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: commitment }), { status: 200 });
+      if (url.includes("sapphire") || url.includes("1rpc")) {
+        const rpcBody = JSON.parse(String(init?.body || "{}")) as { params?: [{ data?: string }] };
+        const data = rpcBody.params?.[0]?.data || "";
+        // pqPubkeyCommitment() selector 0xf7c3367b vs getJobStatus(bytes32)
+        const result = data.startsWith("0xf7c3367b") ? commitment : pendingWord;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
       }
       if (url.endsWith("/v1/xmr/jobs")) {
         const body = JSON.parse(String(init?.body)) as { job_id: string; encrypted_payload_hex: string };
@@ -104,11 +114,19 @@ describe("dedicated Monero page", () => {
         const parsed = JSON.parse(new TextDecoder().decode(pt)) as { mode: string; preferred_bridge_coin: string };
         expect(parsed.mode).toBe("sol_to_xmr");
         expect(parsed.preferred_bridge_coin).toBe("LTC");
+        const ingressAddr = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+        const msg = Buffer.concat([
+          Buffer.from("neat-xmr-ingress-v3:", "utf8"),
+          jobIdBytes,
+          Buffer.from(ingressAddr, "utf8"),
+        ]);
+        const sig = ed25519.sign(msg, attestSk);
         return new Response(
           JSON.stringify({
             status: "queued",
             job_id: body.job_id,
-            job_sol_ingress_addr: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            job_sol_ingress_addr: ingressAddr,
+            ingress_attestation_sig_hex: `0x${Buffer.from(sig).toString("hex")}`,
             sapphire_persisted: true,
           }),
           { status: 201 },
@@ -120,7 +138,7 @@ describe("dedicated Monero page", () => {
     const health = await fetchAndVerifyXmrEnclaveHealth({
       relayUrl: "https://xmr-enclave.test",
       sapphireRpcUrl: "https://sapphire.oasis.io",
-      sapphireXmrJobQueue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+      sapphireXmrJobQueue: "0x0844Be0C6B3535AeE1Dd11ff2380058D53Cdc4C4",
       fetchImpl: mockFetch,
     });
     expect(health.onChainCommitmentVerified).toBe(true);
@@ -130,10 +148,10 @@ describe("dedicated Monero page", () => {
       fetchAndVerifyXmrEnclaveHealth({
         relayUrl: "https://xmr-enclave.test",
         sapphireRpcUrl: "https://sapphire.oasis.io",
-        sapphireXmrJobQueue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+        sapphireXmrJobQueue: "0x0844Be0C6B3535AeE1Dd11ff2380058D53Cdc4C4",
         fetchImpl: async (input) => {
           const url = String(input);
-          if (url.includes("sapphire")) {
+          if (url.includes("sapphire") || url.includes("1rpc")) {
             return new Response(
               JSON.stringify({ jsonrpc: "2.0", id: 1, result: `0x${"ab".repeat(32)}` }),
               { status: 200 },
@@ -158,5 +176,24 @@ describe("dedicated Monero page", () => {
     expect(submitted.sapphirePersisted).toBe(true);
     expect(submitted.jobSolIngressAddr).toBe("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
     expect(submitted.recovery.version).toBe("neat-xmr-recovery-v3.3");
+
+    // MITM deposit-address substitution MUST be caught by Ed25519 attestation verification!
+    await expect(
+      submitSealedXmrSwapJob({
+        health,
+        mode: "sol_to_xmr",
+        preferredBridgeCoin: "LTC",
+        destXmrAddress: "4" + "1".repeat(94),
+        fetchImpl: async (input, init) => {
+          const resp = await mockFetch(input, init);
+          if (String(input).endsWith("/v1/xmr/jobs")) {
+            const j = (await resp.json()) as Record<string, unknown>;
+            j.job_sol_ingress_addr = "AttackerWallet111111111111111111111111111111";
+            return new Response(JSON.stringify(j), { status: 201 });
+          }
+          return resp;
+        },
+      }),
+    ).rejects.toThrow(/SECURITY ALERT/);
   });
 });

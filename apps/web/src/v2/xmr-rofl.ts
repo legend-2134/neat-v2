@@ -7,6 +7,7 @@
 // - Polls opaque job status (`GET /v1/xmr/jobs/:job_id`) and supports self-custodial WAL transcript
 //   recovery directly from Sapphire (`NeatXmrJobQueue.getRecoveryTranscript`).
 
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { keccak256, toUtf8Bytes } from "ethers";
 import {
@@ -24,10 +25,13 @@ export const XMR_JOB_FIXED_PAD_BODY_BYTES = 4096;
 
 /** `keccak256("pqPubkeyCommitment()")[..4]` on `NeatXmrJobQueue.sol`. */
 const SEL_PQ_PUBKEY_COMMITMENT = keccak256(toUtf8Bytes("pqPubkeyCommitment()")).slice(0, 10);
+/** `keccak256("getJobStatus(bytes32)")[..4]` on `NeatXmrJobQueue.sol`. */
+const SEL_GET_JOB_STATUS = keccak256(toUtf8Bytes("getJobStatus(bytes32)")).slice(0, 10);
 /** `keccak256("getRecoveryTranscript(bytes32,uint64)")[..4]` on `NeatXmrJobQueue.sol`. */
 const SEL_GET_RECOVERY_TRANSCRIPT = keccak256(
   toUtf8Bytes("getRecoveryTranscript(bytes32,uint64)"),
 ).slice(0, 10);
+const INGRESS_ATTEST_PREFIX = toUtf8Bytes("neat-xmr-ingress-v3:");
 
 export interface XmrEnclaveHealth {
   relayUrl: string;
@@ -36,8 +40,10 @@ export interface XmrEnclaveHealth {
   powDifficultyBits: number;
   x25519PubkeyHex: string;
   mlKem768PubkeyHex: string;
+  attestEd25519PubkeyHex: string;
   pqPubkeyCommitmentHex: string;
   sapphireJobQueue: string | null;
+  sapphireRpcUrl: string;
   basicswapReady: boolean;
   supportedModes: string[];
   quantumShieldEnabled: boolean;
@@ -93,11 +99,41 @@ function bytesToHex(bytes: Uint8Array): string {
   return `0x${s}`;
 }
 
-export function computePqPubkeyCommitment(pub: HybridPqPublicKey): string {
-  const combined = new Uint8Array(32 + MLKEM768_PUBLIC_KEY_BYTES);
+export function computePqPubkeyCommitment(
+  pub: HybridPqPublicKey,
+  attestEd25519PublicKey?: Uint8Array,
+): string {
+  const extra = attestEd25519PublicKey ? attestEd25519PublicKey.length : 0;
+  const combined = new Uint8Array(32 + MLKEM768_PUBLIC_KEY_BYTES + extra);
   combined.set(pub.x25519PublicKey, 0);
   combined.set(pub.mlKem768PublicKey, 32);
+  if (attestEd25519PublicKey) {
+    combined.set(attestEd25519PublicKey, 32 + MLKEM768_PUBLIC_KEY_BYTES);
+  }
   return keccak256(combined).toLowerCase();
+}
+
+export function verifyEnclaveIngressAttestation(params: {
+  attestEd25519PubkeyHex: string;
+  jobIdBytes: Uint8Array;
+  jobSolIngressAddr: string;
+  signatureHex: string;
+}): boolean {
+  try {
+    const pk = hexToBytes(params.attestEd25519PubkeyHex);
+    const sig = hexToBytes(params.signatureHex);
+    if (pk.length !== 32 || sig.length !== 64 || params.jobIdBytes.length !== 32) {
+      return false;
+    }
+    const addrBytes = toUtf8Bytes(params.jobSolIngressAddr);
+    const msg = new Uint8Array(INGRESS_ATTEST_PREFIX.length + 32 + addrBytes.length);
+    msg.set(INGRESS_ATTEST_PREFIX, 0);
+    msg.set(params.jobIdBytes, INGRESS_ATTEST_PREFIX.length);
+    msg.set(addrBytes, INGRESS_ATTEST_PREFIX.length + 32);
+    return ed25519.verify(sig, msg, pk);
+  } catch {
+    return false;
+  }
 }
 
 function leadingZeroBits(digest: Uint8Array): number {
@@ -125,35 +161,34 @@ export async function solveXmrHashcashPow(
   sealedPayload: Uint8Array,
   difficultyBits: number,
 ): Promise<string> {
-  if (difficultyBits <= 0) return "0";
+  if (!Number.isInteger(difficultyBits) || difficultyBits < 0 || difficultyBits > 26) {
+    throw new Error(`Unsafe XMR PoW difficulty: ${difficultyBits}`);
+  }
+  if (difficultyBits === 0) return "0";
   if (typeof Worker !== "undefined") {
-    try {
-      return await new Promise<string>((resolve, reject) => {
-        const w = new Worker(new URL("./pow.worker.ts", import.meta.url), { type: "module" });
-        const timer = setTimeout(() => {
-          w.terminate();
-          reject(new Error("XMR PoW worker timed out"));
-        }, 30_000);
-        w.onmessage = (ev: MessageEvent<{ nonce: string }>) => {
-          clearTimeout(timer);
-          w.terminate();
-          resolve(ev.data.nonce);
-        };
-        w.onerror = (err) => {
-          clearTimeout(timer);
-          w.terminate();
-          reject(new Error(err.message || "XMR PoW worker failed"));
-        };
-        w.postMessage({
-          kind: "xmr",
-          jobIdBytes,
-          encryptedPayload: sealedPayload,
-          difficultyBits,
-        });
+    return await new Promise<string>((resolve, reject) => {
+      const w = new Worker(new URL("./pow.worker.ts", import.meta.url), { type: "module" });
+      const timer = setTimeout(() => {
+        w.terminate();
+        reject(new Error("XMR PoW worker timed out"));
+      }, 30_000);
+      w.onmessage = (ev: MessageEvent<{ nonce: string }>) => {
+        clearTimeout(timer);
+        w.terminate();
+        resolve(ev.data.nonce);
+      };
+      w.onerror = (err) => {
+        clearTimeout(timer);
+        w.terminate();
+        reject(new Error(err.message || "XMR PoW worker failed"));
+      };
+      w.postMessage({
+        kind: "xmr",
+        jobIdBytes,
+        encryptedPayload: sealedPayload,
+        difficultyBits,
       });
-    } catch {
-      // Fallback below if worker is blocked
-    }
+    });
   }
 
   const payloadHash = sha256(sealedPayload);
@@ -200,6 +235,7 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
     pow_difficulty_bits?: number;
     neat_x25519_pubkey?: string;
     neat_mlkem768_pubkey?: string;
+    neat_attest_ed25519_pubkey?: string;
     pq_pubkey_commitment?: string;
     sapphire_job_queue?: string | null;
     basicswap_ready?: boolean;
@@ -207,19 +243,28 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
     quantum_shield_enabled?: boolean;
     fee_bps_total?: number;
   };
-  if (j.status !== "ok" || !j.neat_x25519_pubkey || !j.neat_mlkem768_pubkey) {
+  if (
+    j.status !== "ok" ||
+    !j.neat_x25519_pubkey ||
+    !j.neat_mlkem768_pubkey ||
+    !j.neat_attest_ed25519_pubkey
+  ) {
     throw new Error("XMR enclave returned malformed health payload");
   }
 
   const xPub = hexToBytes(j.neat_x25519_pubkey);
   const mlPub = hexToBytes(j.neat_mlkem768_pubkey);
-  if (xPub.length !== 32 || mlPub.length !== MLKEM768_PUBLIC_KEY_BYTES) {
-    throw new Error("XMR enclave PQ public key length mismatch");
+  const attestPub = hexToBytes(j.neat_attest_ed25519_pubkey);
+  if (xPub.length !== 32 || mlPub.length !== MLKEM768_PUBLIC_KEY_BYTES || attestPub.length !== 32) {
+    throw new Error("XMR enclave PQ/attestation public key length mismatch");
   }
-  const derivedCommitment = computePqPubkeyCommitment({
-    x25519PublicKey: xPub,
-    mlKem768PublicKey: mlPub,
-  });
+  const derivedCommitment = computePqPubkeyCommitment(
+    {
+      x25519PublicKey: xPub,
+      mlKem768PublicKey: mlPub,
+    },
+    attestPub,
+  );
   if (
     j.pq_pubkey_commitment &&
     j.pq_pubkey_commitment.toLowerCase() !== derivedCommitment
@@ -227,48 +272,78 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
     throw new Error("XMR enclave PQ commitment self-check mismatch");
   }
 
+  if (typeof j.pow_difficulty_bits === "number" && (j.pow_difficulty_bits < 0 || j.pow_difficulty_bits > 26)) {
+    throw new Error("XMR enclave advertised unsafe PoW difficulty");
+  }
+  if (
+    params.sapphireXmrJobQueue &&
+    j.sapphire_job_queue &&
+    j.sapphire_job_queue.toLowerCase() !== params.sapphireXmrJobQueue.toLowerCase()
+  ) {
+    throw new Error("SECURITY ALERT: XMR enclave sapphire_job_queue mismatch");
+  }
+
   // Verify commitment directly against Oasis Sapphire NeatXmrJobQueue.pqPubkeyCommitment()
   let onChainCommitmentVerified = false;
-  if (params.sapphireXmrJobQueue && /^0x[0-9a-fA-F]{40}$/.test(params.sapphireXmrJobQueue)) {
-    const rpcRes = await fetcher(params.sapphireRpcUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "eth_call",
-        params: [
-          { to: params.sapphireXmrJobQueue, data: SEL_PQ_PUBKEY_COMMITMENT },
-          "latest",
-        ],
-      }),
-      cache: "no-store",
-      credentials: "omit",
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!rpcRes.ok) {
+  if (!params.sapphireXmrJobQueue || !/^0x[0-9a-fA-F]{40}$/.test(params.sapphireXmrJobQueue)) {
+    throw new Error("Missing pinned Oasis Sapphire NeatXmrJobQueue contract address");
+  }
+  {
+    const rpcUrls = Array.from(
+      new Set([params.sapphireRpcUrl, "https://sapphire.oasis.io", "https://1rpc.io/oasis/sapphire"].filter(Boolean)),
+    );
+    let verifiedCount = 0;
+    for (const rpcUrl of rpcUrls) {
+      try {
+        const rpcRes = await fetcher(rpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_call",
+            params: [
+              { to: params.sapphireXmrJobQueue, data: SEL_PQ_PUBKEY_COMMITMENT },
+              "latest",
+            ],
+          }),
+          cache: "no-store",
+          credentials: "omit",
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!rpcRes.ok) continue;
+        const rpcJson = (await rpcRes.json()) as { result?: string };
+        const onChain = (rpcJson.result || "").toLowerCase();
+        if (!/^0x[0-9a-f]{64}$/.test(onChain) || onChain === `0x${"0".repeat(64)}`) {
+          throw new Error("Sapphire NeatXmrJobQueue PQ commitment is not yet initialized");
+        }
+        if (onChain !== derivedCommitment) {
+          throw new Error("SECURITY ALERT: Enclave PQ public key does not match Oasis Sapphire on-chain commitment!");
+        }
+        verifiedCount += 1;
+        if (verifiedCount >= 2) break;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("SECURITY ALERT")) throw err;
+        if (err instanceof Error && err.message.includes("not yet initialized")) throw err;
+      }
+    }
+    if (verifiedCount < 1) {
       throw new Error("Unable to verify PQ enclave key against Oasis Sapphire");
-    }
-    const rpcJson = (await rpcRes.json()) as { result?: string };
-    const onChain = (rpcJson.result || "").toLowerCase();
-    if (!/^0x[0-9a-f]{64}$/.test(onChain) || onChain === `0x${"0".repeat(64)}`) {
-      throw new Error("Sapphire NeatXmrJobQueue PQ commitment is not yet initialized");
-    }
-    if (onChain !== derivedCommitment) {
-      throw new Error("SECURITY ALERT: Enclave PQ public key does not match Oasis Sapphire on-chain commitment!");
     }
     onChainCommitmentVerified = true;
   }
 
   return {
     relayUrl: base,
-    version: j.version || "v3.3",
+    version: j.version || "v3.5",
     pqKem: j.pq_kem || "ML-KEM-768+X25519+AES-256-GCM",
     powDifficultyBits: typeof j.pow_difficulty_bits === "number" ? j.pow_difficulty_bits : 20,
     x25519PubkeyHex: j.neat_x25519_pubkey,
     mlKem768PubkeyHex: j.neat_mlkem768_pubkey,
+    attestEd25519PubkeyHex: j.neat_attest_ed25519_pubkey,
     pqPubkeyCommitmentHex: derivedCommitment,
-    sapphireJobQueue: j.sapphire_job_queue ?? params.sapphireXmrJobQueue,
+    sapphireJobQueue: params.sapphireXmrJobQueue,
+    sapphireRpcUrl: params.sapphireRpcUrl,
     basicswapReady: Boolean(j.basicswap_ready),
     supportedModes: Array.isArray(j.supported_modes) ? j.supported_modes : ["sol_to_xmr"],
     quantumShieldEnabled: Boolean(j.quantum_shield_enabled),
@@ -293,6 +368,9 @@ export async function submitSealedXmrSwapJob(params: {
   const fetcher = params.fetchImpl ?? fetch;
   if (!params.health.onChainCommitmentVerified) {
     throw new Error("Refusing to seal job before Sapphire on-chain PQ key verification");
+  }
+  if (!params.health.basicswapReady) {
+    throw new Error("Monero atomic-swap engine is syncing or offline — please wait before starting a swap");
   }
   if (!params.health.supportedModes.includes(params.mode)) {
     throw new Error(`Mode ${params.mode} is not yet enabled on the enclave`);
@@ -364,11 +442,72 @@ export async function submitSealedXmrSwapJob(params: {
     status?: string;
     job_id?: string;
     job_sol_ingress_addr?: string;
+    ingress_attestation_sig_hex?: string;
     sapphire_persisted?: boolean;
     error?: string;
   };
   if (!res.ok || !body.job_sol_ingress_addr) {
     throw new Error(body.error ? `Enclave rejected job: ${body.error}` : `HTTP ${res.status}`);
+  }
+  if (!body.sapphire_persisted) {
+    throw new Error("Enclave did not confirm Oasis Sapphire job persistence");
+  }
+  // Cryptographically verify enclave Ed25519 signature over (job_id || job_sol_ingress_addr)
+  // using the Sapphire-committed attestation key (defeats HTTPS relay / MITM deposit swap — HIGH-1 / H9!)
+  if (
+    !body.ingress_attestation_sig_hex ||
+    !verifyEnclaveIngressAttestation({
+      attestEd25519PubkeyHex: params.health.attestEd25519PubkeyHex,
+      jobIdBytes,
+      jobSolIngressAddr: body.job_sol_ingress_addr,
+      signatureHex: body.ingress_attestation_sig_hex,
+    })
+  ) {
+    throw new Error("SECURITY ALERT: Enclave deposit address attestation signature invalid!");
+  }
+  // Independently verify the job exists on Oasis Sapphire (`getJobStatus(jobId) == PENDING (1)`)
+  if (params.health.sapphireJobQueue && params.health.sapphireRpcUrl) {
+    const idWord = jobIdHex.replace(/^0x/i, "").padStart(64, "0");
+    const statusCalldata = `${SEL_GET_JOB_STATUS}${idWord}`;
+    const rpcUrls = Array.from(
+      new Set(
+        [
+          params.health.sapphireRpcUrl,
+          "https://sapphire.oasis.io",
+          "https://1rpc.io/oasis/sapphire",
+        ].filter(Boolean),
+      ),
+    );
+    let confirmedPending = false;
+    for (const rpcUrl of rpcUrls) {
+      try {
+        const sRes = await fetcher(rpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "eth_call",
+            params: [{ to: params.health.sapphireJobQueue, data: statusCalldata }, "latest"],
+          }),
+          cache: "no-store",
+          credentials: "omit",
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!sRes.ok) continue;
+        const sJson = (await sRes.json()) as { result?: string };
+        const raw = (sJson.result || "").replace(/^0x/i, "");
+        if (raw.length >= 64 && Number(BigInt(`0x${raw.slice(0, 64)}`)) === 1) {
+          confirmedPending = true;
+          break;
+        }
+      } catch {
+        // try next Sapphire RPC
+      }
+    }
+    if (!confirmedPending) {
+      throw new Error("SECURITY ALERT: Job not confirmed PENDING on Oasis Sapphire");
+    }
   }
 
   return {
@@ -455,10 +594,17 @@ export async function fetchAndOpenXmrWalRecovery(params: {
   }
   const status = Number(BigInt(`0x${rawHex.slice(0, 64)}`));
   const resolvedEpoch = Number(BigInt(`0x${rawHex.slice(64, 128)}`));
+  const onChainStateHash = `0x${rawHex.slice(128, 192)}`.toLowerCase();
   const bytesOff = Number(BigInt(`0x${rawHex.slice(192, 256)}`)) * 2;
+  if (!Number.isSafeInteger(bytesOff) || bytesOff < 256 || bytesOff + 64 > rawHex.length) {
+    throw new Error("Malformed Sapphire recovery transcript ABI offset");
+  }
   const bytesLen = Number(BigInt(`0x${rawHex.slice(bytesOff, bytesOff + 64)}`));
   if (bytesLen === 0) {
     return { status, resolvedEpoch, transcript: null };
+  }
+  if (!Number.isSafeInteger(bytesLen) || bytesLen > 16_384 || bytesOff + 64 + bytesLen * 2 > rawHex.length) {
+    throw new Error("Truncated or oversized Sapphire recovery transcript payload");
   }
   const ctHex = rawHex.slice(bytesOff + 64, bytesOff + 64 + bytesLen * 2);
   const plain = openHybridPqBytes(
@@ -474,6 +620,10 @@ export async function fetchAndOpenXmrWalRecovery(params: {
     hexToBytes(ctHex),
     "wal",
   );
+  // Verify on-chain Sapphire `stateHash == keccak256(plain)` (fixes MEDIUM-5!)
+  if (keccak256(plain).toLowerCase() !== onChainStateHash) {
+    throw new Error("SECURITY ALERT: Decrypted Sapphire WAL transcript hash mismatch!");
+  }
   const transcript = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;
   return { status, resolvedEpoch, transcript };
 }
@@ -482,6 +632,8 @@ export function formatXmrStageLabel(stage: string): string {
   switch (stage) {
     case "awaiting_deposit":
       return "Awaiting SOL deposit";
+    case "processing":
+      return "Swap in progress (encrypted inside TDX)";
     case "leg1_bridging":
       return "0.30% split & Leg 1 bridging";
     case "wal_checkpointed":

@@ -4,7 +4,7 @@
 // Preserves all existing v1 Self-Hosted ZK, Native Monero, Swap, P2P OTC, and Vault panels
 // behind the rail selector while making Deposit-Address-First v2 the default consumer experience.
 
-import { hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { hexlify } from "ethers";
 import qrcode from "qrcode-generator";
 import { parseUnits, SOL_DECIMALS } from "../amounts";
 import { base58Encode } from "../base58";
@@ -1011,8 +1011,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const leg0Amount = params.legAmountsUsdc[0];
     const leg0Sched = params.legSchedule[0];
     const leg0WalletB = params.recipients[0];
-    const authNonceHex = keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex}`));
-    const intentSaltHex = keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex}`));
+    // Independent 32-byte CSPRNG auth nonce & EIP-712 salt sealed inside the encrypted payload
+    // (zero correlation with plaintext `job_id` even under an RPC/TLS-proxy logging adversary!)
+    const randAuth = new Uint8Array(32);
+    const randSalt = new Uint8Array(32);
+    crypto.getRandomValues(randAuth);
+    crypto.getRandomValues(randSalt);
+    const authNonceHex = hexlify(randAuth);
+    const intentSaltHex = hexlify(randSalt);
 
     const leg0RecoveryWallet = deriveSplitLegExitRecoveryWallet(
       params.keys.splitSeedHex,
@@ -2230,8 +2236,12 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (!btn || !cfg.xmrRoflRelayUrl) return;
 
     const amt = Number(amtInput?.value.trim() || "");
-    if (!Number.isFinite(amt) || amt < 0.05) {
-      if (statusEl) statusEl.textContent = "Enter at least 0.05 SOL to start a Native XMR atomic swap.";
+    if (!Number.isFinite(amt) || amt <= 0) {
+      if (statusEl) statusEl.textContent = "Enter a positive SOL amount.";
+      return;
+    }
+    if (!lastXmrQuote || lastXmrQuote.direction !== "sol_to_xmr") {
+      if (statusEl) statusEl.textContent = "No live auto-accepting BasicSwap offer matches this amount yet — adjust size to match live P2P depth.";
       return;
     }
 
@@ -2253,11 +2263,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         sapphireRpcUrl: cfg.sapphireRpcUrl,
         sapphireXmrJobQueue: cfg.sapphireXmrJobQueueAddress,
       });
+      if (!cachedXmrEnclaveHealth.basicswapReady) {
+        throw new Error("Monero atomic-swap engine is syncing on the enclave — live deposits are paused until BasicSwap reports ready.");
+      }
 
       btn.textContent = "Sealing PQ envelope & solving PoW…";
       if (statusEl) statusEl.textContent = "Encrypting XMR destination locally with ML-KEM-768 + X25519 (4096B pad)…";
 
-      const bridgeCoin = lastXmrQuote?.bridgeCoin ?? "LTC";
+      const bridgeCoin = lastXmrQuote.bridgeCoin;
       const submitted = await submitSealedXmrSwapJob({
         health: cachedXmrEnclaveHealth,
         mode: "sol_to_xmr",
@@ -2265,8 +2278,13 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         destXmrAddress: checkedDest.address,
         quantumShielded: false,
       });
+      if (!submitted.sapphirePersisted) {
+        throw new Error("Enclave did not confirm Sapphire persistence — refusing to show deposit address.");
+      }
 
       activeXmrJob = submitted;
+      // Auto-trigger recovery key download BEFORE revealing deposit address (prevents accidental loss on refresh)
+      downloadXmrRecoveryKey(submitted);
       if (inlineDest) inlineDest.value = "";
       const activeBox = $("xmr-active-swap");
       if (activeBox) activeBox.hidden = false;
@@ -2276,7 +2294,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (qrEl) renderSafeQrSvg(qrEl, submitted.jobSolIngressAddr);
       const promptEl = $("xmr-job-amount-prompt");
       if (promptEl) {
-        promptEl.textContent = `Send ${amt} SOL from any wallet or exchange to this one-time enclave deposit address (${bridgeCoin} → BasicSwap Native XMR):`;
+        promptEl.textContent = `Send ${amt} SOL from a self-custody Solana wallet (Phantom, Solflare, Backpack, hardware — NOT an exchange hot wallet) to this one-time enclave address (${bridgeCoin} → BasicSwap Native XMR):`;
       }
       const idEl = $("xmr-job-id-val");
       if (idEl) idEl.textContent = `${submitted.jobId.slice(0, 14)}…${submitted.jobId.slice(-8)}`;

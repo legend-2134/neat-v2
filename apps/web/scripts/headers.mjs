@@ -47,6 +47,7 @@ const defaultZkRail = [
   "https://ethereum-rpc.publicnode.com",
   "https://eth.drpc.org",
   "https://sapphire.oasis.io",
+  "https://1rpc.io",
   "https://testnet.sapphire.oasis.io",
   "https://nexus.oasis.io",
   "https://testnet.nexus.oasis.io",

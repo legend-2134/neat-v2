@@ -91,7 +91,7 @@ contract NeatJobQueue {
         _pendingIndexPlusOne[jobId] = _pendingIds.length;
     }
 
-    /// @notice Internal swap-and-pop finalization helper (zero emitted events).
+    /// @notice Internal constant-branch swap-and-pop finalization helper (zero emitted events).
     function _finalizePendingJob(bytes32 jobId, uint8 finalStatus) internal {
         JobRecord storage rec = _jobs[jobId];
         rec.status = finalStatus;
@@ -101,11 +101,9 @@ contract NeatJobQueue {
         if (idxPlusOne != 0) {
             uint256 idx = idxPlusOne - 1;
             uint256 lastIdx = _pendingIds.length - 1;
-            if (idx != lastIdx) {
-                bytes32 lastId = _pendingIds[lastIdx];
-                _pendingIds[idx] = lastId;
-                _pendingIndexPlusOne[lastId] = idx + 1;
-            }
+            bytes32 lastId = _pendingIds[lastIdx];
+            _pendingIds[idx] = lastId;
+            _pendingIndexPlusOne[lastId] = idx + 1;
             _pendingIds.pop();
             delete _pendingIndexPlusOne[jobId];
         }
@@ -126,10 +124,12 @@ contract NeatJobQueue {
         }
 
         _finalizePendingJob(jobId, finalStatus);
+        SapphireSubcall.padGas(220_000);
     }
 
     /// @notice Batch-finalize completed jobs in a single coarse-epoch Sapphire transaction (zero events).
-    /// @dev Idempotently skips jobs already finalized by a peer replica so multi-replica sweeps never revert.
+    /// @dev Idempotently skips jobs already finalized by a peer replica and pads total `gasUsed`
+    ///      to a deterministic function of `n` via `Sapphire.padGas` (eliminates swap-and-pop gas leak!).
     function batchClaimAndComplete(bytes32[] calldata jobIds, uint8[] calldata finalStatuses) external {
         SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
 
@@ -146,6 +146,7 @@ contract NeatJobQueue {
                 _finalizePendingJob(jobId, finalStatus);
             }
         }
+        SapphireSubcall.padGas(uint128(100_000 + n * 160_000));
     }
 
     /// @notice Returns `(status, 0)` for a secret 256-bit `jobId` capability token (never exposes `notBefore`).

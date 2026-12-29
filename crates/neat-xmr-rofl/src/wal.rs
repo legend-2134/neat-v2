@@ -78,6 +78,17 @@ pub struct PreLockWalTranscript {
     pub counterparty_xmr_pub_hex: String,
     pub adaptor_sig_hex: String,
     pub dleq_proof_hex: String,
+    /// Full self-custodial BasicSwap 0.19.7 Chain-A refund & Monero scan fields (fixes CRITICAL-5):
+    #[serde(default)]
+    pub lock_a_refund_tx_script_hex: String,
+    #[serde(default)]
+    pub lock_a_refund_spend_tx_hex: String,
+    #[serde(default)]
+    pub lock_a_refund_value_atomic: u64,
+    #[serde(default)]
+    pub counterparty_chain_a_pub_hex: String,
+    #[serde(default)]
+    pub shared_xmr_view_privkey_hex: String,
 }
 
 fn require_hex_exact_nonzero(
@@ -150,8 +161,10 @@ pub fn build_verified_pre_lock_wal_checkpoint(
     require_hex_exact_nonzero(&transcript.taker_xmr_spend_privkey_hex, 32, "wal_bad_xmr_spend_sk")?;
     require_hex_exact_nonzero(&transcript.taker_xmr_view_privkey_hex, 32, "wal_bad_xmr_view_sk")?;
     require_hex_exact_nonzero(&transcript.counterparty_xmr_pub_hex, 32, "wal_bad_counterparty_xmr_pub")?;
-    require_hex_exact_nonzero(&transcript.adaptor_sig_hex, 64, "wal_bad_adaptor_sig")?;
-    require_hex_range_nonzero(&transcript.dleq_proof_hex, 64, 512, "wal_bad_dleq_proof")?;
+    // Supports both 64B Schnorr/mock adaptor sigs and real 196B BasicSwap 0.19.7 OtVES adaptor sigs
+    require_hex_range_nonzero(&transcript.adaptor_sig_hex, 64, 256, "wal_bad_adaptor_sig")?;
+    // Supports both 32B SHA-256 commitment to BasicSwap's 48,893B DLEAG proof and compact DLEQ proofs
+    require_hex_range_nonzero(&transcript.dleq_proof_hex, 32, 512, "wal_bad_dleq_proof")?;
 
     let json = Zeroizing::new(serde_json::to_vec(transcript).map_err(|_| "wal_serialize_err")?);
     let state_hash = keccak256(&json);

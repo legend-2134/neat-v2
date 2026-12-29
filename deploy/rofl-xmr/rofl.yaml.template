@@ -1,4 +1,4 @@
-# Oasis ROFL Application Manifest Template for `neat-xmr-rofl` (Sapphire Mainnet v3.3 Post-Quantum Monero Edition)
+# Oasis ROFL Application Manifest Template for `neat-xmr-rofl` (Sapphire Mainnet v3.5 Post-Quantum Monero Edition)
 # Anyone can independently reproduce and verify the live Intel TDX enclave measurements:
 #
 #   cd deploy/rofl-xmr
@@ -41,8 +41,8 @@ deployments:
           min_tcb_evaluation_data_number: 22
           tdx: {}
       enclaves:
-        - id: UI8RgWI9mZqEMyH+ZnlUA/Oa4EsgFZNZOGCeeWEO/McAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
-        - id: 9fGnpqQXb1CkXu/YIPx3/Y2ENSV4tIHApeSfhHFZieoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: kY9wAylvjmY+5GLtN+UrG42NIz2zrRr6rXo7sqyCZmYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: Z3+9GmeFjtDbwvMQx7Xoz3SH4Vit5Y4nRrzuyxsFG44AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
         - any: {}
       fees: endorsing_node

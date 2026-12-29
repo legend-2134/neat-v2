@@ -146,7 +146,8 @@ pub fn decode_cbor_bytes(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
 pub fn parse_sign_and_submit_response(raw_body: &str) -> Result<String, &'static str> {
     let trimmed = raw_body.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        // Fail closed on empty response from /rofl/v1/tx/sign-submit (fixes Claude H2 / Neon L-1)
+        return Err("sapphire_tx_empty_resp");
     }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(obj) = val.as_object() {
@@ -224,7 +225,9 @@ fn http_post_unix_sync(sock: &Path, path: &str, body: &[u8]) -> Result<Vec<u8>, 
     stream.flush().map_err(|_| "appd_flush_err")?;
 
     let mut resp = Vec::new();
+    // Bounded 4 MiB UDS read cap prevents unbounded memory allocation (Neon L-1)
     stream
+        .take(4 * 1024 * 1024)
         .read_to_end(&mut resp)
         .map_err(|_| "appd_read_err")?;
     let split = resp

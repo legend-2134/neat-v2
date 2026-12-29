@@ -130,12 +130,57 @@ function frameAndPadPlaintext(plaintext: Uint8Array, padToBodyBytes?: number): U
   return buf;
 }
 
+const X25519_SMALL_ORDER_HEX = new Set([
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "0100000000000000000000000000000000000000000000000000000000000080",
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+]);
+
+function isSmallOrderX25519(pub: Uint8Array): boolean {
+  let h = "";
+  for (let i = 0; i < pub.length; i++) h += pub[i].toString(16).padStart(2, "0");
+  return X25519_SMALL_ORDER_HEX.has(h);
+}
+
+/** FIPS 203 §7.2 encapsulation key modulus check: every 12-bit coefficient in [0..1152) must be < 3329. */
+function assertValidMlKem768PublicKey(pk: Uint8Array): void {
+  if (pk.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+    throw new Error(`recipient mlKem768PublicKey must be ${MLKEM768_PUBLIC_KEY_BYTES} bytes`);
+  }
+  for (let i = 0; i < 1152; i += 3) {
+    const c0 = pk[i] | ((pk[i + 1] & 0x0f) << 8);
+    const c1 = (pk[i + 1] >> 4) | (pk[i + 2] << 4);
+    if (c0 >= 3329 || c1 >= 3329) {
+      throw new Error("Invalid ML-KEM-768 public key coefficient (>= 3329)");
+    }
+  }
+}
+
 function unframePlaintext(framed: Uint8Array): Uint8Array {
   if (framed.length < 4) throw new Error("Truncated PQ hybrid framed payload");
   const dv = new DataView(framed.buffer, framed.byteOffset, framed.byteLength);
   const len = dv.getUint32(0, false);
   if (4 + len > framed.length) {
     throw new Error("Corrupted PQ hybrid plaintext length prefix");
+  }
+  // Enforce canonical zero padding on all trailing bytes (parity with Rust pq_crypto.rs)
+  let nonZeroPad = 0;
+  for (let i = 4 + len; i < framed.length; i++) {
+    nonZeroPad |= framed[i];
+  }
+  if (nonZeroPad !== 0) {
+    throw new Error("Non-canonical PQ hybrid zero padding");
   }
   return framed.slice(4, 4 + len);
 }
@@ -161,9 +206,10 @@ export function sealHybridPqBytes(
   if (recipient.x25519PublicKey.length !== 32) {
     throw new Error("recipient x25519PublicKey must be 32 bytes");
   }
-  if (recipient.mlKem768PublicKey.length !== MLKEM768_PUBLIC_KEY_BYTES) {
-    throw new Error(`recipient mlKem768PublicKey must be ${MLKEM768_PUBLIC_KEY_BYTES} bytes`);
+  if (isSmallOrderX25519(recipient.x25519PublicKey)) {
+    throw new Error("Rejected small-order X25519 recipient public key");
   }
+  assertValidMlKem768PublicKey(recipient.mlKem768PublicKey);
   if (jobIdBytes.length !== 32) {
     throw new Error("jobIdBytes must be 32 bytes");
   }
@@ -243,6 +289,10 @@ export function openHybridPqBytes(
   }
 
   const ephX25519Pub = sealed.slice(1, 33);
+  if (isSmallOrderX25519(ephX25519Pub)) {
+    throw new Error("Rejected small-order ephemeral X25519 public key");
+  }
+  assertValidMlKem768PublicKey(recipientPublicKey.mlKem768PublicKey);
   const mlKemCt = sealed.slice(33, 1121);
   const nonce = sealed.slice(1121, 1133);
   const ct = sealed.slice(1133);

@@ -84,11 +84,20 @@ pub struct TrackedMoneroOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStepCursor {
     AwaitingDeposit,
+    /// Lease acquired & persisted BEFORE any external NEAR/BasicSwap/RPC pre-flight (fixes C1/CRITICAL-3!).
+    LeaseClaimed {
+        lease_epoch: u64,
+        deposit_lamports: u64,
+        deposit_sapphire_unix: u64,
+        origin_solana_addr: String,
+    },
     SplitBroadcast {
         lease_epoch: u64,
         deposit_lamports: u64,
         deposit_sapphire_unix: u64,
         split_sig: String,
+        #[serde(default)]
+        origin_solana_addr: String,
     },
     WalCheckpointed {
         lease_epoch: u64,
@@ -148,6 +157,163 @@ pub enum JobStepCursor {
         final_status: u8,
         completed_epoch: u64,
     },
+}
+
+impl JobStepCursor {
+    pub fn lease_epoch(&self) -> Option<u64> {
+        match self {
+            Self::AwaitingDeposit => None,
+            Self::LeaseClaimed { lease_epoch, .. }
+            | Self::SplitBroadcast { lease_epoch, .. }
+            | Self::WalCheckpointed { lease_epoch, .. }
+            | Self::LockABroadcast { lease_epoch, .. }
+            | Self::ModeBChurning { lease_epoch, .. }
+            | Self::ModeBExitWalCheckpointed { lease_epoch, .. }
+            | Self::ModeBExitSwapped { lease_epoch, .. }
+            | Self::ModeBResidualHandled { lease_epoch, .. }
+            | Self::PendingFinalize { lease_epoch, .. } => Some(*lease_epoch),
+        }
+    }
+
+    /// Updates the persisted lease epoch after recovering a lapsed lease via `claimLease` (fixes CRITICAL-6 / H2).
+    pub fn with_updated_lease_epoch(self, new_epoch: u64) -> Self {
+        match self {
+            Self::AwaitingDeposit => Self::AwaitingDeposit,
+            Self::LeaseClaimed {
+                deposit_lamports,
+                deposit_sapphire_unix,
+                origin_solana_addr,
+                ..
+            } => Self::LeaseClaimed {
+                lease_epoch: new_epoch,
+                deposit_lamports,
+                deposit_sapphire_unix,
+                origin_solana_addr,
+            },
+            Self::SplitBroadcast {
+                deposit_lamports,
+                deposit_sapphire_unix,
+                split_sig,
+                origin_solana_addr,
+                ..
+            } => Self::SplitBroadcast {
+                lease_epoch: new_epoch,
+                deposit_lamports,
+                deposit_sapphire_unix,
+                split_sig,
+                origin_solana_addr,
+            },
+            Self::WalCheckpointed {
+                deposit_sapphire_unix,
+                bid_id,
+                wal_state_hash,
+                lock_a_txid_hex,
+                expected_lock_script,
+                expected_min_lock_amount,
+                ..
+            } => Self::WalCheckpointed {
+                lease_epoch: new_epoch,
+                deposit_sapphire_unix,
+                bid_id,
+                wal_state_hash,
+                lock_a_txid_hex,
+                expected_lock_script,
+                expected_min_lock_amount,
+            },
+            Self::LockABroadcast {
+                deposit_sapphire_unix,
+                bid_id,
+                wal_state_hash,
+                lock_a_txid_hex,
+                expected_lock_script,
+                expected_min_lock_amount,
+                ..
+            } => Self::LockABroadcast {
+                lease_epoch: new_epoch,
+                deposit_sapphire_unix,
+                bid_id,
+                wal_state_hash,
+                lock_a_txid_hex,
+                expected_lock_script,
+                expected_min_lock_amount,
+            },
+            Self::ModeBChurning {
+                wal_state_hash,
+                current_output,
+                total_hops,
+                completed_hops,
+                next_hop_min_height,
+                next_hop_jitter_ms,
+                dwell_until_unix,
+                ..
+            } => Self::ModeBChurning {
+                lease_epoch: new_epoch,
+                wal_state_hash,
+                current_output,
+                total_hops,
+                completed_hops,
+                next_hop_min_height,
+                next_hop_jitter_ms,
+                dwell_until_unix,
+            },
+            Self::ModeBExitWalCheckpointed {
+                wal_state_hash,
+                exit_bridge_coin,
+                exit_bid_id,
+                exit_lock_txid_hex,
+                quantized_xmr,
+                residual_xmr,
+                residual_output,
+                residual_min_height,
+                expected_sol_lamports,
+                ..
+            } => Self::ModeBExitWalCheckpointed {
+                lease_epoch: new_epoch,
+                wal_state_hash,
+                exit_bridge_coin,
+                exit_bid_id,
+                exit_lock_txid_hex,
+                quantized_xmr,
+                residual_xmr,
+                residual_output,
+                residual_min_height,
+                expected_sol_lamports,
+            },
+            Self::ModeBExitSwapped {
+                wal_state_hash,
+                residual_xmr,
+                residual_output,
+                residual_min_height,
+                expected_sol_lamports,
+                ..
+            } => Self::ModeBExitSwapped {
+                lease_epoch: new_epoch,
+                wal_state_hash,
+                residual_xmr,
+                residual_output,
+                residual_min_height,
+                expected_sol_lamports,
+            },
+            Self::ModeBResidualHandled {
+                wal_state_hash,
+                expected_sol_lamports,
+                ..
+            } => Self::ModeBResidualHandled {
+                lease_epoch: new_epoch,
+                wal_state_hash,
+                expected_sol_lamports,
+            },
+            Self::PendingFinalize {
+                final_status,
+                completed_epoch,
+                ..
+            } => Self::PendingFinalize {
+                lease_epoch: new_epoch,
+                final_status,
+                completed_epoch,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +397,12 @@ pub trait SolanaExecutionDriver {
     ) -> Result<String, &'static str>;
 
     fn broadcast_signed_tx(&mut self, raw_tx: &[u8]) -> Result<String, &'static str>;
+
+    /// Returns true if a prior split ledger entry already exists for this job (recovers from
+    /// 30s Solana confirmation timeout or crash before `SplitBroadcast` cursor save — CRITICAL-6/H1).
+    fn has_prior_split_ledger(&self) -> bool {
+        false
+    }
 }
 
 /// BasicSwap `0.19.7 --light` + `xmr-phantom` Monero execution driver.
@@ -254,6 +426,32 @@ pub trait BasicSwapExecutionDriver {
         &mut self,
         bid_id: &str,
     ) -> Result<Vec<Option<ChainLockObservation>>, &'static str>;
+
+    /// Same as `observe_counterparty_lock`, passing `expected_lock_script` directly from cursor
+    /// so live drivers never spawn redundant Python/Particl RPCs every 15s (fixes HIGH-6).
+    fn observe_counterparty_lock_with_script(
+        &mut self,
+        bid_id: &str,
+        _expected_lock_script: &str,
+    ) -> Result<Vec<Option<ChainLockObservation>>, &'static str> {
+        self.observe_counterparty_lock(bid_id)
+    }
+
+    /// Returns true if BasicSwap already marked `bid_id` Completed (checked BEFORE paying for
+    /// Sapphire `renew_lease` to prevent ~80 wasted txs per swap — fixes HIGH-6).
+    fn is_swap_completed(&mut self, _bid_id: &str) -> bool {
+        true
+    }
+
+    /// Checks whether `bid_id` reached a terminal pre-lock or post-lock refunded/timed-out failure
+    /// state so the job can blacklist the failed maker, clear `bid_id`, and re-bid (fixes CRITICAL-6 / C2).
+    fn check_bid_rebid_needed(&mut self, _job_id: &[u8; 32], _bid_id: &str) -> bool {
+        false
+    }
+
+    /// Marks `Lock Tx A` as confirmed on-chain in the per-job bridge ledger, releasing the
+    /// per-coin unlocked-bid concurrency slot (fixes CRITICAL-4 / H7).
+    fn mark_lock_a_confirmed(&mut self, _job_id: &[u8; 32]) {}
 
     /// Redeems Native XMR to `dest_xmr_address` (user addr for Mode A; enclave subaddr for Mode B).
     fn complete_atomic_swap(
@@ -346,6 +544,7 @@ fn normalize_txid_hex(s: &str) -> String {
 #[derive(Debug, Default)]
 pub struct CoarseFinalizeBatcher {
     queue: VecDeque<([u8; 32], u64, u8, u64)>,
+    seen: std::collections::HashSet<[u8; 32]>,
 }
 
 impl CoarseFinalizeBatcher {
@@ -357,8 +556,20 @@ impl CoarseFinalizeBatcher {
         sapphire_now_unix: u64,
     ) {
         let completed_epoch = sapphire_now_unix / XMR_FINALIZE_EPOCH_SECS;
-        self.queue
-            .push_back((job_id, lease_epoch, final_status, completed_epoch));
+        self.push_with_epoch(job_id, lease_epoch, final_status, completed_epoch);
+    }
+
+    pub fn push_with_epoch(
+        &mut self,
+        job_id: [u8; 32],
+        lease_epoch: u64,
+        final_status: u8,
+        completed_epoch: u64,
+    ) {
+        if self.seen.insert(job_id) {
+            self.queue
+                .push_back((job_id, lease_epoch, final_status, completed_epoch));
+        }
     }
 
     pub fn pending_len(&self) -> usize {
@@ -382,7 +593,9 @@ impl CoarseFinalizeBatcher {
                 if front.3 >= current_epoch {
                     break;
                 }
-                batch.push(self.queue.pop_front().unwrap());
+                let popped = self.queue.pop_front().unwrap();
+                self.seen.remove(&popped.0);
+                batch.push(popped);
             }
             if batch.is_empty() {
                 break;
@@ -465,29 +678,90 @@ pub fn advance_xmr_job_step<
 
     match cursor.clone() {
         JobStepCursor::AwaitingDeposit => {
-            let Some(deposit) = solana.inspect_deposit(&ingress_addr)? else {
+            // Crash / 30s-Solana-confirmation-timeout recovery (fixes CRITICAL-6 #1 / Claude H1):
+            // if a split ledger entry already exists and ingress is empty, resume in SplitBroadcast!
+            let maybe_deposit = solana.inspect_deposit(&ingress_addr)?;
+            if maybe_deposit.is_none() && solana.has_prior_split_ledger() && expected_initial_epoch > 0 {
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::SplitBroadcast {
+                        lease_epoch: expected_initial_epoch,
+                        deposit_lamports: 0,
+                        deposit_sapphire_unix: ctx.sapphire_now_unix,
+                        split_sig: "recovered".to_string(),
+                        origin_solana_addr: String::new(),
+                    },
+                });
+            }
+            let Some(deposit) = maybe_deposit else {
                 return Ok(JobStepOutcome::WaitingForDeposit);
             };
+            // Ignore unrefundable 1-lamport dust griefing attacks until real deposit arrives (Neon C-8 #1)
+            let min_refund =
+                SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+            if deposit.deposit_lamports < min_refund {
+                return Ok(JobStepOutcome::WaitingForDeposit);
+            }
+            // Persist `LeaseClaimed` immediately after claimLease so ANY transient NEAR/BasicSwap/RPC
+            // error never hits the claimLease self-lockout + infinite ROSE drain loop (CRITICAL-3 / C1)!
             let lease_epoch =
                 sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?;
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::LeaseClaimed {
+                    lease_epoch,
+                    deposit_lamports: deposit.deposit_lamports,
+                    deposit_sapphire_unix: ctx.sapphire_now_unix,
+                    origin_solana_addr: deposit.origin_solana_addr,
+                },
+            })
+        }
 
-            // Compliance screening OR sub-minimum clean deposit -> safe origin refund (Claude H5)
-            let verdict = solana.screen_origin(&deposit.origin_solana_addr)?;
-            let too_small = deposit.deposit_lamports < MIN_SPLIT_DEPOSIT_LAMPORTS;
-            if verdict == OriginScreenVerdict::Flagged || too_small {
-                let min_refund = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
-                    .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
-                if deposit.deposit_lamports >= min_refund {
-                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
-                    let bh = solana.latest_blockhash()?;
-                    let (refund_tx, _) = build_signed_sol_origin_refund_tx(
-                        &ingress_key,
-                        &bh,
-                        deposit.deposit_lamports,
-                        &deposit.origin_solana_addr,
-                    )?;
-                    solana.broadcast_signed_tx(&refund_tx)?;
-                }
+        JobStepCursor::LeaseClaimed {
+            lease_epoch,
+            deposit_lamports,
+            deposit_sapphire_unix,
+            origin_solana_addr,
+        } => {
+            // Re-check live ingress balance: if a prior split broadcast timed out at 30s but actually
+            // landed on Solana, resume straight into SplitBroadcast instead of double-splitting!
+            let current_bal = solana.observed_balance(&ingress_addr)?;
+            if current_bal == 0 && solana.has_prior_split_ledger() {
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::SplitBroadcast {
+                        lease_epoch,
+                        deposit_lamports,
+                        deposit_sapphire_unix,
+                        split_sig: "recovered".to_string(),
+                        origin_solana_addr,
+                    },
+                });
+            }
+            let active_lamports = if current_bal > deposit_lamports {
+                current_bal
+            } else {
+                deposit_lamports.min(current_bal)
+            };
+            let min_refund =
+                SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+            if active_lamports < min_refund {
+                return Ok(JobStepOutcome::WaitingForDeposit);
+            }
+
+            // Compliance screening OR sub-minimum deposit OR >2h unable-to-fill pre-flight ->
+            // safe automatic refund to origin_solana_addr (fixes Claude C1 & H5!)
+            let verdict = solana.screen_origin(&origin_solana_addr)?;
+            let too_small = active_lamports < MIN_SPLIT_DEPOSIT_LAMPORTS;
+            let preflight_timed_out =
+                ctx.sapphire_now_unix >= deposit_sapphire_unix.saturating_add(2 * 3_600);
+            if verdict == OriginScreenVerdict::Flagged || too_small || preflight_timed_out {
+                sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                let bh = solana.latest_blockhash()?;
+                let (refund_tx, _) = build_signed_sol_origin_refund_tx(
+                    &ingress_key,
+                    &bh,
+                    active_lamports,
+                    &origin_solana_addr,
+                )?;
+                solana.broadcast_signed_tx(&refund_tx)?;
                 finalizer.push(
                     job_id,
                     lease_epoch,
@@ -501,28 +775,29 @@ pub fn advance_xmr_job_step<
                 });
             }
 
-            // Renew lease + fresh blockhash right before irreversible SOL split (C5 / H7)
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
-            let prelim = compute_sol_fee_split(deposit.deposit_lamports)?;
+            // Pre-flight Leg 1 quote + live BasicSwap liquidity/slippage check BEFORE renewing/splitting!
+            let prelim = compute_sol_fee_split(active_lamports)?;
             let leg1_addr = solana.request_leg1_deposit_address(
                 &job.preferred_bridge_coin,
                 job.quantum_shielded_railgun,
                 prelim.forward_lamports,
             )?;
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
             let bh = solana.latest_blockhash()?;
             let (split_tx, _) = build_signed_sol_fee_split_tx(
                 &ingress_key,
                 &bh,
-                deposit.deposit_lamports,
+                active_lamports,
                 &leg1_addr,
             )?;
             let split_sig = solana.broadcast_signed_tx(&split_tx)?;
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::SplitBroadcast {
                     lease_epoch,
-                    deposit_lamports: deposit.deposit_lamports,
-                    deposit_sapphire_unix: ctx.sapphire_now_unix,
+                    deposit_lamports: active_lamports,
+                    deposit_sapphire_unix,
                     split_sig,
+                    origin_solana_addr,
                 },
             })
         }
@@ -530,11 +805,47 @@ pub fn advance_xmr_job_step<
         JobStepCursor::SplitBroadcast {
             lease_epoch,
             deposit_sapphire_unix,
+            origin_solana_addr,
             ..
         } => {
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            // Check BasicSwap inbound arrival / bid negotiation BEFORE burning a Sapphire renewLease tx!
             let (wal, expected_lock_script, expected_min_lock_amount) =
-                basicswap.prepare_pre_lock_a(&job_id, lease_epoch, &job.preferred_bridge_coin)?;
+                match basicswap.prepare_pre_lock_a(&job_id, lease_epoch, &job.preferred_bridge_coin)
+                {
+                    Ok(v) => v,
+                    Err("near_intents_leg1_refunded") => {
+                        // Auto-recover SOL refunded by NEAR Intents to this job's isolated leg1_refund key!
+                        let refund_key =
+                            JobSolIngressKey::derive_leg1_refund(ctx.enclave_sol_seed, &job_id)?;
+                        let refund_bal = solana.observed_balance(&refund_key.address_base58())?;
+                        let min_refund = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
+                            .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+                        if refund_bal >= min_refund && !origin_solana_addr.is_empty() {
+                            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                            let bh = solana.latest_blockhash()?;
+                            let (refund_tx, _) = build_signed_sol_origin_refund_tx(
+                                &refund_key,
+                                &bh,
+                                refund_bal,
+                                &origin_solana_addr,
+                            )?;
+                            solana.broadcast_signed_tx(&refund_tx)?;
+                            finalizer.push(
+                                job_id,
+                                lease_epoch,
+                                XMR_STATUS_ABORTED_TO_ORIGIN,
+                                ctx.sapphire_now_unix,
+                            );
+                            return Ok(JobStepOutcome::ReadyToFinalize {
+                                lease_epoch,
+                                final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                                wal_state_hash: None,
+                            });
+                        }
+                        return Err("near_intents_leg1_refund_pending_arrival");
+                    }
+                    Err(e) => return Err(e),
+                };
             let (wal_state_hash, pq_wal_ct) = build_verified_pre_lock_wal_checkpoint(
                 &job_id,
                 lease_epoch,
@@ -542,6 +853,7 @@ pub fn advance_xmr_job_step<
                 &user_recovery_pk,
                 &wal,
             )?;
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
             sapphire.checkpoint_transcript(&job_id, lease_epoch, &wal_state_hash, &pq_wal_ct)?;
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::WalCheckpointed {
@@ -565,12 +877,26 @@ pub fn advance_xmr_job_step<
             expected_lock_script,
             expected_min_lock_amount,
         } => {
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            // If bid expired/failed before Lock Tx A broadcast, re-enter SplitBroadcast to re-bid cleanly
+            if basicswap.check_bid_rebid_needed(&job_id, &bid_id) {
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::SplitBroadcast {
+                        lease_epoch,
+                        deposit_lamports: 0,
+                        deposit_sapphire_unix,
+                        split_sig: "rebid".to_string(),
+                        origin_solana_addr: String::new(),
+                    },
+                });
+            }
+            // Observe Lock Tx A broadcast BEFORE burning a Sapphire renewLease tx!
             let broadcast_txid = basicswap.broadcast_lock_tx_a(&bid_id)?;
             // Fail closed if BasicSwap fee-bumped or altered Lock Tx A txid away from WAL (Claude H1)
             if normalize_txid_hex(&broadcast_txid) != lock_a_txid_hex {
                 return Err("lock_a_txid_mismatch_with_wal");
             }
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            basicswap.mark_lock_a_confirmed(&job_id);
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::LockABroadcast {
                     lease_epoch,
@@ -593,7 +919,19 @@ pub fn advance_xmr_job_step<
             expected_min_lock_amount,
             ..
         } => {
-            let obs = basicswap.observe_counterparty_lock(&bid_id)?;
+            // If counterparty vanished & BasicSwap refunded Lock Tx A back to enclave wallet, re-bid! (CRITICAL-6 / C2)
+            if basicswap.check_bid_rebid_needed(&job_id, &bid_id) {
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::SplitBroadcast {
+                        lease_epoch,
+                        deposit_lamports: 0,
+                        deposit_sapphire_unix,
+                        split_sig: "rebid_after_refund".to_string(),
+                        origin_solana_addr: String::new(),
+                    },
+                });
+            }
+            let obs = basicswap.observe_counterparty_lock_with_script(&bid_id, &expected_lock_script)?;
             if verify_multi_source_lock_consensus(
                 &obs,
                 &expected_lock_script,
@@ -603,6 +941,12 @@ pub fn advance_xmr_job_step<
             .is_err()
             {
                 // Poll cleanly instead of aborting/replaying (Claude C1)
+                return Ok(JobStepOutcome::WaitingForCounterpartyLock);
+            }
+
+            // For Mode A, verify BasicSwap actually completed the 10-conf XMR sweep BEFORE
+            // paying for a Sapphire renewLease tx (kills ~80 wasted txs/swap — HIGH-6!)
+            if job.mode == XmrRouteMode::SolToXmr && !basicswap.is_swap_completed(&bid_id) {
                 return Ok(JobStepOutcome::WaitingForCounterpartyLock);
             }
 
@@ -940,11 +1284,15 @@ pub fn advance_xmr_job_step<
         JobStepCursor::PendingFinalize {
             lease_epoch,
             final_status,
-            ..
-        } => Ok(JobStepOutcome::ReadyToFinalize {
-            lease_epoch,
-            final_status,
-            wal_state_hash: None,
-        }),
+            completed_epoch,
+        } => {
+            // Idempotently ensure job is in CoarseFinalizeBatcher after restart WITHOUT re-paying (fixes C1/C-3)
+            finalizer.push_with_epoch(job_id, lease_epoch, final_status, completed_epoch);
+            Ok(JobStepOutcome::ReadyToFinalize {
+                lease_epoch,
+                final_status,
+                wal_state_hash: None,
+            })
+        }
     }
 }

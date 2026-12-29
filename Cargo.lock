@@ -2734,6 +2734,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "axum 0.7.9",
+ "base64",
  "bs58",
  "clap",
  "curve25519-dalek",

@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# Reproducible multi-stage linux/amd64 Oasis ROFL TDX enclave image for `neat-xmr-rofl` (v3.3).
+# Unified reproducible linux/amd64 Oasis ROFL Intel TDX enclave image for `neat-xmr-rofl` (v3.4).
+# Combines the stripped Rust supervisor + BasicSwap 0.19.7 --light inside ONE container so:
+#   - BasicSwap's 24-word BIP-39 seed is derived strictly in RAM from `/run/rofl-appd.sock` (zero log leak).
+#   - Loopback `127.0.0.1:12700` is guaranteed same-netns across restarts (zero Podman `network_mode: service:` bug).
+#   - Read-only SQLite WAL extraction reads `/coindata/db.sqlite?mode=ro` locally inside TDX.
 
 FROM --platform=$BUILDPLATFORM rust:slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 
@@ -32,13 +36,16 @@ RUN set -eux; \
       x86_64-linux-gnu-strip /src/target/x86_64-unknown-linux-gnu/release/neat-xmr-rofl; \
     fi
 
-FROM --platform=linux/amd64 debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
+# Pinned immutable linux/amd64 BasicSwap 0.19.7 --light runtime base (GPG-verified Particl/BTC/LTC/Monero 0.18.5.5)
+FROM --platform=linux/amd64 ghcr.io/legend-2134/neat-rofl@sha256:c8e2d9db79851df1a3f79ec2353142f189c5e6d193023134628f91672c775823 AS runtime
 
+USER root
 WORKDIR /app
-COPY --from=builder --chmod=0444 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder --chmod=0555 /src/target/x86_64-unknown-linux-gnu/release/neat-xmr-rofl /app/neat-xmr-rofl
+COPY --chmod=0555 deploy/rofl-xmr/entrypoint-xmr-tdx.sh /usr/local/bin/entrypoint-xmr-tdx.sh
 
-USER 10001:10001
+ENV DATADIRS=/coindata
+ENV STATE_DIR=/data
 EXPOSE 8080
-ENTRYPOINT ["/app/neat-xmr-rofl"]
+ENTRYPOINT ["/usr/local/bin/entrypoint-xmr-tdx.sh"]
 CMD ["--appd-socket", "/run/rofl-appd.sock", "--http-bind", "0.0.0.0:8080"]

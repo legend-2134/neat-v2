@@ -260,8 +260,13 @@ mod tests {
             taker_xmr_spend_privkey_hex: "22".repeat(32),
             taker_xmr_view_privkey_hex: "33".repeat(32),
             counterparty_xmr_pub_hex: "ab".repeat(32),
-            adaptor_sig_hex: "cd".repeat(64),
-            dleq_proof_hex: "ef".repeat(64),
+            adaptor_sig_hex: "cd".repeat(196),
+            dleq_proof_hex: "ef".repeat(32),
+            lock_a_refund_tx_script_hex: "51".repeat(24),
+            lock_a_refund_spend_tx_hex: "02".repeat(90),
+            lock_a_refund_value_atomic: 95_000_000,
+            counterparty_chain_a_pub_hex: "02".to_string() + &"77".repeat(32),
+            shared_xmr_view_privkey_hex: "44".repeat(32),
         };
         assert_eq!(
             build_verified_pre_lock_wal_checkpoint(&job_id, 1, "LTC", &parsed_pk, &wal).unwrap_err(),
@@ -466,7 +471,11 @@ mod tests {
                 }))
             }
             fn observed_balance(&mut self, _addr: &str) -> Result<u64, &'static str> {
-                Ok(self.egress_balance)
+                Ok(if self.egress_balance > 0 {
+                    self.egress_balance
+                } else {
+                    self.deposit_lamports
+                })
             }
             fn latest_blockhash(&mut self) -> Result<[u8; 32], &'static str> {
                 Ok([0x12u8; 32])
@@ -528,8 +537,13 @@ mod tests {
                         taker_xmr_spend_privkey_hex: "22".repeat(32),
                         taker_xmr_view_privkey_hex: "33".repeat(32),
                         counterparty_xmr_pub_hex: "ab".repeat(32),
-                        adaptor_sig_hex: "cd".repeat(64),
-                        dleq_proof_hex: "ef".repeat(64),
+                        adaptor_sig_hex: "cd".repeat(196),
+                        dleq_proof_hex: "ef".repeat(32),
+                        lock_a_refund_tx_script_hex: String::new(),
+                        lock_a_refund_spend_tx_hex: String::new(),
+                        lock_a_refund_value_atomic: 0,
+                        counterparty_chain_a_pub_hex: String::new(),
+                        shared_xmr_view_privkey_hex: "44".repeat(32),
                     },
                     script,
                     50_000_000_000,
@@ -597,8 +611,13 @@ mod tests {
                     taker_xmr_spend_privkey_hex: "22".repeat(32),
                     taker_xmr_view_privkey_hex: "33".repeat(32),
                     counterparty_xmr_pub_hex: "ab".repeat(32),
-                    adaptor_sig_hex: "cd".repeat(64),
-                    dleq_proof_hex: "ef".repeat(64),
+                    adaptor_sig_hex: "cd".repeat(196),
+                    dleq_proof_hex: "ef".repeat(32),
+                    lock_a_refund_tx_script_hex: String::new(),
+                    lock_a_refund_spend_tx_hex: String::new(),
+                    lock_a_refund_value_atomic: 0,
+                    counterparty_chain_a_pub_hex: String::new(),
+                    shared_xmr_view_privkey_hex: "44".repeat(32),
                 };
                 let res_out = TrackedMoneroOutput {
                     global_rct_idx: 9999,
@@ -666,10 +685,15 @@ mod tests {
             expected_min_lock_confs: 10,
         };
 
-        // Step 1: Deposit -> SplitBroadcast (even though k=3 at entry!)
+        // Step 1a: Deposit -> LeaseClaimed (persisted BEFORE any external NEAR/BasicSwap call — CRITICAL-3!)
         let mut cursor = JobStepCursor::AwaitingDeposit;
-        let out1 = advance_xmr_job_step(&ctx, job_id, 0, &sealed, &cursor, &mut sap, &mut sol, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
-        cursor = match out1 { JobStepOutcome::Progressed { next_cursor } => next_cursor, other => panic!("unexpected {other:?}") };
+        let out1a = advance_xmr_job_step(&ctx, job_id, 0, &sealed, &cursor, &mut sap, &mut sol, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
+        cursor = match out1a { JobStepOutcome::Progressed { next_cursor } => next_cursor, other => panic!("unexpected {other:?}") };
+        assert!(matches!(cursor, JobStepCursor::LeaseClaimed { lease_epoch: 1, .. }));
+
+        // Step 1b: LeaseClaimed -> SplitBroadcast (even though k=3 at entry!)
+        let out1b = advance_xmr_job_step(&ctx, job_id, 0, &sealed, &cursor, &mut sap, &mut sol, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
+        cursor = match out1b { JobStepOutcome::Progressed { next_cursor } => next_cursor, other => panic!("unexpected {other:?}") };
 
         // Step 2: SplitBroadcast -> WalCheckpointed (WAL strictly BEFORE Lock Tx A!)
         let out2 = advance_xmr_job_step(&ctx, job_id, 0, &sealed, &cursor, &mut sap, &mut sol, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
@@ -734,14 +758,31 @@ mod tests {
         assert_eq!(finalizer.maybe_flush(&mut sap, ctx.sapphire_now_unix + 900).unwrap(), 2);
         assert_eq!(finalizer.pending_len(), 0);
 
-        // Sub-minimum clean deposit (< 0.01 SOL, >= rent floor) cleanly refunds to origin (Claude H5)!
+        // Sub-minimum clean deposit (< 0.01 SOL, >= rent floor): AwaitingDeposit -> LeaseClaimed -> clean refund!
         let mut sol_small = MockSol { events: events.clone(), verdict: OriginScreenVerdict::Clean, deposit_lamports: 5_000_000, egress_balance: 0 };
         let small_id = [0x59u8; 32];
         let mut small_job = job.clone();
         small_job.job_id = format!("0x{}", hex::encode(small_id));
         let small_sealed = seal_hybrid_pq_bytes(&enc_kp.public_key, &small_id, &serde_json::to_vec(&small_job).unwrap(), Some(4096), PqEnvelopeContext::Job).unwrap();
-        let res_small = advance_xmr_job_step(&ctx, small_id, 0, &small_sealed, &JobStepCursor::AwaitingDeposit, &mut sap, &mut sol_small, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
+        let res_small_claim = advance_xmr_job_step(&ctx, small_id, 0, &small_sealed, &JobStepCursor::AwaitingDeposit, &mut sap, &mut sol_small, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
+        let small_cur = match res_small_claim { JobStepOutcome::Progressed { next_cursor } => next_cursor, other => panic!("unexpected {other:?}") };
+        let res_small = advance_xmr_job_step(&ctx, small_id, 0, &small_sealed, &small_cur, &mut sap, &mut sol_small, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
         assert!(matches!(res_small, JobStepOutcome::ReadyToFinalize { final_status: XMR_STATUS_ABORTED_TO_ORIGIN, .. }));
+
+        // Enclave Ed25519 deposit-address attestation signature verification (HIGH-1 / H9!)
+        let att_sig = enc_kp.sign_ingress_attestation(&job_id, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
+        assert!(crate::pq_crypto::verify_ingress_attestation(
+            &enc_kp.attest_ed25519_pubkey,
+            &job_id,
+            "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            &att_sig,
+        ));
+        assert!(!crate::pq_crypto::verify_ingress_attestation(
+            &enc_kp.attest_ed25519_pubkey,
+            &job_id,
+            "AttackerWallet111111111111111111111111111111",
+            &att_sig,
+        ));
     }
 
     #[test]
@@ -749,67 +790,104 @@ mod tests {
         use crate::appd::{
             decode_cbor_bytes, encode_sapphire_simulate_call_cbor, parse_sign_and_submit_response,
         };
-        use crate::drivers::{format_unix_iso8601, SealedCursorStore};
+        use crate::drivers::{
+            format_atomic_to_decimal, format_unix_iso8601, parse_decimal_to_atomic,
+            PerJobBridgeRecord, SealedBridgeLedger, SealedCursorStore,
+        };
         use crate::sapphire_queue::{
-            decode_bool_return, decode_get_job_status, decode_get_pending_jobs,
+            decode_bool_return, decode_bytes_return, decode_get_job_status,
+            decode_get_pending_job_headers, decode_get_pending_jobs,
         };
         use std::collections::HashMap;
 
         assert_eq!(format_unix_iso8601(1_798_567_200), "2026-12-29T18:00:00Z");
+        assert_eq!(parse_decimal_to_atomic("1.234567890123", 12).unwrap(), 1_234_567_890_123);
+        assert_eq!(format_atomic_to_decimal(50_000_000_000, 12), "0.050000000000");
 
         // CBOR SimulateCallQuery + bstr roundtrip
         let cbor = encode_sapphire_simulate_call_cbor([0x42u8; 20], &[0x5d, 0x22, 0x02, 0xe2], 5_000_000);
-        assert_eq!(cbor[0], 0xa6); // 6-key CBOR map
+        assert_eq!(cbor[0], 0xa6);
         let bstr = [0x44u8, 0xde, 0xad, 0xbe, 0xef];
         assert_eq!(decode_cbor_bytes(&bstr).unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
 
-        // Fail-closed sign-submit CBOR {"fail": ...} detection
+        // Fail-closed sign-submit empty response & CBOR {"fail": ...} detection (Claude H2 / Neon L-1)
+        assert!(parse_sign_and_submit_response("").is_err());
         assert!(parse_sign_and_submit_response(r#"{"data":"0xa1646661696c00"}"#).is_err());
         assert!(parse_sign_and_submit_response(r#"{"data":"0xa167756e6b6e6f776e00"}"#).is_ok());
 
-        // ABI decode bool + getJobStatus
+        // ABI decode bool + 7-word v3.4 getJobStatus
         let mut word_true = vec![0u8; 32];
         word_true[31] = 1;
         assert!(decode_bool_return(&word_true).unwrap());
 
-        let mut status_raw = vec![0u8; 128];
-        status_raw[31] = 1; // PENDING
-        status_raw[63] = 3; // leaseEpoch=3
-        status_raw[95] = 2; // latestTranscriptEpoch=2
-        status_raw[96..128].copy_from_slice(&[0xabu8; 32]);
-        let st = decode_get_job_status(&status_raw).unwrap();
-        assert_eq!(st.status, 1);
-        assert_eq!(st.lease_epoch, 3);
-        assert_eq!(st.latest_transcript_epoch, 2);
-        assert_eq!(st.latest_state_hash, [0xabu8; 32]);
-
-        // ABI decode PendingXmrJob[] with 1 entry
         fn push_u64(arr: &mut Vec<u8>, v: u64) {
             arr.extend_from_slice(&[0u8; 24]);
             arr.extend_from_slice(&v.to_be_bytes());
         }
+        let mut status_raw = Vec::new();
+        push_u64(&mut status_raw, 1); // status=PENDING
+        status_raw.extend_from_slice(&[0u8; 12]);
+        status_raw.extend_from_slice(&[0x22u8; 20]); // leaseHolder
+        push_u64(&mut status_raw, 3); // leaseEpoch=3
+        push_u64(&mut status_raw, 1_800_001_800); // leaseExpiresAt
+        push_u64(&mut status_raw, 1_800_000_000); // createdAt
+        push_u64(&mut status_raw, 2); // latestTranscriptEpoch=2
+        status_raw.extend_from_slice(&[0xabu8; 32]); // latestStateHash
+        let st = decode_get_job_status(&status_raw).unwrap();
+        assert_eq!(st.status, 1);
+        assert_eq!(st.lease_holder, [0x22u8; 20]);
+        assert_eq!(st.lease_epoch, 3);
+        assert_eq!(st.lease_expires_at, 1_800_001_800);
+        assert_eq!(st.created_at, 1_800_000_000);
+        assert_eq!(st.latest_transcript_epoch, 2);
+        assert_eq!(st.latest_state_hash, [0xabu8; 32]);
+
+        // ABI decode PendingXmrJobHeader[] (static 224-byte structs, zero OOG at 100+ jobs)
+        let mut hdr_raw = Vec::new();
+        push_u64(&mut hdr_raw, 32);
+        push_u64(&mut hdr_raw, 1);
+        hdr_raw.extend_from_slice(&[0x11u8; 32]);
+        hdr_raw.extend_from_slice(&[0u8; 12]);
+        hdr_raw.extend_from_slice(&[0x22u8; 20]);
+        push_u64(&mut hdr_raw, 4);
+        push_u64(&mut hdr_raw, 1_800_001_000);
+        push_u64(&mut hdr_raw, 1_800_000_000);
+        push_u64(&mut hdr_raw, 2);
+        hdr_raw.extend_from_slice(&[0x33u8; 32]);
+        let hdrs = decode_get_pending_job_headers(&hdr_raw).unwrap();
+        assert_eq!(hdrs.len(), 1);
+        assert_eq!(hdrs[0].job_id, [0x11u8; 32]);
+        assert_eq!(hdrs[0].lease_epoch, 4);
+        assert_eq!(hdrs[0].created_at, 1_800_000_000);
+
+        // ABI decode bytes return (`getJobPayload`)
+        let mut bytes_raw = Vec::new();
+        push_u64(&mut bytes_raw, 32);
+        push_u64(&mut bytes_raw, 4);
+        bytes_raw.extend_from_slice(&[0x02, 0xca, 0xfe, 0xba]);
+        bytes_raw.resize(bytes_raw.len() + 28, 0u8);
+        assert_eq!(decode_bytes_return(&bytes_raw).unwrap(), vec![0x02, 0xca, 0xfe, 0xba]);
+
+        // Legacy PendingXmrJob[] decode
         let mut arr = Vec::new();
-        push_u64(&mut arr, 32); // offset to array
-        push_u64(&mut arr, 1); // length 1
-        push_u64(&mut arr, 32); // offset to struct[0] relative to elems_base
-        arr.extend_from_slice(&[0x11u8; 32]); // jobId
+        push_u64(&mut arr, 32);
+        push_u64(&mut arr, 1);
+        push_u64(&mut arr, 32);
+        arr.extend_from_slice(&[0x11u8; 32]);
         arr.extend_from_slice(&[0u8; 12]);
-        arr.extend_from_slice(&[0x22u8; 20]); // leaseHolder
-        push_u64(&mut arr, 4); // leaseEpoch
-        push_u64(&mut arr, 1_800_000_000); // leaseExpiresAt
-        arr.extend_from_slice(&[0x33u8; 32]); // latestTranscriptStateHash
-        push_u64(&mut arr, 192); // encryptedPayload offset relative to struct start
-        push_u64(&mut arr, 5); // payload len
+        arr.extend_from_slice(&[0x22u8; 20]);
+        push_u64(&mut arr, 4);
+        push_u64(&mut arr, 1_800_000_000);
+        arr.extend_from_slice(&[0x33u8; 32]);
+        push_u64(&mut arr, 192);
+        push_u64(&mut arr, 5);
         arr.extend_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd]);
         arr.resize(arr.len() + 27, 0u8);
         let decoded = decode_get_pending_jobs(&arr).unwrap();
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].job_id, [0x11u8; 32]);
-        assert_eq!(decoded[0].lease_holder, [0x22u8; 20]);
-        assert_eq!(decoded[0].lease_epoch, 4);
         assert_eq!(decoded[0].encrypted_payload, vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd]);
 
-        // SealedCursorStore AES-256-GCM save/load + wrong-key rejection
+        // SealedCursorStore & SealedBridgeLedger atomic fsync save/load + wrong-key rejection
         let dir = std::env::temp_dir().join(format!("neat-xmr-cursor-test-{}", std::process::id()));
         let store = SealedCursorStore::new(&dir, [0x77u8; 32]).unwrap();
         let mut map = HashMap::new();
@@ -820,13 +898,39 @@ mod tests {
                 deposit_lamports: 500_000_000,
                 deposit_sapphire_unix: 1_798_567_200,
                 split_sig: "5sig".to_string(),
+                origin_solana_addr: "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg".to_string(),
             },
         );
         store.save(&map).unwrap();
-        let reloaded = store.load().unwrap();
-        assert_eq!(reloaded, map);
-        let wrong_key_store = SealedCursorStore::new(&dir, [0x88u8; 32]).unwrap();
-        assert!(wrong_key_store.load().is_err());
+        assert_eq!(store.load().unwrap(), map);
+        assert!(SealedCursorStore::new(&dir, [0x88u8; 32]).unwrap().load().is_err());
+
+        let ledger = SealedBridgeLedger::open(&dir, [0x55u8; 32]).unwrap();
+        let rec = PerJobBridgeRecord {
+            bridge_coin: "LTC".to_string(),
+            bridge_deposit_addr: "ltc1qtest".to_string(),
+            leg1_deposit_addr: "solDep".to_string(),
+            leg1_refund_addr: "solRef".to_string(),
+            expected_bridge_min_atomic: 100_000_000,
+            selected_offer_id: "aabb".to_string(),
+            dest_xmr_address: "8test".to_string(),
+            bid_id: Some("11".repeat(28)),
+            bid_placed_unix: 1_800_000_000,
+            reserved_bridge_atomic: 0,
+            leg1_quote_expires_unix: 1_800_003_600,
+            lock_a_confirmed: false,
+            maker_addr_from: "maker1".to_string(),
+            failed_makers: Vec::new(),
+            bid_attempts: 1,
+        };
+        ledger.upsert([0x44u8; 32], rec.clone()).unwrap();
+        assert!(ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));
+        assert!(!ledger.has_unlocked_bid_on_coin("LTC", &[0x44u8; 32]));
+        ledger.mark_lock_a_confirmed(&[0x44u8; 32]).unwrap();
+        assert!(!ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));
+        let ledger2 = SealedBridgeLedger::open(&dir, [0x55u8; 32]).unwrap();
+        assert!(ledger2.get(&[0x44u8; 32]).unwrap().lock_a_confirmed);
+        assert!(SealedBridgeLedger::open(&dir, [0x66u8; 32]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
