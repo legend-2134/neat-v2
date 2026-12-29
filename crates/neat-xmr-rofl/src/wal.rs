@@ -2,18 +2,20 @@
 //! and Mode B Anti-EAE Quantization & Churn Policy (`docs/NEAT_XMR_RAIL_SPEC.md` v3.2).
 
 use crate::pq_crypto::{
-    keccak256, seal_hybrid_pq_bytes, validate_mainnet_monero_address, validate_mlkem768_public_key,
-    HybridPqPublicKey, PqEnvelopeContext,
+    is_x25519_small_order, keccak256, seal_hybrid_pq_bytes, validate_mainnet_monero_address,
+    validate_mlkem768_public_key, HybridPqPublicKey, PqEnvelopeContext,
 };
 use crate::sol_splitter::{
     decode_solana_pubkey, NEAT_BURN_COLLECTOR_SOL_ADDR, NEAT_TREASURY_SOL_ADDR,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Minimum required Chain A lock timelock (`24 hours`) so user self-custodial refund always wins.
 pub const MIN_LOCK_A_TIMELOCK_SECS: u64 = 86_400;
+/// Maximum permitted Chain A lock timelock (`72 hours`) blocking malicious multi-year maker locks (Neon M3).
+pub const MAX_LOCK_A_TIMELOCK_SECS: u64 = 72 * 3_600;
 /// Minimum concurrent Mode B anonymity-set gate (`k >= 8`, Claude C4 / Gemini CRITICAL-3).
 pub const MODE_B_MIN_ANONYMITY_SET: usize = 8;
 /// Mode B Monero churn hop bounds (`2..=3` randomized hops with non-uniform delays).
@@ -21,8 +23,9 @@ pub const MODE_B_MIN_CHURN_HOPS: u8 = 2;
 pub const MODE_B_MAX_CHURN_HOPS: u8 = 3;
 /// Mode B quantized XMR exit step (`0.05 XMR` = `50_000_000_000` piconero).
 pub const MODE_B_XMR_QUANT_STEP_PICONERO: u128 = 50_000_000_000;
-/// Fixed constant WAL ciphertext body padding (`4096` bytes — never leaks bridge coin or script size).
-pub const WAL_FIXED_PAD_BODY_BYTES: usize = 4096;
+/// Fixed constant WAL ciphertext body padding (`8192` bytes — accommodates multi-input refund txs
+/// while staying well under Sapphire's `16 KiB` cap and never leaking bridge coin/script size — Neon M3).
+pub const WAL_FIXED_PAD_BODY_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,19 +80,42 @@ pub struct PreLockWalTranscript {
     pub dleq_proof_hex: String,
 }
 
-fn require_hex_min_bytes(s: &str, min_bytes: usize, err: &'static str) -> Result<Vec<u8>, &'static str> {
-    let raw = hex::decode(s.trim().strip_prefix("0x").unwrap_or(s.trim())).map_err(|_| err)?;
-    if raw.len() < min_bytes {
+fn require_hex_exact_nonzero(
+    s: &str,
+    exact_bytes: usize,
+    err: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let raw = Zeroizing::new(
+        hex::decode(s.trim().strip_prefix("0x").unwrap_or(s.trim())).map_err(|_| err)?,
+    );
+    if raw.len() != exact_bytes || raw.iter().all(|&b| b == 0) {
         return Err(err);
     }
     Ok(raw)
 }
 
-/// Strict pre-broadcast WAL gate: validates `job_id` binding, `>= 24h` timelock, strict hex/length
-/// decoding of all recovery keys & co-signed refund tx, seals with fixed `4096B` Hybrid PQ padding,
-/// and returns `(state_hash, pq_encrypted_transcript)` for Sapphire checkpointing.
+fn require_hex_range_nonzero(
+    s: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    err: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let raw = Zeroizing::new(
+        hex::decode(s.trim().strip_prefix("0x").unwrap_or(s.trim())).map_err(|_| err)?,
+    );
+    if raw.len() < min_bytes || raw.len() > max_bytes || raw.iter().all(|&b| b == 0) {
+        return Err(err);
+    }
+    Ok(raw)
+}
+
+/// Strict pre-broadcast WAL gate: validates `job_id`, `expected_lease_epoch`, `expected_bridge_coin`,
+/// `24h..=72h` timelock, exact non-zero lengths of all recovery keys & co-signed refund tx, seals
+/// with fixed `8192B` Hybrid PQ padding (`"wal"` context), and returns `(state_hash, pq_ct)`.
 pub fn build_verified_pre_lock_wal_checkpoint(
     job_id: &[u8; 32],
+    expected_lease_epoch: u64,
+    expected_bridge_coin: &str,
     user_recovery_pk: &HybridPqPublicKey,
     transcript: &PreLockWalTranscript,
 ) -> Result<([u8; 32], Vec<u8>), &'static str> {
@@ -97,8 +123,11 @@ pub fn build_verified_pre_lock_wal_checkpoint(
     if !transcript.job_id.trim().eq_ignore_ascii_case(&expected_job_hex) {
         return Err("wal_job_id_mismatch");
     }
-    if transcript.lease_epoch == 0 {
-        return Err("wal_missing_lease_epoch");
+    if transcript.lease_epoch == 0 || transcript.lease_epoch != expected_lease_epoch {
+        return Err("wal_lease_epoch_mismatch");
+    }
+    if transcript.bridge_coin != expected_bridge_coin {
+        return Err("wal_bridge_coin_mismatch");
     }
     if transcript.basicswap_bid_id.trim().is_empty() {
         return Err("wal_missing_bid_id");
@@ -106,17 +135,25 @@ pub fn build_verified_pre_lock_wal_checkpoint(
     if transcript.lock_a_timelock_secs < MIN_LOCK_A_TIMELOCK_SECS {
         return Err("wal_timelock_below_24h");
     }
-    require_hex_min_bytes(&transcript.lock_a_txid_hex, 32, "wal_bad_lock_a_txid")?;
-    require_hex_min_bytes(&transcript.lock_a_script_hex, 16, "wal_bad_lock_a_script")?;
-    require_hex_min_bytes(&transcript.cosigned_lock_a_refund_tx_hex, 60, "wal_bad_refund_tx")?;
-    require_hex_min_bytes(&transcript.taker_refund_privkey_hex, 32, "wal_bad_refund_sk")?;
-    require_hex_min_bytes(&transcript.taker_xmr_spend_privkey_hex, 32, "wal_bad_xmr_spend_sk")?;
-    require_hex_min_bytes(&transcript.taker_xmr_view_privkey_hex, 32, "wal_bad_xmr_view_sk")?;
-    require_hex_min_bytes(&transcript.counterparty_xmr_pub_hex, 32, "wal_bad_counterparty_xmr_pub")?;
-    require_hex_min_bytes(&transcript.adaptor_sig_hex, 64, "wal_bad_adaptor_sig")?;
-    require_hex_min_bytes(&transcript.dleq_proof_hex, 64, "wal_bad_dleq_proof")?;
+    if transcript.lock_a_timelock_secs > MAX_LOCK_A_TIMELOCK_SECS {
+        return Err("wal_timelock_exceeds_72h");
+    }
+    require_hex_exact_nonzero(&transcript.lock_a_txid_hex, 32, "wal_bad_lock_a_txid")?;
+    require_hex_range_nonzero(&transcript.lock_a_script_hex, 20, 1024, "wal_bad_lock_a_script")?;
+    require_hex_range_nonzero(
+        &transcript.cosigned_lock_a_refund_tx_hex,
+        60,
+        4096,
+        "wal_bad_refund_tx",
+    )?;
+    require_hex_exact_nonzero(&transcript.taker_refund_privkey_hex, 32, "wal_bad_refund_sk")?;
+    require_hex_exact_nonzero(&transcript.taker_xmr_spend_privkey_hex, 32, "wal_bad_xmr_spend_sk")?;
+    require_hex_exact_nonzero(&transcript.taker_xmr_view_privkey_hex, 32, "wal_bad_xmr_view_sk")?;
+    require_hex_exact_nonzero(&transcript.counterparty_xmr_pub_hex, 32, "wal_bad_counterparty_xmr_pub")?;
+    require_hex_exact_nonzero(&transcript.adaptor_sig_hex, 64, "wal_bad_adaptor_sig")?;
+    require_hex_range_nonzero(&transcript.dleq_proof_hex, 64, 512, "wal_bad_dleq_proof")?;
 
-    let mut json = serde_json::to_vec(transcript).map_err(|_| "wal_serialize_err")?;
+    let json = Zeroizing::new(serde_json::to_vec(transcript).map_err(|_| "wal_serialize_err")?);
     let state_hash = keccak256(&json);
     let sealed = seal_hybrid_pq_bytes(
         user_recovery_pk,
@@ -124,9 +161,8 @@ pub fn build_verified_pre_lock_wal_checkpoint(
         &json,
         Some(WAL_FIXED_PAD_BODY_BYTES),
         PqEnvelopeContext::Wal,
-    );
-    json.zeroize();
-    Ok((state_hash, sealed?))
+    )?;
+    Ok((state_hash, sealed))
 }
 
 /// Validate a decrypted `XmrJobPayload` fail-closed inside TDX RAM (including envelope `job_id`
@@ -151,6 +187,9 @@ pub fn validate_xmr_job_payload(
     }
     let mut x_arr = [0u8; 32];
     x_arr.copy_from_slice(&x_bytes);
+    if is_x25519_small_order(&x_arr) {
+        return Err("small_order_recovery_x25519_pubkey");
+    }
     if x_arr == [0u8; 32] {
         return Err("zero_recovery_x25519_pubkey");
     }
@@ -182,11 +221,8 @@ pub fn validate_xmr_job_payload(
             validate_mainnet_monero_address(xmr)?;
         }
         XmrRouteMode::XmrToSol => {
-            let sol = job
-                .dest_solana_wallet
-                .as_deref()
-                .ok_or("missing_dest_solana_wallet")?;
-            validate_sol_dest(sol)?;
+            // Fail closed until dedicated XMR-ingress FSM is enabled (Claude H6 / Neon C5)
+            return Err("xmr_to_sol_not_yet_enabled");
         }
         XmrRouteMode::SolXmrSol => {
             let sol = job
@@ -239,19 +275,23 @@ pub fn verify_multi_source_lock_consensus(
     if observations.len() < 3 {
         return Err("insufficient_rpc_sources_need_3");
     }
+    if expected_min_confirmations == 0 || expected_min_amount == 0 {
+        return Err("invalid_consensus_thresholds");
+    }
     let want_script = expected_lock_script_hex
         .trim()
         .strip_prefix("0x")
         .unwrap_or(expected_lock_script_hex.trim())
         .to_ascii_lowercase();
-    if want_script.is_empty() {
-        return Err("empty_expected_lock_script");
+    if want_script.len() < 40 || hex::decode(&want_script).is_err() {
+        return Err("invalid_expected_lock_script");
     }
 
-    let mut seen_sources = HashSet::new();
-    let mut valid: Vec<&ChainLockObservation> = Vec::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut valid: Vec<(ChainLockObservation, String)> = Vec::new();
     for obs in observations.iter().flatten() {
-        if obs.source_id.trim().is_empty() || !seen_sources.insert(obs.source_id.trim()) {
+        let src_norm = obs.source_id.trim().to_ascii_lowercase();
+        if src_norm.is_empty() || !seen_sources.insert(src_norm) {
             return Err("duplicate_or_empty_rpc_source_id");
         }
         let got_script = obs
@@ -260,30 +300,38 @@ pub fn verify_multi_source_lock_consensus(
             .strip_prefix("0x")
             .unwrap_or(obs.script_pubkey_hex.trim())
             .to_ascii_lowercase();
-        let tx_clean = obs.txid.trim();
+        let tx_clean = obs
+            .txid
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(obs.txid.trim())
+            .to_ascii_lowercase();
         if tx_clean.len() == 64
-            && hex::decode(tx_clean).is_ok()
+            && hex::decode(&tx_clean).is_ok()
+            && obs.confirmed_height > 0
             && got_script == want_script
             && obs.confirmations >= expected_min_confirmations
             && obs.locked_atomic_units >= expected_min_amount
         {
-            valid.push(obs);
+            valid.push((obs.clone(), tx_clean));
         }
     }
 
     let total_sources = observations.len();
-    for cand in &valid {
+    for (cand, cand_tx) in &valid {
         let agreeing = valid
             .iter()
-            .filter(|o| {
-                o.txid.eq_ignore_ascii_case(&cand.txid)
+            .filter(|(o, o_tx)| {
+                o_tx == cand_tx
                     && o.vout == cand.vout
                     && o.confirmed_height == cand.confirmed_height
                     && o.locked_atomic_units == cand.locked_atomic_units
             })
             .count();
         if agreeing * 2 > total_sources {
-            return Ok((*cand).clone());
+            let mut out = cand.clone();
+            out.txid = cand_tx.clone();
+            return Ok(out);
         }
     }
     Err("lock_consensus_not_reached")

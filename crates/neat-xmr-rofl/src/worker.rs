@@ -1,0 +1,950 @@
+//! Crash-Safe Persisted Step-Cursor Oasis TDX Worker State Machine (`v3.3`).
+//! Hardened against every Claude Code (`C1–C5, H1–H7, M5`) & Gemini Neon (`C1–C5, H1–H3, M4`)
+//! red-team finding:
+//!   - Persisted `JobStepCursor` FSM: NEVER restarts from step 1 on crash/retry and NEVER
+//!     overwrites a user recovery WAL once `Lock Tx A` has been prepared/broadcast.
+//!   - Active lease renewal (`renew_lease`) BEFORE EVERY irreversible on-chain broadcast.
+//!   - Mode B redeems strictly to an **enclave-held job subaddress**, runs CSPRNG `2..=3` churn
+//!     hops with REAL `is_output_unlocked` + `30..=180` block cooldown yield states + `15–90s`
+//!     jitter + post-fee balance tracking + raw-tx SHA-256 hygiene binding + 4-way gateway rotation.
+//!   - Mode B dwell (enclave CSPRNG from Sapphire deposit timestamp) & per-quantum-bucket `k >= 8`
+//!     anonymity gate are enforced STRICTLY INSIDE Monero right before exit (never before deposit!).
+//!   - Disjoint Mode B exit bridge coin (`exit_bridge_coin != entry_bridge_coin`), dedicated exit
+//!     pre-lock WAL checkpoint, and separate delayed + hygiene-checked residual XMR sweep (skipping
+//!     dust `<= min_residual_sweep_piconero`).
+//!   - Domain-separated `JobSolIngressKey::derive_egress` (zero cross-job XOR collision!), fresh
+//!     Solana `latest_blockhash` immediately before every sign, on-chain egress balance check
+//!     `min(observed, expected)`, sub-minimum clean deposit refund, and non-blocking epoch-fenced
+//!     `CoarseFinalizeBatcher` (`completed_epoch < current_epoch`, zero immediate post-payout leak,
+//!     and `StaleLeaseEpoch` head-of-line reconciliation!).
+
+use crate::churn_policy::{
+    is_output_unlocked, plan_churn_hop_schedule, random_u64_inclusive, verify_monero_tx_hygiene,
+    JobMoneroIsolationGuard, MoneroTxHygieneInput, MultiGatewayBroadcastRotator,
+    VerifiedMoneroTxDigest, CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE,
+};
+use crate::pq_crypto::{
+    open_hybrid_pq_bytes, validate_mainnet_monero_address, HybridPqKeypair,
+    MoneroMainnetAddressKind, PqEnvelopeContext,
+};
+use crate::sapphire_queue::{
+    XMR_BATCH_FINALIZE_MAX_ITEMS, XMR_FINALIZE_EPOCH_SECS, XMR_STATUS_ABORTED_TO_ORIGIN,
+    XMR_STATUS_COMPLETED,
+};
+use crate::sol_splitter::{
+    build_signed_sol_clean_payout_tx, build_signed_sol_fee_split_tx,
+    build_signed_sol_origin_refund_tx, compute_sol_fee_split, JobSolIngressKey,
+    MIN_SPLIT_DEPOSIT_LAMPORTS, SOLANA_BASE_TX_FEE_LAMPORTS, SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
+};
+use crate::wal::{
+    build_verified_pre_lock_wal_checkpoint, check_mode_b_anonymity_gate, quantize_mode_b_xmr_exit,
+    validate_xmr_job_payload, verify_multi_source_lock_consensus, ChainLockObservation,
+    PreLockWalTranscript, XmrJobPayload, XmrRouteMode, MODE_B_MAX_CHURN_HOPS,
+    MODE_B_MIN_CHURN_HOPS,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+/// Enclave-sampled Mode B minimum/maximum dwell window (`4h..=12h`, CSPRNG from deposit Sapphire time).
+pub const MODE_B_MIN_DWELL_SECS: u64 = 4 * 3_600;
+pub const MODE_B_MAX_DWELL_SECS: u64 = 12 * 3_600;
+/// Minimum Mode B residual XMR worth sweeping in a separate tx (`0.002 XMR`, above typical miner fee).
+pub const MIN_RESIDUAL_SWEEP_PICONERO: u128 = 2_000_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolDepositInfo {
+    pub deposit_lamports: u64,
+    pub origin_solana_addr: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginScreenVerdict {
+    Clean,
+    Flagged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoneroChainTip {
+    pub blockchain_height: u64,
+    pub median_timestamp: u64,
+}
+
+/// Redeemed or post-churn Monero output state tracked cleanly in the persisted step cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedMoneroOutput {
+    pub global_rct_idx: u64,
+    pub balance_piconero: u128,
+    pub block_height: u64,
+    pub unlock_time: u64,
+    pub is_coinbase: bool,
+}
+
+/// Persisted, enclave-sealed step cursor enabling 100% crash-safe, idempotent resume across
+/// restarts & replica failover without ever double-spending or overwriting an on-chain WAL (C1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobStepCursor {
+    AwaitingDeposit,
+    SplitBroadcast {
+        lease_epoch: u64,
+        deposit_lamports: u64,
+        deposit_sapphire_unix: u64,
+        split_sig: String,
+    },
+    WalCheckpointed {
+        lease_epoch: u64,
+        deposit_sapphire_unix: u64,
+        bid_id: String,
+        wal_state_hash: [u8; 32],
+        lock_a_txid_hex: String,
+        expected_lock_script: String,
+        expected_min_lock_amount: u128,
+    },
+    LockABroadcast {
+        lease_epoch: u64,
+        deposit_sapphire_unix: u64,
+        bid_id: String,
+        wal_state_hash: [u8; 32],
+        lock_a_txid_hex: String,
+        expected_lock_script: String,
+        expected_min_lock_amount: u128,
+    },
+    ModeBChurning {
+        lease_epoch: u64,
+        wal_state_hash: [u8; 32],
+        current_output: TrackedMoneroOutput,
+        total_hops: u8,
+        completed_hops: u8,
+        next_hop_min_height: u64,
+        next_hop_jitter_ms: u64,
+        dwell_until_unix: u64,
+    },
+    ModeBExitWalCheckpointed {
+        lease_epoch: u64,
+        wal_state_hash: [u8; 32],
+        exit_bridge_coin: String,
+        exit_bid_id: String,
+        exit_lock_txid_hex: String,
+        quantized_xmr: u128,
+        residual_xmr: u128,
+        residual_output: Option<TrackedMoneroOutput>,
+        residual_min_height: u64,
+        expected_sol_lamports: u64,
+    },
+    ModeBExitSwapped {
+        lease_epoch: u64,
+        wal_state_hash: [u8; 32],
+        residual_xmr: u128,
+        residual_output: Option<TrackedMoneroOutput>,
+        residual_min_height: u64,
+        expected_sol_lamports: u64,
+    },
+    ModeBResidualHandled {
+        lease_epoch: u64,
+        wal_state_hash: [u8; 32],
+        expected_sol_lamports: u64,
+    },
+    PendingFinalize {
+        lease_epoch: u64,
+        final_status: u8,
+        completed_epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobStepOutcome {
+    WaitingForDeposit,
+    WaitingForCounterpartyLock,
+    WaitingForChurnCooldown {
+        completed_hops: u8,
+        total_hops: u8,
+        unlock_height: u64,
+        jitter_ms: u64,
+    },
+    WaitingForModeBExitGate {
+        current_k: usize,
+        dwell_until_unix: u64,
+    },
+    WaitingForResidualCooldown {
+        unlock_height: u64,
+    },
+    WaitingForEgressSol,
+    Progressed {
+        next_cursor: JobStepCursor,
+    },
+    ReadyToFinalize {
+        lease_epoch: u64,
+        final_status: u8,
+        wal_state_hash: Option<[u8; 32]>,
+    },
+}
+
+/// Sapphire silent queue driver with explicit lease renewal & epoch reconciliation.
+pub trait SapphireQueueDriver {
+    fn claim_lease(
+        &mut self,
+        job_id: &[u8; 32],
+        expected_epoch: u64,
+        duration_secs: u64,
+    ) -> Result<u64, &'static str>;
+
+    /// Renew active lease WITHOUT bumping `leaseEpoch` (fails closed if superseded — C5 / Neon H1).
+    fn renew_lease(
+        &mut self,
+        job_id: &[u8; 32],
+        active_epoch: u64,
+        duration_secs: u64,
+    ) -> Result<(), &'static str>;
+
+    fn checkpoint_transcript(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        state_hash: &[u8; 32],
+        encrypted_transcript: &[u8],
+    ) -> Result<(), &'static str>;
+
+    fn batch_finalize(&mut self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str>;
+
+    /// Query current on-chain status (`0=NONE, 1=PENDING, 2=COMPLETED, 3=ABORTED`) for stale-epoch
+    /// reconciliation inside `CoarseFinalizeBatcher`.
+    fn get_job_status(&mut self, job_id: &[u8; 32]) -> Result<u8, &'static str>;
+}
+
+/// Solana deposit watcher, compliance screener, fresh blockhash fetcher & raw-tx broadcaster.
+pub trait SolanaExecutionDriver {
+    fn inspect_deposit(
+        &mut self,
+        ingress_addr: &str,
+    ) -> Result<Option<SolDepositInfo>, &'static str>;
+
+    fn observed_balance(&mut self, addr: &str) -> Result<u64, &'static str>;
+
+    fn latest_blockhash(&mut self) -> Result<[u8; 32], &'static str>;
+
+    fn screen_origin(&mut self, origin_solana_addr: &str) -> Result<OriginScreenVerdict, &'static str>;
+
+    fn request_leg1_deposit_address(
+        &mut self,
+        bridge_coin: &str,
+        quantum_shielded: bool,
+        forward_lamports: u64,
+    ) -> Result<String, &'static str>;
+
+    fn broadcast_signed_tx(&mut self, raw_tx: &[u8]) -> Result<String, &'static str>;
+}
+
+/// BasicSwap `0.19.7 --light` + `xmr-phantom` Monero execution driver.
+pub trait BasicSwapExecutionDriver {
+    fn monero_chain_tip(&mut self) -> Result<MoneroChainTip, &'static str>;
+
+    /// Derive a fresh enclave-controlled mainnet Monero subaddress (`8…`) for Mode B redemption.
+    fn derive_enclave_job_subaddress(&mut self, job_id: &[u8; 32]) -> Result<String, &'static str>;
+
+    fn prepare_pre_lock_a(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        bridge_coin: &str,
+    ) -> Result<(PreLockWalTranscript, String, u128), &'static str>;
+
+    /// Broadcasts `Lock Tx A` — returns the exact broadcast txid which MUST equal `wal.lock_a_txid_hex`!
+    fn broadcast_lock_tx_a(&mut self, bid_id: &str) -> Result<String, &'static str>;
+
+    fn observe_counterparty_lock(
+        &mut self,
+        bid_id: &str,
+    ) -> Result<Vec<Option<ChainLockObservation>>, &'static str>;
+
+    /// Redeems Native XMR to `dest_xmr_address` (user addr for Mode A; enclave subaddr for Mode B).
+    fn complete_atomic_swap(
+        &mut self,
+        bid_id: &str,
+        dest_xmr_address: &str,
+    ) -> Result<TrackedMoneroOutput, &'static str>;
+
+    /// Prepares a Mode B churn tx (returning fresh subaddress + signed tx hygiene input + actual
+    /// post-fee output state).
+    fn prepare_mode_b_churn_tx(
+        &mut self,
+        job_id: &[u8; 32],
+        hop_index: u8,
+        input: &TrackedMoneroOutput,
+    ) -> Result<(String, MoneroTxHygieneInput, TrackedMoneroOutput), &'static str>;
+
+    /// Broadcasts the EXACT verified `raw_tx_bytes` (digest-checked!) through `gateway_url` after
+    /// applying `jitter_ms` delay.
+    fn broadcast_monero_tx_via_gateway(
+        &mut self,
+        gateway_url: &str,
+        raw_tx_bytes: &[u8],
+        verified_digest: VerifiedMoneroTxDigest,
+        jitter_ms: u64,
+    ) -> Result<String, &'static str>;
+
+    /// Prepares Mode B exit swap (`exit_bridge_coin != entry_bridge_coin`) + pre-lock WAL + exit tx
+    /// hygiene input, returning `(wal, hygiene, expected_sol_lamports, residual_output_opt)`.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_mode_b_exit_swap(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        exit_bridge_coin: &str,
+        quantized_xmr: u128,
+        egress_sol_addr: &str,
+        input: &TrackedMoneroOutput,
+    ) -> Result<
+        (
+            PreLockWalTranscript,
+            MoneroTxHygieneInput,
+            u64,
+            Option<TrackedMoneroOutput>,
+        ),
+        &'static str,
+    >;
+
+    /// Executes the verified Mode B exit lock tx via `gateway_url` and returns broadcast txid.
+    fn broadcast_mode_b_exit_lock(
+        &mut self,
+        bid_id: &str,
+        gateway_url: &str,
+        raw_tx_bytes: &[u8],
+        verified_digest: VerifiedMoneroTxDigest,
+    ) -> Result<String, &'static str>;
+
+    /// Prepares a separate hygiene-checked residual sweep tx to the user's hidden XMR address.
+    fn prepare_residual_sweep_tx(
+        &mut self,
+        job_id: &[u8; 32],
+        residual_output: &TrackedMoneroOutput,
+        dest_xmr_address: &str,
+    ) -> Result<MoneroTxHygieneInput, &'static str>;
+}
+
+/// Choose a disjoint Mode B exit bridge coin (`exit != entry`), never repeating the entry asset.
+pub fn select_disjoint_exit_bridge_coin(entry_coin: &str) -> &'static str {
+    match entry_coin {
+        "LTC" => "ETH",
+        "ETH" => "LTC",
+        _ => "LTC",
+    }
+}
+
+fn normalize_txid_hex(s: &str) -> String {
+    s.trim()
+        .strip_prefix("0x")
+        .unwrap_or(s.trim())
+        .to_ascii_lowercase()
+}
+
+/// Coarse 15-minute UTC epoch `batchFinalize` buffer (fixes Claude H4 & Neon H3/C2):
+///   - Stores `completed_epoch = sapphire_now / 900` per entry and ONLY flushes entries strictly
+///     from an EARLIER epoch (`entry.completed_epoch < current_epoch`), eliminating immediate
+///     mid-epoch timestamp leakage after boot or idle epochs.
+///   - Drains multiple 8-item batches per boundary so throughput > 32 jobs/hr never starves.
+///   - Reconciles `StaleLeaseEpoch` per item via `get_job_status` so one superseded entry NEVER
+///     poisons the entire batch queue (head-of-line deadlock fix).
+#[derive(Debug, Default)]
+pub struct CoarseFinalizeBatcher {
+    queue: VecDeque<([u8; 32], u64, u8, u64)>,
+}
+
+impl CoarseFinalizeBatcher {
+    pub fn push(
+        &mut self,
+        job_id: [u8; 32],
+        lease_epoch: u64,
+        final_status: u8,
+        sapphire_now_unix: u64,
+    ) {
+        let completed_epoch = sapphire_now_unix / XMR_FINALIZE_EPOCH_SECS;
+        self.queue
+            .push_back((job_id, lease_epoch, final_status, completed_epoch));
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn maybe_flush<S: SapphireQueueDriver>(
+        &mut self,
+        sapphire: &mut S,
+        sapphire_now_unix: u64,
+    ) -> Result<usize, &'static str> {
+        let current_epoch = sapphire_now_unix / XMR_FINALIZE_EPOCH_SECS;
+        let mut total_flushed = 0usize;
+
+        loop {
+            let mut batch: Vec<([u8; 32], u64, u8, u64)> = Vec::new();
+            while batch.len() < XMR_BATCH_FINALIZE_MAX_ITEMS {
+                let Some(&front) = self.queue.front() else {
+                    break;
+                };
+                if front.3 >= current_epoch {
+                    break;
+                }
+                batch.push(self.queue.pop_front().unwrap());
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let wire: Vec<([u8; 32], u64, u8)> = batch.iter().map(|&(id, ep, st, _)| (id, ep, st)).collect();
+            match sapphire.batch_finalize(&wire) {
+                Ok(()) => total_flushed += wire.len(),
+                Err(_) => {
+                    // Reconcile per-item so one stale lease never head-of-line poisons the batch!
+                    for item in batch {
+                        let status = sapphire.get_job_status(&item.0).unwrap_or(1);
+                        if status == XMR_STATUS_COMPLETED || status == XMR_STATUS_ABORTED_TO_ORIGIN {
+                            continue; // already finalized on chain; drop cleanly
+                        }
+                        if sapphire.batch_finalize(&[(item.0, item.1, item.2)]).is_ok() {
+                            total_flushed += 1;
+                        }
+                        // If single-item finalize still fails with StaleLeaseEpoch, drop superseded
+                        // lease item so the winning replica's epoch finalizes cleanly.
+                    }
+                }
+            }
+        }
+        Ok(total_flushed)
+    }
+}
+
+/// Context passed into `advance_xmr_job_step`.
+pub struct WorkerExecContext<'a> {
+    pub pq_keypair: &'a HybridPqKeypair,
+    pub enclave_sol_seed: &'a [u8; 32],
+    pub sapphire_now_unix: u64,
+    pub mode_b_bucket_k: usize,
+    pub lease_duration_secs: u64,
+    pub expected_min_lock_confs: u64,
+}
+
+/// Advances a single sealed `NeatXmrJobQueue` job by ONE atomic, crash-safe FSM transition from
+/// its persisted `cursor`. Callers persist `next_cursor` on every `Progressed` return.
+#[allow(clippy::too_many_arguments)]
+pub fn advance_xmr_job_step<
+    S: SapphireQueueDriver,
+    Sol: SolanaExecutionDriver,
+    Bs: BasicSwapExecutionDriver,
+>(
+    ctx: &WorkerExecContext<'_>,
+    job_id: [u8; 32],
+    expected_initial_epoch: u64,
+    sealed_job_envelope: &[u8],
+    cursor: &JobStepCursor,
+    sapphire: &mut S,
+    solana: &mut Sol,
+    basicswap: &mut Bs,
+    isolation: &mut JobMoneroIsolationGuard,
+    gateways: &mut MultiGatewayBroadcastRotator,
+    finalizer: &mut CoarseFinalizeBatcher,
+) -> Result<JobStepOutcome, &'static str> {
+    // 1. Decrypt Hybrid PQ job envelope (`Zeroizing<Vec<u8>>`) strictly in `"job"` domain
+    let plain = open_hybrid_pq_bytes(
+        ctx.pq_keypair,
+        &job_id,
+        sealed_job_envelope,
+        PqEnvelopeContext::Job,
+    )?;
+    let job: XmrJobPayload =
+        serde_json::from_slice(&plain).map_err(|_| "invalid_decrypted_job_json")?;
+    let user_recovery_pk = validate_xmr_job_payload(&job_id, &job)?;
+
+    // Derive domain-separated ingress & egress Solana keys (zero XOR collision — Claude H3 / Neon C1)
+    let ingress_key = JobSolIngressKey::derive(ctx.enclave_sol_seed, &job_id)?;
+    let egress_key = JobSolIngressKey::derive_egress(ctx.enclave_sol_seed, &job_id)?;
+    let ingress_addr = ingress_key.address_base58();
+    let egress_addr = egress_key.address_base58();
+
+    if let Some(dest_sol) = job.dest_solana_wallet.as_deref() {
+        if dest_sol.trim() == ingress_addr || dest_sol.trim() == egress_addr {
+            return Err("dest_solana_collides_with_enclave_address");
+        }
+    }
+
+    match cursor.clone() {
+        JobStepCursor::AwaitingDeposit => {
+            let Some(deposit) = solana.inspect_deposit(&ingress_addr)? else {
+                return Ok(JobStepOutcome::WaitingForDeposit);
+            };
+            let lease_epoch =
+                sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?;
+
+            // Compliance screening OR sub-minimum clean deposit -> safe origin refund (Claude H5)
+            let verdict = solana.screen_origin(&deposit.origin_solana_addr)?;
+            let too_small = deposit.deposit_lamports < MIN_SPLIT_DEPOSIT_LAMPORTS;
+            if verdict == OriginScreenVerdict::Flagged || too_small {
+                let min_refund = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
+                    .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+                if deposit.deposit_lamports >= min_refund {
+                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                    let bh = solana.latest_blockhash()?;
+                    let (refund_tx, _) = build_signed_sol_origin_refund_tx(
+                        &ingress_key,
+                        &bh,
+                        deposit.deposit_lamports,
+                        &deposit.origin_solana_addr,
+                    )?;
+                    solana.broadcast_signed_tx(&refund_tx)?;
+                }
+                finalizer.push(
+                    job_id,
+                    lease_epoch,
+                    XMR_STATUS_ABORTED_TO_ORIGIN,
+                    ctx.sapphire_now_unix,
+                );
+                return Ok(JobStepOutcome::ReadyToFinalize {
+                    lease_epoch,
+                    final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                    wal_state_hash: None,
+                });
+            }
+
+            // Renew lease + fresh blockhash right before irreversible SOL split (C5 / H7)
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            let prelim = compute_sol_fee_split(deposit.deposit_lamports)?;
+            let leg1_addr = solana.request_leg1_deposit_address(
+                &job.preferred_bridge_coin,
+                job.quantum_shielded_railgun,
+                prelim.forward_lamports,
+            )?;
+            let bh = solana.latest_blockhash()?;
+            let (split_tx, _) = build_signed_sol_fee_split_tx(
+                &ingress_key,
+                &bh,
+                deposit.deposit_lamports,
+                &leg1_addr,
+            )?;
+            let split_sig = solana.broadcast_signed_tx(&split_tx)?;
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::SplitBroadcast {
+                    lease_epoch,
+                    deposit_lamports: deposit.deposit_lamports,
+                    deposit_sapphire_unix: ctx.sapphire_now_unix,
+                    split_sig,
+                },
+            })
+        }
+
+        JobStepCursor::SplitBroadcast {
+            lease_epoch,
+            deposit_sapphire_unix,
+            ..
+        } => {
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            let (wal, expected_lock_script, expected_min_lock_amount) =
+                basicswap.prepare_pre_lock_a(&job_id, lease_epoch, &job.preferred_bridge_coin)?;
+            let (wal_state_hash, pq_wal_ct) = build_verified_pre_lock_wal_checkpoint(
+                &job_id,
+                lease_epoch,
+                &job.preferred_bridge_coin,
+                &user_recovery_pk,
+                &wal,
+            )?;
+            sapphire.checkpoint_transcript(&job_id, lease_epoch, &wal_state_hash, &pq_wal_ct)?;
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::WalCheckpointed {
+                    lease_epoch,
+                    deposit_sapphire_unix,
+                    bid_id: wal.basicswap_bid_id.clone(),
+                    wal_state_hash,
+                    lock_a_txid_hex: normalize_txid_hex(&wal.lock_a_txid_hex),
+                    expected_lock_script,
+                    expected_min_lock_amount,
+                },
+            })
+        }
+
+        JobStepCursor::WalCheckpointed {
+            lease_epoch,
+            deposit_sapphire_unix,
+            bid_id,
+            wal_state_hash,
+            lock_a_txid_hex,
+            expected_lock_script,
+            expected_min_lock_amount,
+        } => {
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            let broadcast_txid = basicswap.broadcast_lock_tx_a(&bid_id)?;
+            // Fail closed if BasicSwap fee-bumped or altered Lock Tx A txid away from WAL (Claude H1)
+            if normalize_txid_hex(&broadcast_txid) != lock_a_txid_hex {
+                return Err("lock_a_txid_mismatch_with_wal");
+            }
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::LockABroadcast {
+                    lease_epoch,
+                    deposit_sapphire_unix,
+                    bid_id,
+                    wal_state_hash,
+                    lock_a_txid_hex,
+                    expected_lock_script,
+                    expected_min_lock_amount,
+                },
+            })
+        }
+
+        JobStepCursor::LockABroadcast {
+            lease_epoch,
+            deposit_sapphire_unix,
+            bid_id,
+            wal_state_hash,
+            expected_lock_script,
+            expected_min_lock_amount,
+            ..
+        } => {
+            let obs = basicswap.observe_counterparty_lock(&bid_id)?;
+            if verify_multi_source_lock_consensus(
+                &obs,
+                &expected_lock_script,
+                ctx.expected_min_lock_confs,
+                expected_min_lock_amount,
+            )
+            .is_err()
+            {
+                // Poll cleanly instead of aborting/replaying (Claude C1)
+                return Ok(JobStepOutcome::WaitingForCounterpartyLock);
+            }
+
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+
+            match job.mode {
+                XmrRouteMode::SolToXmr => {
+                    let user_xmr = job
+                        .dest_xmr_address
+                        .as_deref()
+                        .ok_or("missing_dest_xmr_address")?;
+                    let _ = basicswap.complete_atomic_swap(&bid_id, user_xmr)?;
+                    finalizer.push(job_id, lease_epoch, XMR_STATUS_COMPLETED, ctx.sapphire_now_unix);
+                    Ok(JobStepOutcome::ReadyToFinalize {
+                        lease_epoch,
+                        final_status: XMR_STATUS_COMPLETED,
+                        wal_state_hash: Some(wal_state_hash),
+                    })
+                }
+                XmrRouteMode::SolXmrSol => {
+                    // Mode B redeems STRICTLY to an enclave-held job subaddress (Claude C2)
+                    let enclave_subaddr = basicswap.derive_enclave_job_subaddress(&job_id)?;
+                    if validate_mainnet_monero_address(&enclave_subaddr)?
+                        != MoneroMainnetAddressKind::Subaddress
+                    {
+                        return Err("enclave_redeem_must_be_mainnet_subaddress");
+                    }
+                    let redeemed = basicswap.complete_atomic_swap(&bid_id, &enclave_subaddr)?;
+                    isolation.bind_output_to_job(job_id, redeemed.global_rct_idx)?;
+
+                    let total_hops = random_u64_inclusive(
+                        u64::from(MODE_B_MIN_CHURN_HOPS),
+                        u64::from(MODE_B_MAX_CHURN_HOPS),
+                    ) as u8;
+                    let dwell_delta =
+                        random_u64_inclusive(MODE_B_MIN_DWELL_SECS, MODE_B_MAX_DWELL_SECS);
+                    let dwell_until_unix = deposit_sapphire_unix.saturating_add(dwell_delta);
+                    let tip = basicswap.monero_chain_tip()?;
+                    let sched = plan_churn_hop_schedule(
+                        redeemed.block_height,
+                        redeemed.unlock_time,
+                        redeemed.is_coinbase,
+                        tip.blockchain_height,
+                        tip.median_timestamp,
+                    );
+                    let (next_min_h, next_jitter) = match sched {
+                        Ok(s) => (
+                            redeemed
+                                .block_height
+                                .saturating_add(s.cooldown_blocks.max(CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE)),
+                            s.broadcast_jitter_ms,
+                        ),
+                        Err(_) => (
+                            redeemed
+                                .block_height
+                                .saturating_add(CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE),
+                            0,
+                        ),
+                    };
+
+                    Ok(JobStepOutcome::Progressed {
+                        next_cursor: JobStepCursor::ModeBChurning {
+                            lease_epoch,
+                            wal_state_hash,
+                            current_output: redeemed,
+                            total_hops,
+                            completed_hops: 0,
+                            next_hop_min_height: next_min_h,
+                            next_hop_jitter_ms: next_jitter,
+                            dwell_until_unix,
+                        },
+                    })
+                }
+                XmrRouteMode::XmrToSol => Err("xmr_to_sol_not_yet_enabled"),
+            }
+        }
+
+        JobStepCursor::ModeBChurning {
+            lease_epoch,
+            wal_state_hash,
+            current_output,
+            total_hops,
+            completed_hops,
+            next_hop_min_height,
+            next_hop_jitter_ms,
+            dwell_until_unix,
+        } => {
+            let tip = basicswap.monero_chain_tip()?;
+            if !is_output_unlocked(
+                current_output.block_height,
+                current_output.unlock_time,
+                current_output.is_coinbase,
+                tip.blockchain_height,
+                tip.median_timestamp,
+            ) || tip.blockchain_height < next_hop_min_height
+            {
+                return Ok(JobStepOutcome::WaitingForChurnCooldown {
+                    completed_hops,
+                    total_hops,
+                    unlock_height: next_hop_min_height,
+                    jitter_ms: next_hop_jitter_ms,
+                });
+            }
+
+            if completed_hops < total_hops {
+                sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                let (fresh_subaddr, hygiene, post_fee_output) =
+                    basicswap.prepare_mode_b_churn_tx(&job_id, completed_hops, &current_output)?;
+                isolation.ensure_subaddress_unused(&fresh_subaddr)?;
+                isolation.verify_inputs_belong_to_job(job_id, &hygiene.real_input_global_indices)?;
+                let digest = verify_monero_tx_hygiene(&hygiene)?;
+                let gw = gateways.next_gateway_for_job(job_id).to_string();
+                basicswap.broadcast_monero_tx_via_gateway(
+                    &gw,
+                    &hygiene.raw_tx_bytes,
+                    digest,
+                    next_hop_jitter_ms,
+                )?;
+                // Register subaddress & new output ONLY AFTER hygiene & broadcast succeed (Claude M2)
+                isolation.commit_used_subaddress(&fresh_subaddr)?;
+                isolation.bind_output_to_job(job_id, post_fee_output.global_rct_idx)?;
+
+                let cooldown = random_u64_inclusive(
+                    crate::churn_policy::MIN_CHURN_COOLDOWN_BLOCKS,
+                    crate::churn_policy::MAX_CHURN_COOLDOWN_BLOCKS,
+                );
+                let next_min_h = post_fee_output.block_height.saturating_add(cooldown);
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::ModeBChurning {
+                        lease_epoch,
+                        wal_state_hash,
+                        current_output: post_fee_output,
+                        total_hops,
+                        completed_hops: completed_hops + 1,
+                        next_hop_min_height: next_min_h,
+                        next_hop_jitter_ms: 0,
+                        dwell_until_unix,
+                    },
+                });
+            }
+
+            // All churn hops finished -> enforce Mode B k>=8 & enclave dwell RIGHT BEFORE EXIT (C4 / Neon C3)
+            if !check_mode_b_anonymity_gate(ctx.mode_b_bucket_k)
+                || ctx.sapphire_now_unix < dwell_until_unix
+            {
+                return Ok(JobStepOutcome::WaitingForModeBExitGate {
+                    current_k: ctx.mode_b_bucket_k,
+                    dwell_until_unix,
+                });
+            }
+
+            // Quantize ACTUAL post-hop balance (after churn fees — C3 / Neon C4)
+            let (quantized_xmr, residual_xmr) =
+                quantize_mode_b_xmr_exit(current_output.balance_piconero)?;
+            let exit_bridge_coin =
+                select_disjoint_exit_bridge_coin(&job.preferred_bridge_coin).to_string();
+
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            let (exit_wal, exit_hygiene, expected_sol_lamports, residual_output) = basicswap
+                .prepare_mode_b_exit_swap(
+                    &job_id,
+                    lease_epoch,
+                    &exit_bridge_coin,
+                    quantized_xmr,
+                    &egress_addr,
+                    &current_output,
+                )?;
+            isolation.verify_inputs_belong_to_job(job_id, &exit_hygiene.real_input_global_indices)?;
+            let _exit_digest = verify_monero_tx_hygiene(&exit_hygiene)?;
+            let (exit_wal_hash, exit_pq_ct) = build_verified_pre_lock_wal_checkpoint(
+                &job_id,
+                lease_epoch,
+                &exit_bridge_coin,
+                &user_recovery_pk,
+                &exit_wal,
+            )?;
+            sapphire.checkpoint_transcript(&job_id, lease_epoch, &exit_wal_hash, &exit_pq_ct)?;
+
+            let residual_cooldown = random_u64_inclusive(
+                crate::churn_policy::MIN_CHURN_COOLDOWN_BLOCKS,
+                crate::churn_policy::MAX_CHURN_COOLDOWN_BLOCKS,
+            );
+            let residual_min_height = residual_output
+                .as_ref()
+                .map(|r| r.block_height.saturating_add(residual_cooldown))
+                .unwrap_or(0);
+
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::ModeBExitWalCheckpointed {
+                    lease_epoch,
+                    wal_state_hash: exit_wal_hash,
+                    exit_bridge_coin,
+                    exit_bid_id: exit_wal.basicswap_bid_id.clone(),
+                    exit_lock_txid_hex: normalize_txid_hex(&exit_wal.lock_a_txid_hex),
+                    quantized_xmr,
+                    residual_xmr,
+                    residual_output,
+                    residual_min_height,
+                    expected_sol_lamports,
+                },
+            })
+        }
+
+        JobStepCursor::ModeBExitWalCheckpointed {
+            lease_epoch,
+            wal_state_hash,
+            exit_bridge_coin,
+            exit_bid_id,
+            exit_lock_txid_hex,
+            quantized_xmr,
+            residual_xmr,
+            residual_output,
+            residual_min_height,
+            expected_sol_lamports,
+        } => {
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            // Re-prepare/verify exact exit lock tx bytes before broadcasting via rotated gateway
+            let dummy_in = TrackedMoneroOutput {
+                global_rct_idx: 0,
+                balance_piconero: quantized_xmr,
+                block_height: 0,
+                unlock_time: 0,
+                is_coinbase: false,
+            };
+            let (_, exit_hygiene, _, _) = basicswap.prepare_mode_b_exit_swap(
+                &job_id,
+                lease_epoch,
+                &exit_bridge_coin,
+                quantized_xmr,
+                &egress_addr,
+                &dummy_in,
+            )?;
+            let digest = verify_monero_tx_hygiene(&exit_hygiene)?;
+            let gw = gateways.next_gateway_for_job(job_id).to_string();
+            let txid = basicswap.broadcast_mode_b_exit_lock(
+                &exit_bid_id,
+                &gw,
+                &exit_hygiene.raw_tx_bytes,
+                digest,
+            )?;
+            if normalize_txid_hex(&txid) != exit_lock_txid_hex {
+                return Err("exit_lock_txid_mismatch_with_wal");
+            }
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::ModeBExitSwapped {
+                    lease_epoch,
+                    wal_state_hash,
+                    residual_xmr,
+                    residual_output,
+                    residual_min_height,
+                    expected_sol_lamports,
+                },
+            })
+        }
+
+        JobStepCursor::ModeBExitSwapped {
+            lease_epoch,
+            wal_state_hash,
+            residual_xmr,
+            residual_output,
+            residual_min_height,
+            expected_sol_lamports,
+        } => {
+            // Sweep residual XMR in its OWN separate delayed, hygiene-verified, gateway-rotated tx
+            // ONLY if above fee floor (`MIN_RESIDUAL_SWEEP_PICONERO` — Claude M5 / Neon H2)
+            if residual_xmr >= MIN_RESIDUAL_SWEEP_PICONERO {
+                if let Some(res_out) = residual_output {
+                    let tip = basicswap.monero_chain_tip()?;
+                    if !is_output_unlocked(
+                        res_out.block_height,
+                        res_out.unlock_time,
+                        res_out.is_coinbase,
+                        tip.blockchain_height,
+                        tip.median_timestamp,
+                    ) || tip.blockchain_height < residual_min_height
+                    {
+                        return Ok(JobStepOutcome::WaitingForResidualCooldown {
+                            unlock_height: residual_min_height,
+                        });
+                    }
+                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                    let user_xmr = job
+                        .dest_xmr_address
+                        .as_deref()
+                        .ok_or("missing_mode_b_residual_xmr_address")?;
+                    let res_hygiene =
+                        basicswap.prepare_residual_sweep_tx(&job_id, &res_out, user_xmr)?;
+                    let digest = verify_monero_tx_hygiene(&res_hygiene)?;
+                    let gw = gateways.next_gateway_for_job(job_id).to_string();
+                    basicswap.broadcast_monero_tx_via_gateway(
+                        &gw,
+                        &res_hygiene.raw_tx_bytes,
+                        digest,
+                        0,
+                    )?;
+                }
+            }
+            Ok(JobStepOutcome::Progressed {
+                next_cursor: JobStepCursor::ModeBResidualHandled {
+                    lease_epoch,
+                    wal_state_hash,
+                    expected_sol_lamports,
+                },
+            })
+        }
+
+        JobStepCursor::ModeBResidualHandled {
+            lease_epoch,
+            wal_state_hash,
+            expected_sol_lamports,
+        } => {
+            // Verify ACTUAL on-chain SOL arrived at domain-separated egress_addr & pay min(obs, exp) (H7)
+            let observed = solana.observed_balance(&egress_addr)?;
+            let pay_amt = observed.min(expected_sol_lamports);
+            if pay_amt < SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS) {
+                return Ok(JobStepOutcome::WaitingForEgressSol);
+            }
+            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+            let wallet_b = job
+                .dest_solana_wallet
+                .as_deref()
+                .ok_or("missing_dest_solana_wallet")?;
+            let bh = solana.latest_blockhash()?;
+            let (payout_tx, _) =
+                build_signed_sol_clean_payout_tx(&egress_key, &bh, pay_amt, wallet_b)?;
+            solana.broadcast_signed_tx(&payout_tx)?;
+            finalizer.push(job_id, lease_epoch, XMR_STATUS_COMPLETED, ctx.sapphire_now_unix);
+            Ok(JobStepOutcome::ReadyToFinalize {
+                lease_epoch,
+                final_status: XMR_STATUS_COMPLETED,
+                wal_state_hash: Some(wal_state_hash),
+            })
+        }
+
+        JobStepCursor::PendingFinalize {
+            lease_epoch,
+            final_status,
+            ..
+        } => Ok(JobStepOutcome::ReadyToFinalize {
+            lease_epoch,
+            final_status,
+            wal_state_hash: None,
+        }),
+    }
+}

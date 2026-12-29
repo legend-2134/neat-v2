@@ -79,10 +79,28 @@ impl JobSolIngressKey {
     /// Deterministically derive a single-use per-job Solana deposit keypair from the enclave KMS seed
     /// and 32-byte `job_id` (identical across attested ROFL replicas).
     pub fn derive(enclave_sol_seed: &[u8; 32], job_id: &[u8; 32]) -> Result<Self, &'static str> {
+        Self::derive_with_domain(b"neat-xmr-sol-ingress-v32", enclave_sol_seed, job_id)
+    }
+
+    /// Deterministically derive an independent single-use Mode B Solana egress keypair using an
+    /// isolated HKDF salt domain (`neat-xmr-sol-egress-v33`) so egress keys can NEVER collide with
+    /// any ingress key for any `job_id` (fixes Claude H3).
+    pub fn derive_egress(
+        enclave_sol_seed: &[u8; 32],
+        job_id: &[u8; 32],
+    ) -> Result<Self, &'static str> {
+        Self::derive_with_domain(b"neat-xmr-sol-egress-v33", enclave_sol_seed, job_id)
+    }
+
+    fn derive_with_domain(
+        salt: &[u8],
+        enclave_sol_seed: &[u8; 32],
+        job_id: &[u8; 32],
+    ) -> Result<Self, &'static str> {
         if *job_id == [0u8; 32] {
             return Err("zero_job_id");
         }
-        let hk = Hkdf::<Sha256>::new(Some(b"neat-xmr-sol-ingress-v32"), enclave_sol_seed);
+        let hk = Hkdf::<Sha256>::new(Some(salt), enclave_sol_seed);
         let mut sk_bytes = [0u8; 32];
         hk.expand(job_id, &mut sk_bytes).map_err(|_| "hkdf_err")?;
         let sk = SigningKey::from_bytes(&sk_bytes);

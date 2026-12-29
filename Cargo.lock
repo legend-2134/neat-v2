@@ -2466,6 +2466,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3",
+ "zeroize",
 ]
 
 [[package]]
@@ -2735,6 +2736,7 @@ dependencies = [
  "axum 0.7.9",
  "bs58",
  "clap",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "hkdf",
@@ -2743,6 +2745,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tiny-keccak",
  "tokio",
  "ureq",

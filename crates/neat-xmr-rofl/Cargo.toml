@@ -3,21 +3,23 @@ name = "neat-xmr-rofl"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Neat v3.2 Post-Quantum HNDL-Resistant Native Monero (XMR) Oasis ROFL TDX Enclave Supervisor"
+description = "Neat v3.3 Post-Quantum HNDL-Resistant Native Monero (XMR) Oasis ROFL TDX Enclave Supervisor"
 
 [dependencies]
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 axum = "0.7"
 bs58 = "0.5"
 clap = { version = "4.5", features = ["derive", "env"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["precomputed-tables"] }
 ed25519-dalek = { version = "2.1", features = ["zeroize"] }
 hex = "0.4"
 hkdf = "0.12"
-ml-kem = { version = "0.2", features = ["deterministic"] }
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+subtle = "2.6"
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 ureq = { version = "2.12", features = ["json"] }
