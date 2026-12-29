@@ -1,9 +1,9 @@
-# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.4.2 True Any-Amount + Dual-Gate Solana Origin KYT + Auto Solana Origin Refund + 1->1 Auto-Stagger + 100-Wallet Splits).
+# Oasis ROFL runtime compose manifest for `neat-rofl` (Sapphire Mainnet v2.5.1 Zero-Leak Silent Edition: Zero Sapphire Events + Auth-Gated Queue + 15m Epoch Batch Finalize + Coarse 6h/48h Arbitrum Timestamps + Quantized Whole-Dollar Unshields + Unique Per-Leg Mayan Trader EOA + Epoch-Aligned Dwell + Dual-Gate Solana Origin KYT + Auto Solana Origin Refund + 1->1 Auto-Stagger + 100-Wallet Splits).
 # Pinned immutable linux/amd64 SHA-256 digest — never use `:latest` tags in TDX enclaves.
 
 services:
   neat-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:7d1f810eb79233ca39b9ad2f603be1e707b06df4eaaef132741290f7113a2d15"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:32bd22ba1110e7502b09c5fcc61d7a5ce8e81ce3c8b03845d29ba166436b66c7"
     platform: linux/amd64
     # Oasis `rofl-containers` v0.12.0 binds `/run/rofl-appd.sock` as root:root (0755, no chmod),
     # which requires owner write permission (`user: 0:0`) to connect while preserving `read_only`,
@@ -27,7 +27,7 @@ services:
       - RUST_BACKTRACE=0
       - RAYON_NUM_THREADS=2
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
-      - SAPPHIRE_JOB_QUEUE=0x0571Bb4F988412E3d574df5f98E171a155ef84dd
+      - SAPPHIRE_JOB_QUEUE=0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3
       - ARB_RPC_URL=https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com,https://arbitrum.drpc.org,https://1rpc.io/arb
       - ETH_RPC_URL=https://ethereum-rpc.publicnode.com,https://eth.drpc.org,https://1rpc.io/eth,https://eth.llamarpc.com
       - ETH_PRIVATE_RPC_URL=https://rpc.flashbots.net/fast,https://rpc.mevblocker.io/fast,https://ethereum-rpc.publicnode.com

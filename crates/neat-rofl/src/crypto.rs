@@ -105,6 +105,22 @@ pub struct CompactSplitLeg {
     pub exit_intent_sig: [u8; 65],
 }
 
+/// Coarse 6-hour UTC epoch bucket (21,600s) for on-chain `NeatExitRouter` `notBefore` (`word[5]`)
+/// and EIP-3009 `validBefore`. Eliminates second-level timestamp fingerprinting in Arbitrum calldata
+/// while keeping exact randomized per-leg execution scheduling strictly private inside TDX enclave RAM.
+pub const ROUTER_TIMESTAMP_BUCKET_SECS: u64 = 21_600;
+/// 48-hour EIP-3009 authorization window from the coarse 6-hour UTC bucket floor.
+pub const ROUTER_AUTH_VALIDITY_SECS: u64 = 172_800;
+
+/// Quantize a private per-leg execution timestamp into coarse on-chain `(router_not_before, auth_valid_before)`
+/// values shared identically by every transfer in the same 6-hour UTC epoch bucket.
+pub fn quantize_router_timestamps(schedule_not_before: u64) -> (u64, u64) {
+    let router_not_before =
+        schedule_not_before - (schedule_not_before % ROUTER_TIMESTAMP_BUCKET_SECS);
+    let auth_valid_before = router_not_before.saturating_add(ROUTER_AUTH_VALIDITY_SECS);
+    (router_not_before, auth_valid_before)
+}
+
 /// Uniform resolved exit leg representation used for both leg `0` (base fields) and extra legs `1..N-1`.
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ResolvedExitLeg {
@@ -114,7 +130,10 @@ pub struct ResolvedExitLeg {
     /// Exact Railgun gross unshield amount for v2.5.0 quantized whole-dollar allocation (`None` for legacy fixed-tranche).
     pub gross_unshield_usdc: Option<u128>,
     pub min_out_lamports: u64,
+    /// Private in-enclave scheduling timestamp (exact randomized dwell + inter-leg stagger).
     pub not_before: u64,
+    /// Coarse 6-hour UTC bucketed `notBefore` signed into Arbitrum `NeatExitRouter.ExitParams` (`word[5]`).
+    pub router_not_before: u64,
     pub exit_jitter_secs: u64,
     pub exit_eoa: [u8; 20],
     /// Per-leg isolated Mayan SWIFT `trader` (`exitRecoveryEoa`) — unique per leg in v2.5.0 to kill trader clustering.
@@ -516,6 +535,7 @@ impl RoflJobPayload {
             gross_unshield_usdc: None,
             min_out_lamports: self.exit_params.min_out_lamports,
             not_before: leg0_not_before.max(self.target_dwell_unix),
+            router_not_before: leg0_not_before,
             exit_jitter_secs: self.exit_jitter_secs,
             exit_eoa: leg0_eoa,
             exit_recovery_eoa: leg0_recovery_eoa,
@@ -578,7 +598,8 @@ impl RoflJobPayload {
 
                     let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
                     let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
-                    let auth_valid_before = cursor_ts.saturating_add(86_400);
+                    let (router_not_before, auth_valid_before) =
+                        quantize_router_timestamps(cursor_ts);
 
                     let auth_digest = crate::router::hash_usdc_transfer_with_authorization(
                         self.chain_id,
@@ -597,7 +618,7 @@ impl RoflJobPayload {
                         dest_solana_wallet: cleg.dest_solana_wallet,
                         exit_recovery_eoa: leg_recovery_eoa,
                         max_slippage_bps: tb.max_slippage_bps,
-                        not_before: cursor_ts,
+                        not_before: router_not_before,
                         auction_duration: tb.auction_duration,
                         max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
                         gas_drop_sol: tb.gas_drop_sol,
@@ -623,6 +644,7 @@ impl RoflJobPayload {
                         gross_unshield_usdc: None,
                         min_out_lamports: 1,
                         not_before: cursor_ts,
+                        router_not_before,
                         exit_jitter_secs: cleg.exit_jitter_secs as u64,
                         exit_eoa: leg_eoa,
                         exit_recovery_eoa: leg_recovery_eoa,
@@ -653,6 +675,7 @@ impl RoflJobPayload {
                     gross_unshield_usdc: None,
                     min_out_lamports: ex.min_out_lamports,
                     not_before: ex.not_before,
+                    router_not_before: ex.not_before,
                     exit_jitter_secs: ex.exit_jitter_secs,
                     exit_eoa: ex.exit_eoa,
                     exit_recovery_eoa: leg0_recovery_eoa,
@@ -841,7 +864,7 @@ impl RoflJobPayload {
 
             let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
             let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
-            let auth_valid_before = not_before.saturating_add(86_400);
+            let (router_not_before, auth_valid_before) = quantize_router_timestamps(not_before);
 
             let auth_digest = crate::router::hash_usdc_transfer_with_authorization(
                 self.chain_id,
@@ -859,7 +882,7 @@ impl RoflJobPayload {
                 dest_solana_wallet: dest_wallet,
                 exit_recovery_eoa: leg_recovery_eoa,
                 max_slippage_bps: tb.max_slippage_bps,
-                not_before,
+                not_before: router_not_before,
                 auction_duration: tb.auction_duration,
                 max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
                 gas_drop_sol: tb.gas_drop_sol,
@@ -884,6 +907,7 @@ impl RoflJobPayload {
                 gross_unshield_usdc: Some(gross),
                 min_out_lamports: 1,
                 not_before,
+                router_not_before,
                 exit_jitter_secs: exit_jitter,
                 exit_eoa: leg_eoa,
                 exit_recovery_eoa: leg_recovery_eoa,

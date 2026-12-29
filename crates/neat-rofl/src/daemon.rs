@@ -25,10 +25,12 @@ use crate::evm_tx::{
 use crate::logging::AuditLogger;
 use crate::policy::{validate_enclave_job_policy, EnclavePolicy};
 use crate::queue::{
-    decode_job_status_return, decode_pending_jobs_return, encode_claim_and_complete_calldata,
-    encode_get_job_status_calldata, encode_get_pending_jobs_calldata, is_nullifier_spent_on_chain,
-    poll_sapphire_pending_jobs, query_sapphire_job_status_rpc, PendingQueueJob,
-    QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED, SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
+    decode_job_status_return, decode_pending_jobs_return, encode_batch_claim_and_complete_calldata,
+    encode_get_job_status_calldata, encode_get_pending_jobs_calldata,
+    encode_is_read_auth_initialized_calldata, encode_set_read_auth_hash_calldata,
+    is_nullifier_spent_on_chain, poll_sapphire_pending_jobs, query_sapphire_job_status_rpc,
+    PendingQueueJob, QUEUE_STATUS_ABORTED_TO_ORIGIN, QUEUE_STATUS_COMPLETED,
+    SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
 };
 use crate::router::{
     build_compliance_refund_to_origin_solana_calldata, encode_emergency_refund_calldata,
@@ -144,9 +146,14 @@ struct PendingExitState {
     exit_router_addr: [u8; 20],
     exit_router_calldata: Vec<u8>,
     exit_confirmed: bool,
-    sapphire_claim_calldata: Vec<u8>,
     sapphire_final_status: u8,
 }
+
+/// Coarse 15-minute UTC epoch boundary (`:00`, `:15`, `:30`, `:45` UTC) for batched Sapphire
+/// `batchClaimAndComplete` finalization so individual job completion timestamps never leak.
+pub const SAPPHIRE_FINALIZE_EPOCH_SECS: u64 = 900;
+/// Maximum jobs finalized per single `batchClaimAndComplete` tx (well within Sapphire 15M block gas cap).
+pub const SAPPHIRE_BATCH_FINALIZE_MAX_ITEMS: usize = 8;
 
 #[derive(Debug, Default)]
 struct JobRuntimeState {
@@ -157,6 +164,7 @@ struct JobRuntimeState {
     blocked_return_solana_wallet: Option<String>,
     current_leg_index: usize,
     pending_exit: Option<PendingExitState>,
+    awaiting_batch_finalize: bool,
 }
 
 /// Returns `true` if `addr` already has deployed bytecode on-chain (e.g., a peer replica already
@@ -495,18 +503,98 @@ fn extract_shield_info_from_receipt(
     })
 }
 
+/// Ensure the attested ROFL enclave's confidential read-auth hash is registered write-once on
+/// `NeatJobQueue.setReadAuthHash(keccak256(authToken))` so public RPC callers cannot scrape pending jobs.
+async fn ensure_sapphire_read_auth_initialized(
+    cfg: &DaemonConfig,
+    appd: &RoflAppdClient,
+    keys: &EnclaveKeys,
+    logger: &AuditLogger,
+) -> Result<(), String> {
+    let Ok(q_addr) = parse_evm_address(&cfg.sapphire_job_queue) else {
+        return Ok(());
+    };
+    let chk_cd = encode_is_read_auth_initialized_calldata();
+
+    let check_initialized = || async {
+        if let Ok(raw) = appd.query_sapphire_evm_call(q_addr, &chk_cd, 500_000).await {
+            if raw.len() >= 32 {
+                return Ok::<bool, String>(raw[31] == 1);
+            }
+        }
+        let rpcs = sapphire_rpc_candidates(&cfg.sapphire_rpc_url);
+        let qaddr = cfg.sapphire_job_queue.clone();
+        let cd_hex = format!("0x{}", hex::encode(&chk_cd));
+        for rpc in rpcs {
+            let q = qaddr.clone();
+            let d = cd_hex.clone();
+            if let Ok(Ok(res_hex)) =
+                tokio::task::spawn_blocking(move || eth_call_raw(&rpc, &q, &d)).await
+            {
+                if let Ok(raw) = hex::decode(res_hex.strip_prefix("0x").unwrap_or(&res_hex)) {
+                    if raw.len() >= 32 {
+                        return Ok(raw[31] == 1);
+                    }
+                }
+            }
+        }
+        Err("sapphire_read_auth_check_failed".to_string())
+    };
+
+    if appd.is_local_dev_mock() && cfg.sapphire_rpc_url.trim().is_empty() {
+        return Ok(());
+    }
+
+    match check_initialized().await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            logger.log("0x00000000", 0, "sapphire_read_auth_check", &e);
+            return Err(e);
+        }
+    }
+
+    let auth_hash = keys.queue_read_auth_hash();
+    let set_cd = encode_set_read_auth_hash_calldata(&auth_hash);
+    let set_hex = format!("0x{}", hex::encode(&set_cd));
+    match appd
+        .submit_authenticated_sapphire_tx(&cfg.sapphire_job_queue, &set_hex, 500_000)
+        .await
+    {
+        Ok(_) => {
+            if check_initialized().await.unwrap_or(false) {
+                logger.log("0x00000000", 0, "sapphire_read_auth", "initialized");
+                return Ok(());
+            }
+            logger.log("0x00000000", 0, "sapphire_read_auth_error", "not_initialized_after_tx");
+            Err("not_initialized_after_tx".to_string())
+        }
+        Err(e) => {
+            // If a peer replica won the race, verify on-chain initialization succeeded
+            if check_initialized().await.unwrap_or(false) {
+                logger.log("0x00000000", 0, "sapphire_read_auth", "peer_initialized");
+                return Ok(());
+            }
+            logger.log("0x00000000", 0, "sapphire_read_auth_error", &e);
+            Err(e)
+        }
+    }
+}
+
 async fn fetch_pending_jobs_resilient(
     cfg: &DaemonConfig,
     appd: &RoflAppdClient,
+    keys: &EnclaveKeys,
     relayed_jobs: &Arc<Mutex<Vec<PendingQueueJob>>>,
     logger: &AuditLogger,
 ) -> Vec<PendingQueueJob> {
     let mut by_id: HashMap<[u8; 32], PendingQueueJob> = HashMap::new();
+    let auth_token = keys.queue_read_auth_token();
     let mut fetched_from_chain = false;
 
     // 1. Primary: direct local TDX host node query via `rofl-appd` POST /rofl/v1/query (`evm.SimulateCall`)
     if let Ok(q_addr) = parse_evm_address(&cfg.sapphire_job_queue) {
-        let cd = encode_get_pending_jobs_calldata(0, 50);
+        let cd = encode_get_pending_jobs_calldata(&auth_token, 0, 50);
         match appd.query_sapphire_evm_call(q_addr, &cd, 10_000_000).await {
             Ok(raw) => match decode_pending_jobs_return(&raw) {
                 Ok(list) => {
@@ -524,15 +612,16 @@ async fn fetch_pending_jobs_resilient(
         }
     }
 
-    // 2. Fallback: resilient multi-RPC Sapphire JSON-RPC endpoints (primary + 1rpc / testnet mirror)
+    // 2. Fallback: resilient TLS-encrypted Sapphire JSON-RPC endpoints (`eth_call` is off-chain/ephemeral)
     if !fetched_from_chain {
         let rpcs = sapphire_rpc_candidates(&cfg.sapphire_rpc_url);
         let qaddr = cfg.sapphire_job_queue.clone();
         for rpc in rpcs {
             let q = qaddr.clone();
-            let res =
-                tokio::task::spawn_blocking(move || poll_sapphire_pending_jobs(&rpc, &q, 0, 50))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                poll_sapphire_pending_jobs(&rpc, &q, &auth_token, 0, 50)
+            })
+            .await;
             match res {
                 Ok(Ok(list)) => {
                     for j in list {
@@ -556,6 +645,99 @@ async fn fetch_pending_jobs_resilient(
     by_id.into_values().collect()
 }
 
+/// Batch-finalize completed/aborted jobs on Oasis Sapphire in one encrypted `batchClaimAndComplete`
+/// transaction and verify each job's on-chain `getJobStatus` transitioned out of `PENDING`.
+pub async fn finalize_sapphire_batch_verified(
+    sapphire_rpc_url: &str,
+    queue_contract_hex: &str,
+    appd: &RoflAppdClient,
+    items: &[([u8; 32], u64, u8)],
+    logger: &AuditLogger,
+) -> Result<Vec<[u8; 32]>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut confirmed_ids: Vec<[u8; 32]> = Vec::new();
+    let mut to_submit: Vec<([u8; 32], u64, u8)> = Vec::new();
+
+    for &(job_id, cid, expected_status) in items {
+        if !appd.is_local_dev_mock() || !sapphire_rpc_url.trim().is_empty() {
+            if let Ok(st) = fetch_sapphire_job_status_resilient(
+                sapphire_rpc_url,
+                queue_contract_hex,
+                appd,
+                &job_id,
+            )
+            .await
+            {
+                if st == QUEUE_STATUS_COMPLETED || st == QUEUE_STATUS_ABORTED_TO_ORIGIN {
+                    confirmed_ids.push(job_id);
+                    continue;
+                }
+            }
+        }
+        to_submit.push((job_id, cid, expected_status));
+    }
+
+    if to_submit.is_empty() {
+        return Ok(confirmed_ids);
+    }
+
+    let pairs: Vec<([u8; 32], u8)> = to_submit.iter().map(|&(id, _, st)| (id, st)).collect();
+    let cd = encode_batch_claim_and_complete_calldata(&pairs);
+    let cd_hex = format!("0x{}", hex::encode(&cd));
+
+    if let Err(code) = appd
+        .submit_authenticated_sapphire_tx(
+            queue_contract_hex,
+            &cd_hex,
+            SAPPHIRE_CLAIM_AND_COMPLETE_GAS_LIMIT,
+        )
+        .await
+    {
+        logger.log("0x00000000", 0, "sapphire_batch_finalize_error", &code);
+        return Err(code);
+    }
+
+    if appd.is_local_dev_mock() && sapphire_rpc_url.trim().is_empty() {
+        for (job_id, cid, _) in to_submit {
+            let hex_id = format!("0x{}", hex::encode(job_id));
+            logger.log(&hex_id, cid, "sapphire_finalize", "batch_completed");
+            confirmed_ids.push(job_id);
+        }
+        return Ok(confirmed_ids);
+    }
+
+    for (job_id, cid, _) in to_submit {
+        let mut settled = false;
+        for attempt in 0..3u8 {
+            if let Ok(st) = fetch_sapphire_job_status_resilient(
+                sapphire_rpc_url,
+                queue_contract_hex,
+                appd,
+                &job_id,
+            )
+            .await
+            {
+                if st == QUEUE_STATUS_COMPLETED || st == QUEUE_STATUS_ABORTED_TO_ORIGIN {
+                    settled = true;
+                    break;
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        if settled {
+            let hex_id = format!("0x{}", hex::encode(job_id));
+            logger.log(&hex_id, cid, "sapphire_finalize", "batch_completed");
+            confirmed_ids.push(job_id);
+        }
+    }
+
+    Ok(confirmed_ids)
+}
+
 /// Spawn the autonomous multi-replica Sapphire/Arbitrum enclave worker daemon loop.
 pub fn spawn_worker_loop(
     cfg: DaemonConfig,
@@ -569,21 +751,38 @@ pub fn spawn_worker_loop(
     tokio::spawn(async move {
         let mut states: HashMap<[u8; 32], JobRuntimeState> = HashMap::new();
         let mut finalized_ids: HashSet<[u8; 32]> = HashSet::new();
+        // job_id -> (chain_id, final_status, enqueued_epoch)
+        let mut pending_finalizations: HashMap<[u8; 32], (u64, u8, u64)> = HashMap::new();
+        let mut read_auth_ready = false;
         logger.log("0x00000000", 0, "daemon", "started");
 
         loop {
-            let jobs = fetch_pending_jobs_resilient(&cfg, &appd, &relayed_jobs, &logger).await;
+            if !read_auth_ready
+                && ensure_sapphire_read_auth_initialized(&cfg, &appd, &keys, &logger)
+                    .await
+                    .is_ok()
+            {
+                read_auth_ready = true;
+            }
+
+            let jobs = fetch_pending_jobs_resilient(&cfg, &appd, &keys, &relayed_jobs, &logger).await;
 
             // Prune in-memory state for jobs already finalized on Sapphire
             let active_ids: HashSet<[u8; 32]> = jobs.iter().map(|j| j.job_id).collect();
             states.retain(|id, _| active_ids.contains(id));
+            pending_finalizations.retain(|id, _| active_ids.contains(id));
 
             for pending in jobs {
-                if finalized_ids.contains(&pending.job_id) {
+                if finalized_ids.contains(&pending.job_id)
+                    || pending_finalizations.contains_key(&pending.job_id)
+                {
                     continue;
                 }
                 let job_id_hex = pending.job_id_hex();
                 let st = states.entry(pending.job_id).or_default();
+                if st.awaiting_batch_finalize {
+                    continue;
+                }
 
                 match tick_single_job(
                     &cfg,
@@ -597,15 +796,59 @@ pub fn spawn_worker_loop(
                 )
                 .await
                 {
-                    Ok(true) => {
-                        finalized_ids.insert(pending.job_id);
-                        if let Ok(mut q) = relayed_jobs.lock() {
-                            q.retain(|j| j.job_id != pending.job_id);
-                        }
+                    Ok(Some((cid, final_status))) => {
+                        st.awaiting_batch_finalize = true;
+                        let epoch = now_unix() / SAPPHIRE_FINALIZE_EPOCH_SECS;
+                        pending_finalizations.insert(pending.job_id, (cid, final_status, epoch));
+                        logger.log(&job_id_hex, cid, "sapphire_finalize", "queued_for_epoch_batch");
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                     Err(code) => {
                         logger.log(&job_id_hex, 0, "job_tick", &code);
+                    }
+                }
+            }
+
+            // Flush queued finalizations in ONE coarse 15-minute UTC epoch `batchClaimAndComplete` tx
+            // (zero individual exit-to-Sapphire timestamp correlation).
+            if !pending_finalizations.is_empty() {
+                let now = now_unix();
+                let cur_epoch = now / SAPPHIRE_FINALIZE_EPOCH_SECS;
+                let oldest_epoch = pending_finalizations
+                    .values()
+                    .map(|&(_, _, ep)| ep)
+                    .min()
+                    .unwrap_or(cur_epoch);
+                let replica_offset = (cfg.replica_index as u64).saturating_mul(15);
+                let epoch_boundary_reached = cur_epoch > oldest_epoch
+                    && (now % SAPPHIRE_FINALIZE_EPOCH_SECS) >= replica_offset;
+                let batch_full =
+                    pending_finalizations.len() >= SAPPHIRE_BATCH_FINALIZE_MAX_ITEMS;
+
+                if epoch_boundary_reached || batch_full {
+                    let mut batch: Vec<([u8; 32], u64, u8)> = pending_finalizations
+                        .iter()
+                        .map(|(&id, &(cid, st, _))| (id, cid, st))
+                        .collect();
+                    batch.sort_by_key(|&(id, _, _)| id);
+                    batch.truncate(SAPPHIRE_BATCH_FINALIZE_MAX_ITEMS);
+
+                    if let Ok(done_ids) = finalize_sapphire_batch_verified(
+                        &cfg.sapphire_rpc_url,
+                        &cfg.sapphire_job_queue,
+                        &appd,
+                        &batch,
+                        &logger,
+                    )
+                    .await
+                    {
+                        for id in done_ids {
+                            finalized_ids.insert(id);
+                            pending_finalizations.remove(&id);
+                            if let Ok(mut q) = relayed_jobs.lock() {
+                                q.retain(|j| j.job_id != id);
+                            }
+                        }
                     }
                 }
             }
@@ -961,7 +1204,7 @@ async fn tick_single_job(
     pending: &PendingQueueJob,
     st: &mut JobRuntimeState,
     logger: &AuditLogger,
-) -> Result<bool, String> {
+) -> Result<Option<(u64, u8)>, String> {
     let job_id_hex = pending.job_id_hex();
     let now = now_unix();
     let job_stagger = *st
@@ -969,14 +1212,14 @@ async fn tick_single_job(
         .get_or_insert_with(|| sample_per_job_replica_stagger_secs(cfg.replica_index));
 
     // Phase 3: If `RailgunSmartWallet.transact` already settled, finish exit jitter + `NeatExitRouter`
-    // (strictly using `egress_submitter`) + verified Sapphire `claimAndComplete`.
+    // (strictly using `egress_submitter`) + queue for coarse 15-min UTC epoch `batchClaimAndComplete`.
     if let Some(ref mut exit_st) = st.pending_exit {
         let ready_at = exit_st
             .transact_confirmed_unix
             .saturating_add(exit_st.exit_jitter_secs)
             .saturating_add(job_stagger);
         if now < ready_at {
-            return Ok(false);
+            return Ok(None);
         }
         let cid = exit_st.chain_id;
         // Multi-replica pre-broadcast state re-check: if a peer already finalized on Sapphire or drained exitEOA, skip duplicate broadcast
@@ -991,7 +1234,7 @@ async fn tick_single_job(
             if sap_st == QUEUE_STATUS_COMPLETED || sap_st == QUEUE_STATUS_ABORTED_TO_ORIGIN {
                 logger.log(&job_id_hex, cid, "sapphire_finalize", "peer_completed");
                 st.pending_exit = None;
-                return Ok(true);
+                return Ok(Some((cid, sap_st)));
             }
         }
 
@@ -1032,23 +1275,12 @@ async fn tick_single_job(
             logger.log(&job_id_hex, cid, "split_leg", "advanced_next_leg");
             st.pending_exit = None;
             st.current_leg_index = next_leg;
-            return Ok(false);
+            return Ok(None);
         }
 
-        finalize_sapphire_job_verified(
-            &cfg.sapphire_rpc_url,
-            &cfg.sapphire_job_queue,
-            appd,
-            &pending.job_id,
-            cid,
-            &exit_st.sapphire_claim_calldata,
-            exit_st.sapphire_final_status,
-            "completed",
-            logger,
-        )
-        .await?;
+        let final_st = exit_st.sapphire_final_status;
         st.pending_exit = None;
-        return Ok(true);
+        return Ok(Some((cid, final_st)));
     }
 
     // Decrypt sealed job payload into ZeroizeOnDrop RAM & validate hard enclave policy
@@ -1114,7 +1346,7 @@ async fn tick_single_job(
             // Multi-replica dedup: if a peer replica already deployed this CREATE2 forwarder, wait for QuickSync indexing
             if fwd_deployed {
                 logger.log(&job_id_hex, cid, "ingress_shield", "peer_already_deployed");
-                return Ok(false);
+                return Ok(None);
             }
 
             // If this job's Solana origin was already flagged, NEVER shield into Railgun.
@@ -1150,25 +1382,10 @@ async fn tick_single_job(
                         logger,
                     )
                     .await?;
-                    let claim_cd = encode_claim_and_complete_calldata(
-                        &pending.job_id,
-                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                    );
-                    finalize_sapphire_job_verified(
-                        &cfg.sapphire_rpc_url,
-                        &cfg.sapphire_job_queue,
-                        appd,
-                        &pending.job_id,
-                        cid,
-                        &claim_cd,
-                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                        "blocked_origin_refunded_to_solana",
-                        logger,
-                    )
-                    .await?;
-                    return Ok(true);
+                    logger.log(&job_id_hex, cid, "sapphire_finalize", "blocked_origin_refunded_to_solana");
+                    return Ok(Some((cid, QUEUE_STATUS_ABORTED_TO_ORIGIN)));
                 }
-                return Ok(false);
+                return Ok(None);
             }
 
             if obs_bal > sf.max_keeper_tip_usdc && st.first_seen_funded_unix.is_none() {
@@ -1178,7 +1395,7 @@ async fn tick_single_job(
             // Enforce per-job CSPRNG multi-replica stagger even when REPLICA_INDEX is identical across replicas
             if let Some(first_seen) = st.first_seen_funded_unix {
                 if now < first_seen.saturating_add(job_stagger) {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
 
@@ -1210,10 +1427,8 @@ async fn tick_single_job(
 
             match watch {
                 IngressWatchOutcome::WaitingForDeposit
-                | IngressWatchOutcome::WaitingReplicaStagger { .. } => return Ok(false),
-                IngressWatchOutcome::ExpiredRefundable {
-                    sapphire_claim_calldata,
-                } => {
+                | IngressWatchOutcome::WaitingReplicaStagger { .. } => return Ok(None),
+                IngressWatchOutcome::ExpiredRefundable { .. } => {
                     maybe_broadcast_emergency_refund(
                         sf,
                         obs_bal,
@@ -1244,19 +1459,8 @@ async fn tick_single_job(
                         )
                         .await?;
                     }
-                    finalize_sapphire_job_verified(
-                        &cfg.sapphire_rpc_url,
-                        &cfg.sapphire_job_queue,
-                        appd,
-                        &pending.job_id,
-                        cid,
-                        &sapphire_claim_calldata,
-                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                        "expired_finalized",
-                        logger,
-                    )
-                    .await?;
-                    return Ok(true);
+                    logger.log(&job_id_hex, cid, "sapphire_finalize", "expired_finalized");
+                    return Ok(Some((cid, QUEUE_STATUS_ABORTED_TO_ORIGIN)));
                 }
                 IngressWatchOutcome::ReadyDeployAndShield {
                     factory_addr,
@@ -1316,29 +1520,14 @@ async fn tick_single_job(
                                     logger,
                                 )
                                 .await?;
-                                let claim_cd = encode_claim_and_complete_calldata(
-                                    &pending.job_id,
-                                    QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                                );
-                                finalize_sapphire_job_verified(
-                                    &cfg.sapphire_rpc_url,
-                                    &cfg.sapphire_job_queue,
-                                    appd,
-                                    &pending.job_id,
-                                    cid,
-                                    &claim_cd,
-                                    QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                                    "blocked_origin_refunded_to_solana",
-                                    logger,
-                                )
-                                .await?;
-                                return Ok(true);
+                                logger.log(&job_id_hex, cid, "sapphire_finalize", "blocked_origin_refunded_to_solana");
+                                return Ok(Some((cid, QUEUE_STATUS_ABORTED_TO_ORIGIN)));
                             }
-                            return Ok(false);
+                            return Ok(None);
                         }
                         SolanaOriginDecision::TransientUnavailable { reason_code } => {
                             logger.log(&job_id_hex, cid, "solana_origin_screen", reason_code);
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
 
@@ -1388,11 +1577,11 @@ async fn tick_single_job(
                             logger.log(&job_id_hex, cid, "ingress_shield", "peer_already_shielded");
                         }
                     }
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         } else {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -1417,7 +1606,7 @@ async fn tick_single_job(
         compute_effective_dwell_unix(active_leg.not_before, shield_info.block_timestamp);
     let due_unix = effective_dwell.saturating_add(job_stagger);
     if now < due_unix {
-        return Ok(false);
+        return Ok(None);
     }
 
     let cid = chain.chain_id();
@@ -1474,7 +1663,7 @@ async fn tick_single_job(
     match outcome {
         RoflJobOutcome::NotDueYet
         | RoflJobOutcome::PendingPpoiGrace
-        | RoflJobOutcome::WaitingForChangeCommit => Ok(false),
+        | RoflJobOutcome::WaitingForChangeCommit => Ok(None),
         RoflJobOutcome::AlreadyNullifiedByPeerReplica => {
             let exit_eoa = active_leg.exit_eoa;
             let read_rpc_chk = read_rpc_url.clone();
@@ -1500,8 +1689,6 @@ async fn tick_single_job(
                     )?;
                     let router_addr = parse_evm_address(&job.exit_params.exit_router_contract)
                         .map_err(|_| "bad_router_addr")?;
-                    let cd =
-                        encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
                     st.pending_exit = Some(PendingExitState {
                         chain_id: cid,
                         leg_index: leg_idx,
@@ -1515,33 +1702,19 @@ async fn tick_single_job(
                         exit_router_addr: router_addr,
                         exit_router_calldata: exit_cd,
                         exit_confirmed: false,
-                        sapphire_claim_calldata: cd,
                         sapphire_final_status: QUEUE_STATUS_COMPLETED,
                     });
                     logger.log(&job_id_hex, cid, "exit_jitter", "backup_exit_armed");
-                    Ok(false)
+                    Ok(None)
                 }
                 PeerNullifiedAction::FinalizeSapphire => {
                     if leg_idx + 1 < total_legs {
                         logger.log(&job_id_hex, cid, "split_leg", "peer_completed_leg");
                         st.current_leg_index = leg_idx + 1;
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    let cd =
-                        encode_claim_and_complete_calldata(&pending.job_id, QUEUE_STATUS_COMPLETED);
-                    finalize_sapphire_job_verified(
-                        &cfg.sapphire_rpc_url,
-                        &cfg.sapphire_job_queue,
-                        appd,
-                        &pending.job_id,
-                        cid,
-                        &cd,
-                        QUEUE_STATUS_COMPLETED,
-                        "dedup_completed",
-                        logger,
-                    )
-                    .await?;
-                    Ok(true)
+                    logger.log(&job_id_hex, cid, "sapphire_finalize", "dedup_completed");
+                    Ok(Some((cid, QUEUE_STATUS_COMPLETED)))
                 }
             }
         }
@@ -1607,11 +1780,10 @@ async fn tick_single_job(
                         exit_router_addr: router_addr,
                         exit_router_calldata: exit_cd,
                         exit_confirmed: false,
-                        sapphire_claim_calldata: proved.sapphire_claim_calldata,
                         sapphire_final_status: proved.sapphire_final_status,
                     });
                     logger.log(&job_id_hex, cid, "exit_jitter", "armed");
-                    Ok(false)
+                    Ok(None)
                 }
                 ExitMode::AbortedUnshieldToOrigin => {
                     // Gate 2 (Railgun PPOI flagged): USDC was just unshielded to `originRecoveryEoa`;
@@ -1629,23 +1801,8 @@ async fn tick_single_job(
                         logger,
                     )
                     .await?;
-                    let cd = encode_claim_and_complete_calldata(
-                        &pending.job_id,
-                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                    );
-                    finalize_sapphire_job_verified(
-                        &cfg.sapphire_rpc_url,
-                        &cfg.sapphire_job_queue,
-                        appd,
-                        &pending.job_id,
-                        cid,
-                        &cd,
-                        QUEUE_STATUS_ABORTED_TO_ORIGIN,
-                        "aborted_to_origin_solana",
-                        logger,
-                    )
-                    .await?;
-                    Ok(true)
+                    logger.log(&job_id_hex, cid, "sapphire_finalize", "aborted_to_origin_solana");
+                    Ok(Some((cid, QUEUE_STATUS_ABORTED_TO_ORIGIN)))
                 }
             }
         }
@@ -1655,6 +1812,7 @@ async fn tick_single_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::encode_claim_and_complete_calldata;
 
     #[test]
     fn test_shield_blinded_commitment_matches_live_ppoi_vector() {
@@ -1972,5 +2130,81 @@ mod tests {
             decide_peer_nullified_action(0, 25_000_000, 600),
             PeerNullifiedAction::FinalizeSapphire
         );
+    }
+
+    #[test]
+    fn test_v251_coarse_router_timestamp_bucketing_eliminates_second_fingerprints() {
+        use crate::crypto::{
+            quantize_router_timestamps, ROUTER_AUTH_VALIDITY_SECS, ROUTER_TIMESTAMP_BUCKET_SECS,
+        };
+        // Two transfers scheduled at completely different seconds inside the same 6h UTC bucket
+        let t1 = 1_798_531_616u64;
+        let t2 = 1_798_538_999u64;
+        let (rnb1, vb1) = quantize_router_timestamps(t1);
+        let (rnb2, vb2) = quantize_router_timestamps(t2);
+        assert_eq!(rnb1, rnb2, "both legs in same 6h UTC bucket must share exact router_not_before");
+        assert_eq!(vb1, vb2, "both legs in same 6h UTC bucket must share exact auth_valid_before");
+        assert_eq!(rnb1 % ROUTER_TIMESTAMP_BUCKET_SECS, 0);
+        assert!(rnb1 <= t1 && rnb2 <= t2);
+        assert_eq!(vb1, rnb1 + ROUTER_AUTH_VALIDITY_SECS);
+        assert!(vb1 > t2 + 86_400, "auth window must comfortably exceed 24h after execution");
+    }
+
+    #[tokio::test]
+    async fn test_v251_batch_claim_and_complete_verified() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let j1 = [0x11u8; 32];
+        let j2 = [0x22u8; 32];
+        let queue_addr = "0xd404f436Ca5Fc25B3B30AaEDDfc3813aa5Fc1ce0";
+        let sock = std::env::temp_dir().join(format!(
+            "neat-rofl-batch-claim-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            // 2 pre-checks (PENDING) + 1 batch sign-submit + 2 post-checks (COMPLETED)
+            for idx in 0..5 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /rofl/v1/tx/sign-submit ") {
+                    r#"{"data":"a167756e6b6e6f776ea26464617461420102656e6f6e6365420304"}"#.to_string()
+                } else {
+                    let st = if idx < 2 { 1 } else { QUEUE_STATUS_COMPLETED };
+                    let abi = encode_job_status_abi(st, 0);
+                    let cbor = encode_cbor_bstr(&abi);
+                    format!(r#"{{"data":"{}"}}"#, hex::encode(cbor))
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger = AuditLogger::capturing();
+        let appd = RoflAppdClient::unix(&sock);
+        let confirmed = finalize_sapphire_batch_verified(
+            "",
+            queue_addr,
+            &appd,
+            &[
+                (j1, CHAIN_ID_ARBITRUM, QUEUE_STATUS_COMPLETED),
+                (j2, CHAIN_ID_ARBITRUM, QUEUE_STATUS_COMPLETED),
+            ],
+            &logger,
+        )
+        .await
+        .expect("batch finalize must succeed");
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(confirmed, vec![j1, j2]);
+        assert!(logger.captured_output().contains("batch_completed"));
     }
 }

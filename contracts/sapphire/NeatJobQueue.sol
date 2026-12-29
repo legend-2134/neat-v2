@@ -3,11 +3,16 @@ pragma solidity ^0.8.24;
 
 import {SapphireSubcall} from "./SapphireSubcall.sol";
 
-/// @title NeatJobQueue
-/// @notice Ownerless, immutable Oasis Sapphire encrypted job queue for Neat v2 multi-replica ROFL provers.
-/// @dev Zero admin keys, zero upgradeability, zero PII in events (opaque `jobId` + `notBefore` only).
-///      Job ciphertexts are X25519-sealed client-side to the enclave's Sapphire-published pubkey and
-///      deleted on finalization. Only attested instances of `ROFL_APP_ID` may finalize jobs.
+/// @title NeatJobQueue (v2.5.1 Zero-Leak Silent Edition)
+/// @notice Ownerless, immutable Oasis Sapphire confidential encrypted job queue for Neat v2 multi-replica ROFL provers.
+/// @dev Hard anti-forensics invariants:
+///      1. ZERO emitted EVM events (no `JobSubmitted` / `JobFinalized` metadata on Oasis Nexus).
+///      2. ZERO `notBefore` stored or returned on-chain (schedule stays strictly inside X25519 ciphertext).
+///      3. `getPendingJobs` and `pendingCount` require an enclave-derived 32-byte `authToken` whose
+///         `keccak256` hash is bound write-once by an attested instance of `ROFL_APP_ID`, blocking
+///         public real-time queue scraping over Sapphire JSON-RPC.
+///      4. `batchClaimAndComplete` finalizes multiple completed jobs in a single encrypted epoch sweep
+///         and idempotently skips already-finalized entries across concurrent ROFL replicas.
 contract NeatJobQueue {
     /// @notice Maximum allowed X25519-sealed job payload size (16 KiB — supports up to 100 split wallets).
     uint256 public constant MAX_PAYLOAD_BYTES = 16384;
@@ -17,12 +22,14 @@ contract NeatJobQueue {
     uint8 public constant STATUS_COMPLETED = 2;
     uint8 public constant STATUS_ABORTED_TO_ORIGIN = 3;
 
-    /// @notice Immutable Oasis ROFL App ID authorized to claim and finalize jobs.
+    /// @notice Immutable Oasis ROFL App ID authorized to initialize read auth and finalize jobs.
     bytes21 public immutable ROFL_APP_ID;
+
+    /// @notice Write-once `keccak256(authToken)` registered by the attested ROFL enclave at boot.
+    bytes32 private _readAuthHash;
 
     struct JobRecord {
         uint8 status;
-        uint64 notBefore;
         bytes encryptedPayload;
     }
 
@@ -38,11 +45,6 @@ contract NeatJobQueue {
     bytes32[] private _pendingIds;
     mapping(bytes32 => uint256) private _pendingIndexPlusOne;
 
-    /// @notice Emitted when an opaque encrypted job is queued (zero addresses or amounts).
-    event JobSubmitted(bytes32 indexed jobId, uint64 notBefore);
-    /// @notice Emitted when an attested ROFL enclave finalizes a job.
-    event JobFinalized(bytes32 indexed jobId, uint8 finalStatus);
-
     error InvalidRoflAppId();
     error InvalidJobId();
     error DuplicateJob(bytes32 jobId);
@@ -50,14 +52,30 @@ contract NeatJobQueue {
     error PayloadTooLarge(uint256 length, uint256 maxLength);
     error JobNotPending(bytes32 jobId, uint8 currentStatus);
     error InvalidFinalStatus(uint8 finalStatus);
+    error AlreadyInitialized();
+    error UnauthorizedRead();
+    error ArrayLengthMismatch();
 
     constructor(bytes21 roflAppId) {
         if (roflAppId == bytes21(0)) revert InvalidRoflAppId();
         ROFL_APP_ID = roflAppId;
     }
 
-    /// @notice Permissionlessly enqueue an X25519-sealed job ciphertext.
-    function submitJob(bytes32 jobId, uint64 notBefore, bytes calldata encryptedPayload) external {
+    /// @notice Write-once registration of `keccak256(authToken)` strictly from an attested ROFL enclave.
+    function setReadAuthHash(bytes32 authHash) external {
+        SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
+        if (_readAuthHash != bytes32(0)) revert AlreadyInitialized();
+        if (authHash == bytes32(0)) revert UnauthorizedRead();
+        _readAuthHash = authHash;
+    }
+
+    /// @notice Returns true once the attested ROFL enclave has registered its confidential read auth hash.
+    function isReadAuthInitialized() external view returns (bool) {
+        return _readAuthHash != bytes32(0);
+    }
+
+    /// @notice Permissionlessly enqueue an X25519-sealed job ciphertext (emits ZERO events, stores ZERO `notBefore`).
+    function submitJob(bytes32 jobId, uint64, bytes calldata encryptedPayload) external {
         if (jobId == bytes32(0)) revert InvalidJobId();
         if (_jobs[jobId].status != STATUS_NONE) revert DuplicateJob(jobId);
         uint256 len = encryptedPayload.length;
@@ -66,17 +84,34 @@ contract NeatJobQueue {
 
         _jobs[jobId] = JobRecord({
             status: STATUS_PENDING,
-            notBefore: notBefore,
             encryptedPayload: encryptedPayload
         });
 
         _pendingIds.push(jobId);
         _pendingIndexPlusOne[jobId] = _pendingIds.length;
-
-        emit JobSubmitted(jobId, notBefore);
     }
 
-    /// @notice Finalize a pending job strictly from an attested Neat ROFL enclave.
+    /// @notice Internal swap-and-pop finalization helper (zero emitted events).
+    function _finalizePendingJob(bytes32 jobId, uint8 finalStatus) internal {
+        JobRecord storage rec = _jobs[jobId];
+        rec.status = finalStatus;
+        delete rec.encryptedPayload;
+
+        uint256 idxPlusOne = _pendingIndexPlusOne[jobId];
+        if (idxPlusOne != 0) {
+            uint256 idx = idxPlusOne - 1;
+            uint256 lastIdx = _pendingIds.length - 1;
+            if (idx != lastIdx) {
+                bytes32 lastId = _pendingIds[lastIdx];
+                _pendingIds[idx] = lastId;
+                _pendingIndexPlusOne[lastId] = idx + 1;
+            }
+            _pendingIds.pop();
+            delete _pendingIndexPlusOne[jobId];
+        }
+    }
+
+    /// @notice Finalize a single pending job strictly from an attested Neat ROFL enclave (zero events).
     /// @param finalStatus Must be `STATUS_COMPLETED` (2) or `STATUS_ABORTED_TO_ORIGIN` (3).
     function claimAndComplete(bytes32 jobId, uint8 finalStatus) external {
         SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
@@ -90,39 +125,51 @@ contract NeatJobQueue {
             revert JobNotPending(jobId, rec.status);
         }
 
-        rec.status = finalStatus;
-        delete rec.encryptedPayload;
+        _finalizePendingJob(jobId, finalStatus);
+    }
 
-        // O(1) swap-and-pop removal from pending list
-        uint256 idxPlusOne = _pendingIndexPlusOne[jobId];
-        if (idxPlusOne != 0) {
-            uint256 idx = idxPlusOne - 1;
-            uint256 lastIdx = _pendingIds.length - 1;
-            if (idx != lastIdx) {
-                bytes32 lastId = _pendingIds[lastIdx];
-                _pendingIds[idx] = lastId;
-                _pendingIndexPlusOne[lastId] = idx + 1;
+    /// @notice Batch-finalize completed jobs in a single coarse-epoch Sapphire transaction (zero events).
+    /// @dev Idempotently skips jobs already finalized by a peer replica so multi-replica sweeps never revert.
+    function batchClaimAndComplete(bytes32[] calldata jobIds, uint8[] calldata finalStatuses) external {
+        SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
+
+        uint256 n = jobIds.length;
+        if (n != finalStatuses.length) revert ArrayLengthMismatch();
+
+        for (uint256 i = 0; i < n; ++i) {
+            uint8 finalStatus = finalStatuses[i];
+            if (finalStatus != STATUS_COMPLETED && finalStatus != STATUS_ABORTED_TO_ORIGIN) {
+                revert InvalidFinalStatus(finalStatus);
             }
-            _pendingIds.pop();
-            delete _pendingIndexPlusOne[jobId];
+            bytes32 jobId = jobIds[i];
+            if (_jobs[jobId].status == STATUS_PENDING) {
+                _finalizePendingJob(jobId, finalStatus);
+            }
         }
-
-        emit JobFinalized(jobId, finalStatus);
     }
 
-    /// @notice Returns the current status and `notBefore` timestamp of a job.
+    /// @notice Returns `(status, 0)` for a secret 256-bit `jobId` capability token (never exposes `notBefore`).
     function getJobStatus(bytes32 jobId) external view returns (uint8 status, uint64 notBefore) {
-        JobRecord storage rec = _jobs[jobId];
-        return (rec.status, rec.notBefore);
+        return (_jobs[jobId].status, 0);
     }
 
-    /// @notice Returns the number of currently pending jobs.
-    function pendingCount() external view returns (uint256) {
+    /// @notice Auth-gated count of currently pending jobs (blocks external queue monitoring).
+    function pendingCount(bytes32 authToken) external view returns (uint256) {
+        if (_readAuthHash == bytes32(0) || keccak256(abi.encodePacked(authToken)) != _readAuthHash) {
+            revert UnauthorizedRead();
+        }
         return _pendingIds.length;
     }
 
-    /// @notice Stateless paginated read of pending jobs for multi-replica ROFL polling and crash recovery.
-    function getPendingJobs(uint256 offset, uint256 limit) external view returns (PendingJob[] memory out) {
+    /// @notice Auth-gated stateless paginated read of pending jobs strictly for attested ROFL replicas.
+    function getPendingJobs(bytes32 authToken, uint256 offset, uint256 limit)
+        external
+        view
+        returns (PendingJob[] memory out)
+    {
+        if (_readAuthHash == bytes32(0) || keccak256(abi.encodePacked(authToken)) != _readAuthHash) {
+            revert UnauthorizedRead();
+        }
         uint256 total = _pendingIds.length;
         if (offset >= total || limit == 0) {
             return new PendingJob[](0);
@@ -135,7 +182,7 @@ contract NeatJobQueue {
             JobRecord storage rec = _jobs[id];
             out[i] = PendingJob({
                 jobId: id,
-                notBefore: rec.notBefore,
+                notBefore: 0,
                 encryptedPayload: rec.encryptedPayload
             });
         }

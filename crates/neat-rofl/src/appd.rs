@@ -99,6 +99,25 @@ impl EnclaveKeys {
         X25519StaticSecret::from(self.x25519_secret_bytes)
     }
 
+    /// Secret enclave-only 32-byte read authentication token for `NeatJobQueue.getPendingJobs(authToken, ...)`.
+    /// Identical across all attested replicas of the same ROFL App ID (derived from KMS `neat-x25519-v2`
+    /// secret), never logged, and never transmitted over public RPCs.
+    pub fn queue_read_auth_token(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"neat-sapphire-queue-read-v251:");
+        h.update(self.x25519_secret_bytes);
+        let digest = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    /// `keccak256(queue_read_auth_token())` registered write-once on `NeatJobQueue.setReadAuthHash`.
+    pub fn queue_read_auth_hash(&self) -> [u8; 32] {
+        let token = self.queue_read_auth_token();
+        keccak256(&token)
+    }
+
     pub fn ingress_submitter_signing_key(&self) -> Result<SigningKey, String> {
         SigningKey::from_bytes((&self.ingress_submitter_sk_bytes).into())
             .map_err(|_| "invalid_secp256k1_key".to_string())

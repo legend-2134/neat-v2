@@ -673,7 +673,7 @@ pub fn build_clean_exit_router_calldata_for_leg(
             dest_solana_wallet: leg.dest_solana_wallet,
             exit_recovery_eoa: leg.exit_recovery_eoa,
             max_slippage_bps: tb.max_slippage_bps,
-            not_before: leg.not_before,
+            not_before: leg.router_not_before,
             auction_duration: tb.auction_duration,
             max_keeper_tip_usdc: tb.max_keeper_tip_usdc,
             gas_drop_sol: tb.gas_drop_sol,

@@ -228,11 +228,48 @@ pub fn encode_claim_and_complete_calldata(job_id: &[u8; 32], final_status: u8) -
     out
 }
 
-/// Encode `NeatJobQueue.getPendingJobs(uint256 offset, uint256 limit)`.
-pub fn encode_get_pending_jobs_calldata(offset: u64, limit: u64) -> Vec<u8> {
-    let sel = &keccak256(b"getPendingJobs(uint256,uint256)")[..4];
-    let mut out = Vec::with_capacity(4 + 64);
+/// Encode `NeatJobQueue.setReadAuthHash(bytes32 authHash)`.
+pub fn encode_set_read_auth_hash_calldata(auth_hash: &[u8; 32]) -> Vec<u8> {
+    let sel = &keccak256(b"setReadAuthHash(bytes32)")[..4];
+    let mut out = Vec::with_capacity(4 + 32);
     out.extend_from_slice(sel);
+    out.extend_from_slice(auth_hash);
+    out
+}
+
+/// Encode `NeatJobQueue.isReadAuthInitialized()`.
+pub fn encode_is_read_auth_initialized_calldata() -> Vec<u8> {
+    keccak256(b"isReadAuthInitialized()")[..4].to_vec()
+}
+
+/// Encode `NeatJobQueue.batchClaimAndComplete(bytes32[] jobIds, uint8[] finalStatuses)`.
+pub fn encode_batch_claim_and_complete_calldata(items: &[([u8; 32], u8)]) -> Vec<u8> {
+    let sel = &keccak256(b"batchClaimAndComplete(bytes32[],uint8[])")[..4];
+    let n = items.len();
+    let head_len = 64usize; // 2 dynamic array offsets
+    let ids_section_len = 32 + n * 32;
+    let statuses_offset = head_len + ids_section_len;
+    let mut out = Vec::with_capacity(4 + head_len + ids_section_len + 32 + n * 32);
+    out.extend_from_slice(sel);
+    push_u256_u64(&mut out, head_len as u64);
+    push_u256_u64(&mut out, statuses_offset as u64);
+    push_u256_u64(&mut out, n as u64);
+    for (job_id, _) in items {
+        out.extend_from_slice(job_id);
+    }
+    push_u256_u64(&mut out, n as u64);
+    for (_, st) in items {
+        push_u256_u64(&mut out, *st as u64);
+    }
+    out
+}
+
+/// Encode `NeatJobQueue.getPendingJobs(bytes32 authToken, uint256 offset, uint256 limit)`.
+pub fn encode_get_pending_jobs_calldata(auth_token: &[u8; 32], offset: u64, limit: u64) -> Vec<u8> {
+    let sel = &keccak256(b"getPendingJobs(bytes32,uint256,uint256)")[..4];
+    let mut out = Vec::with_capacity(4 + 96);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(auth_token);
     push_u256_u64(&mut out, offset);
     push_u256_u64(&mut out, limit);
     out
@@ -319,14 +356,15 @@ pub fn decode_pending_jobs_return(raw: &[u8]) -> Result<Vec<PendingQueueJob>, St
     Ok(out)
 }
 
-/// Poll `NeatJobQueue.getPendingJobs(offset, limit)` from an Oasis Sapphire RPC endpoint.
+/// Poll `NeatJobQueue.getPendingJobs(authToken, offset, limit)` from an Oasis Sapphire RPC endpoint.
 pub fn poll_sapphire_pending_jobs(
     sapphire_rpc_url: &str,
     queue_contract_hex: &str,
+    auth_token: &[u8; 32],
     offset: u64,
     limit: u64,
 ) -> Result<Vec<PendingQueueJob>, String> {
-    let cd = encode_get_pending_jobs_calldata(offset, limit);
+    let cd = encode_get_pending_jobs_calldata(auth_token, offset, limit);
     let res_hex = eth_call_raw(
         sapphire_rpc_url,
         queue_contract_hex,
@@ -666,7 +704,8 @@ async fn relay_submit_job_inner(
     }
 
     if let Some(ref fwd) = st.sapphire_relay {
-        let cd = encode_submit_job_calldata(&job_id, req.not_before, &ct);
+        // v2.5.1 zero-leak: ALWAYS pass `notBefore = 0` on Sapphire (real schedule stays inside X25519 ciphertext)
+        let cd = encode_submit_job_calldata(&job_id, 0, &ct);
         let cd_hex = format!("0x{}", hex::encode(&cd));
         let is_resync = headers
             .get("x-neat-resync")

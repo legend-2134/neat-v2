@@ -72,13 +72,13 @@ contract NeatJobQueueHandler {
     function actSubmitInvalidBounds(uint256 seed) external {
         seq++;
         bytes32 jEmpty = keccak256(abi.encode("empty", seed, seq));
-        try queue.submitJob(jEmpty, 1_800_000_000, "") {
+        try queue.submitJob(jEmpty, 0, "") {
             duplicateOrBoundsBypassObserved = true;
         } catch {}
 
         bytes32 jBig = keccak256(abi.encode("big", seed, seq));
         bytes memory oversized = new bytes(16385);
-        try queue.submitJob(jBig, 1_800_000_000, oversized) {
+        try queue.submitJob(jBig, 0, oversized) {
             duplicateOrBoundsBypassObserved = true;
         } catch {}
     }
@@ -101,6 +101,31 @@ contract NeatJobQueueHandler {
             } catch {}
         }
         InvMockRoflPrecompile(PRECOMPILE).configure(appId, false);
+    }
+
+    function actAuthorizedBatchComplete(uint256 rawIdx1, uint256 rawIdx2, bool abortSecond) external {
+        if (submittedIds.length == 0) return;
+        bytes32 id1 = submittedIds[rawIdx1 % submittedIds.length];
+        bytes32 id2 = submittedIds[rawIdx2 % submittedIds.length];
+        bytes32[] memory ids = new bytes32[](2);
+        uint8[] memory sts = new uint8[](2);
+        ids[0] = id1;
+        sts[0] = 2;
+        ids[1] = id2;
+        sts[1] = abortSecond ? 3 : 2;
+
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, true);
+        queue.batchClaimAndComplete(ids, sts);
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, false);
+
+        if (ghostStatus[id1] == 1) {
+            ghostStatus[id1] = 2;
+            ghostPendingCount--;
+        }
+        if (ghostStatus[id2] == 1) {
+            ghostStatus[id2] = abortSecond ? 3 : 2;
+            ghostPendingCount--;
+        }
     }
 
     function actUnauthorizedComplete(uint256 rawIdx, bool wrongAppId) external {
@@ -127,6 +152,7 @@ contract NeatJobQueueInvariantTest {
     InvVm private constant vm = InvVm(address(uint160(uint256(keccak256("hevm cheat code")))));
     address private constant PRECOMPILE = 0x0100000000000000000000000000000000000103;
     bytes21 private constant APP_ID = bytes21(hex"000102030405060708090a0b0c0d0e0f1011121314");
+    bytes32 private constant AUTH_TOKEN = keccak256("invariant-read-token-v251");
 
     NeatJobQueue internal queue;
     NeatJobQueueHandler internal handler;
@@ -136,6 +162,8 @@ contract NeatJobQueueInvariantTest {
         queue = new NeatJobQueue(APP_ID);
         InvMockRoflPrecompile mock = new InvMockRoflPrecompile();
         vm.etch(PRECOMPILE, address(mock).code);
+        InvMockRoflPrecompile(PRECOMPILE).configure(APP_ID, true);
+        queue.setReadAuthHash(keccak256(abi.encodePacked(AUTH_TOKEN)));
         InvMockRoflPrecompile(PRECOMPILE).configure(APP_ID, false);
 
         handler = new NeatJobQueueHandler(queue, APP_ID);
@@ -146,19 +174,18 @@ contract NeatJobQueueInvariantTest {
         return targets;
     }
 
-    /// @notice Swap-and-pop pending queue consistency: zero duplicates, zero ghost entries, exact status sync.
+    /// @notice Swap-and-pop pending queue consistency: zero duplicates, zero ghost entries, exact status sync, notBefore == 0.
     function invariant_pendingQueueSwapAndPopConsistency() public view {
-        uint256 pCount = queue.pendingCount();
+        uint256 pCount = queue.pendingCount(AUTH_TOKEN);
         require(pCount == handler.ghostPendingCount(), "pendingCount mismatch");
 
-        NeatJobQueue.PendingJob[] memory pending = queue.getPendingJobs(0, pCount + 10);
+        NeatJobQueue.PendingJob[] memory pending = queue.getPendingJobs(AUTH_TOKEN, 0, pCount + 10);
         require(pending.length == pCount, "getPendingJobs length mismatch");
 
-        // Zero duplicates & every pending entry matches ghost PENDING (1)
         for (uint256 i = 0; i < pending.length; i++) {
             bytes32 id = pending[i].jobId;
-            (uint8 st,) = queue.getJobStatus(id);
-            require(st == 1, "non-pending job in pending array");
+            (uint8 st, uint64 nb) = queue.getJobStatus(id);
+            require(st == 1 && nb == 0 && pending[i].notBefore == 0, "bad pending entry");
             require(handler.ghostStatus(id) == 1, "ghost status mismatch in pending array");
             require(pending[i].encryptedPayload.length > 0, "empty payload in pending array");
             for (uint256 j = i + 1; j < pending.length; j++) {
@@ -166,14 +193,13 @@ contract NeatJobQueueInvariantTest {
             }
         }
 
-        // Every submitted job matches ghost status exactly and finalized jobs are gone from pending
         uint256 totalSubmitted = handler.submittedCount();
         uint256 seenPending = 0;
         for (uint256 i = 0; i < totalSubmitted; i++) {
             bytes32 id = handler.submittedIds(i);
-            (uint8 st,) = queue.getJobStatus(id);
+            (uint8 st, uint64 nb) = queue.getJobStatus(id);
             uint8 expected = handler.ghostStatus(id);
-            require(st == expected, "job status diverged from ghost");
+            require(st == expected && nb == 0, "job status or notBefore diverged");
             if (st == 1) seenPending++;
         }
         require(seenPending == pCount, "pending count diverged from per-job status");
