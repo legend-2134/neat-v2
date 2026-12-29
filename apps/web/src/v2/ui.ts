@@ -79,6 +79,7 @@ import {
   type XmrVaultBridgePrices,
 } from "./xmr-vault";
 import { solveHashcashPowAsync } from "./pow";
+import { initPageNav, PAGE_EVENT, showPage, type PageEventDetail } from "./page-nav";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
   buildNearIntentsAppFees,
@@ -1886,10 +1887,17 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const metaEl = $("xmr-atomic-meta");
     const amtInput = $("xmr-atomic-amount") as HTMLInputElement | null;
     if (!outEl || !routeEl || !amtInput) return;
+    const usdEl = $("xmr-atomic-out-usd");
+    // Status strings render smaller than the crisp numeric quote; USD sub-line only for real quotes.
+    const setOutStatus = (msg: string) => {
+      outEl.textContent = msg;
+      outEl.dataset.state = "status";
+      if (usdEl) usdEl.textContent = "";
+    };
 
     const amt = Number(amtInput.value.trim());
     if (!Number.isFinite(amt) || amt <= 0) {
-      outEl.textContent = "Enter a positive amount";
+      setOutStatus("Enter a positive amount");
       routeEl.textContent = "—";
       return;
     }
@@ -1897,7 +1905,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     try {
       const stale = Date.now() - xmrOrderbookFetchedAt > 30_000;
       if (forceReload || !cachedXmrOrderbook || !cachedXmrPrices || stale) {
-        outEl.textContent = "Fetching live BasicSwap book…";
+        setOutStatus("Fetching live BasicSwap book…");
         const [ob, prices] = await Promise.all([
           fetchBasicSwapOrderbook(),
           fetchXmrBridgePrices(),
@@ -1920,7 +1928,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       });
 
       if (!quote) {
-        outEl.textContent = "No auto-accept match for this size";
+        setOutStatus("No auto-accept match for this size");
         routeEl.textContent = "Try $25–$10,000 size";
         return;
       }
@@ -1932,10 +1940,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
             ? `$${(v / 1_000).toFixed(1)}k`
             : `$${v.toFixed(0)}`;
 
-      outEl.textContent =
-        quote.outputSymbol === "XMR"
-          ? `~${quote.outputAmount.toFixed(4)} XMR (≈ $${quote.outputUsd.toFixed(2)})`
-          : `~${quote.outputAmount.toFixed(4)} SOL (≈ $${quote.outputUsd.toFixed(2)})`;
+      outEl.textContent = quote.outputAmount.toFixed(4);
+      outEl.dataset.state = "quote";
+      if (usdEl) usdEl.textContent = `≈ $${quote.outputUsd.toFixed(2)}`;
+      const outTok = $("xmr-atomic-out-token");
+      if (outTok) outTok.textContent = quote.outputSymbol;
       routeEl.textContent = quote.routeLabel;
       if (depthEl) {
         depthEl.textContent = `${fmtMoney(quote.totalOrderbookDepthUsd)} P2P depth`;
@@ -1950,7 +1959,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         metaEl.textContent = `${neatFeePct}% Neat (50% $Neat burn)${pqNote} · 0% BasicSwap DEX · ~$${quote.effectiveXmrUsd.toFixed(2)}/XMR${modeBNote}`;
       }
     } catch {
-      outEl.textContent = "Orderbook temporarily unreachable";
+      setOutStatus("Orderbook temporarily unreachable");
       routeEl.textContent = "Retry shortly";
     }
   }
@@ -2005,7 +2014,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (revealBtn) revealBtn.hidden = true;
       if (clearBtn) clearBtn.hidden = false;
     } else {
-      if (vaultSavedEl) vaultSavedEl.textContent = "Not set (using Browser WASM Vault)";
+      if (vaultSavedEl) vaultSavedEl.textContent = "Not set · local vault";
       if (badgeEl) badgeEl.textContent = "Hidden from Neat";
       if (statusEl) statusEl.textContent = statusOverride ?? "No private XMR address set.";
       if (unlockBtn) unlockBtn.hidden = true;
@@ -2098,7 +2107,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     $("xmr-dir-sell")?.setAttribute("aria-pressed", String(dir === "xmr_to_sol"));
     $("xmr-dir-route")?.setAttribute("aria-pressed", String(dir === "sol_xmr_sol"));
     const lbl = $("xmr-atomic-amt-label");
-    if (lbl) lbl.textContent = dir === "xmr_to_sol" ? "Amount (XMR)" : "Amount (SOL)";
+    if (lbl) lbl.textContent = "You send";
+    const tok = $("xmr-atomic-token");
+    if (tok) tok.textContent = dir === "xmr_to_sol" ? "XMR" : "SOL";
+    const outTok = $("xmr-atomic-out-token");
+    if (outTok) outTok.textContent = dir === "sol_to_xmr" ? "XMR" : "SOL";
     const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
     if (inp) {
       if (dir === "xmr_to_sol" && Number(inp.value) >= 2) inp.value = "0.5";
@@ -2109,14 +2122,15 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     void refreshXmrAtomicQuote(false);
   }
 
-  $("header-xmr-vault-btn")?.addEventListener("click", () => {
-    const dlg = $("wallet-card") as HTMLDialogElement | null;
-    if (dlg && !dlg.open) dlg.showModal();
-    ($("vault-tab-xmr") as HTMLButtonElement | null)?.click();
-    syncHiddenXmrSettingsUi();
-    void refreshXmrAtomicQuote(false);
-  });
+  // Monero now lives on its own page (#xmr-page); header button + drawer tab both switch to it.
+  $("header-xmr-vault-btn")?.addEventListener("click", () => showPage("xmr"));
   $("vault-tab-xmr")?.addEventListener("click", () => {
+    const dlg = $("wallet-card") as HTMLDialogElement | null;
+    if (dlg?.open) dlg.close();
+    showPage("xmr");
+  });
+  window.addEventListener(PAGE_EVENT, (ev) => {
+    if ((ev as CustomEvent<PageEventDetail>).detail?.page !== "xmr") return;
     syncHiddenXmrSettingsUi();
     void refreshXmrAtomicQuote(false);
   });
@@ -2208,6 +2222,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   syncSolDisplay();
   setPrivacyLevel("standard");
   setActiveRail("v2");
+  initPageNav();
 
   return {
     setActiveRail,

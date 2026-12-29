@@ -26,7 +26,7 @@
   </head>
   <body>
     <header>
-      <h1>
+      <h1 role="link" tabindex="0" aria-label="Neat — Private Send" title="Private Send">
         <svg viewBox="0 0 100 100" aria-hidden="true">
           <rect width="100" height="100" rx="20" fill="#090909" />
           <g fill="currentColor">
@@ -39,6 +39,10 @@
           </g></svg
         >Neat
       </h1>
+      <div class="nav-switch" role="group" aria-label="Page">
+        <button id="nav-tab-send" type="button" aria-pressed="true">Private Send</button>
+        <button id="nav-tab-xmr" type="button" aria-pressed="false"><span class="nav-xmr-dot" aria-hidden="true"></span>Monero</button>
+      </div>
       <button
         id="v2-header-status"
         class="pill live"
@@ -61,7 +65,7 @@
         <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
       </div>
       <nav aria-label="Accounts and preferences">
-        <button id="header-xmr-vault-btn" type="button">XMR Vault</button>
+        <button id="header-xmr-vault-btn" type="button" hidden>XMR Vault</button>
         <button id="header-how-btn" type="button">How it works</button>
         <button data-panel="wallet-card" id="wallet-open" hidden>
           <i data-icon="vault"></i><span id="private-label">Private Vault</span><span hidden id="vault-label">Create XMR Vault</span>
@@ -652,6 +656,123 @@
           </div>
         </section>
       </article>
+      <section id="xmr-page" hidden aria-labelledby="xmr-page-title">
+        <div class="xmr-page-head">
+          <p class="xmr-page-kicker">Monero Rail</p>
+          <h2 id="xmr-page-title">Trustless Native XMR</h2>
+          <div class="xmr-page-strip">
+            <span class="xmr-pill xmr-pill-live" id="xmr-atomic-depth">Loading depth…</span>
+            <span class="xmr-pill xmr-pill-pq" id="xmr-pq-badge" title="Post-quantum sealing · ML-KEM-768 + X25519"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></svg>ML-KEM-768 + X25519</span>
+          </div>
+        </div>
+        <div id="xmr-vault-panel">
+          <section class="xmr-card" id="xmr-atomic-card" aria-label="Monero atomic swap">
+            <div class="xmr-head">
+              <h3 class="xmr-title">Swap</h3>
+              <span class="xmr-head-note">Atomic · P2P · No custody</span>
+            </div>
+            <div class="xmr-seg xmr-seg-3" role="group" aria-label="Atomic swap direction" id="xmr-atomic-dir">
+              <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → XMR</button>
+              <button id="xmr-dir-sell" type="button" aria-pressed="false">XMR → SOL</button>
+              <button id="xmr-dir-route" type="button" aria-pressed="false">SOL → XMR → SOL</button>
+            </div>
+            <div class="xmr-hero">
+              <div class="xmr-box xmr-in">
+                <label class="xmr-label" for="xmr-atomic-amount" id="xmr-atomic-amt-label">You send</label>
+                <div class="xmr-in-row">
+                  <input id="xmr-atomic-amount" inputmode="decimal" value="5" autocomplete="off" aria-labelledby="xmr-atomic-amt-label xmr-atomic-token" />
+                  <span class="xmr-token" id="xmr-atomic-token">SOL</span>
+                </div>
+              </div>
+              <div class="xmr-arrow" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></div>
+              <div class="xmr-box xmr-out">
+                <span class="xmr-label">Estimated receive</span>
+                <div class="xmr-in-row">
+                  <strong class="xmr-out-value" id="xmr-atomic-out" aria-live="polite">Fetching live P2P book…</strong>
+                  <span class="xmr-token" id="xmr-atomic-out-token">XMR</span>
+                </div>
+                <span class="xmr-out-usd" id="xmr-atomic-out-usd"></span>
+              </div>
+            </div>
+            <label class="xmr-toggle" id="xmr-quantum-wrap">
+              <span class="xmr-toggle-text">
+                <span class="xmr-toggle-title">Quantum Shield <span class="xmr-tag">+0.55%</span></span>
+                <span class="xmr-toggle-sub">20-yr HNDL immunity via Railgun ZK</span>
+              </span>
+              <input type="checkbox" id="xmr-quantum-shield" class="xmr-switch" role="switch" />
+            </label>
+            <dl class="xmr-details">
+              <div class="xmr-drow"><dt>Route</dt><dd class="mono" id="xmr-atomic-route">—</dd></div>
+              <div class="xmr-drow"><dt>Fees</dt><dd id="xmr-atomic-meta">0.30% Neat · 0% BasicSwap DEX</dd></div>
+              <div class="xmr-drow xmr-drow-dest"><dt>Hidden destination</dt><dd><span class="mono xmr-dest-addr" id="xmr-vault-saved-addr">Not set</span><button id="xmr-open-settings-btn" type="button" class="xmr-mini-btn">Configure</button></dd></div>
+            </dl>
+            <p class="xmr-foot" id="xmr-atomic-status">Sealed in-browser with ML-KEM-768 + X25519 · never sent in plaintext.</p>
+          </section>
+          <details class="xmr-local-wallet" id="xmr-local-wallet">
+            <summary>
+              <span class="xmr-lw-title"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M16 12.5h2M3 10h18"/></svg>Local Browser XMR Wallet</span>
+              <span id="vault-state" class="xmr-pill xmr-lw-state"></span>
+            </summary>
+            <div class="xmr-lw-body">
+              <p class="xmr-lw-sub">Non-custodial WASM wallet · keys never leave this device.</p>
+              <label class="xmr-field">
+                <span class="xmr-label">Vault PIN</span>
+                <input type="password" inputmode="numeric" id="pin" placeholder="6+ digits" autocomplete="off" />
+              </label>
+              <button id="vault-create" class="xmr-btn-primary" type="button" disabled>Create XMR Vault</button>
+              <button id="vault-unlock" class="xmr-btn-primary" type="button" hidden>Unlock vault</button>
+              <div id="vault-tools" hidden>
+                <div class="row">Received (LWS)<span id="xmr-received">—</span></div>
+                <details id="withdraw">
+                  <summary>Withdraw to SOL (Unlinked Exit)</summary>
+                  <p>
+                    Choose any available XMR amount independently of past deposits. This does not guarantee
+                    unlinkability.
+                  </p>
+                  <div class="row">
+                    <label for="withdraw-amount">Amount in XMR</label
+                    ><span class="balance" id="withdraw-balance"></span>
+                  </div>
+                  <input inputmode="decimal" autocomplete="off" id="withdraw-amount" placeholder="0.00" />
+                  <label
+                    >Solana recipient<input
+                      autocomplete="off"
+                      spellcheck="false"
+                      id="withdraw-to"
+                      placeholder="SOL wallet address"
+                  /></label>
+                  <div role="group" aria-label="Withdrawal venue" id="withdraw-venues" class="choices">
+                    <button data-withdraw="ptlc" aria-pressed="true">PTLC Solvers</button>
+                    <button data-withdraw="thor" aria-pressed="false">Untagged THORChain Streaming</button>
+                  </div>
+                  <button class="primary" id="withdraw-review">Review unlinked exit</button>
+                  <button class="primary" id="withdraw-execute" hidden>Start unlinked exit</button>
+                  <p role="status" id="withdraw-note"></p>
+                </details>
+                <h3>Receive XMR</h3>
+                <pre id="xmr-address"></pre>
+                <button id="copy">Copy address</button>
+                <details id="seed">
+                  <summary>Seed backup</summary>
+                  <p>Anyone with this recovery key can spend your funds. Never share it.</p>
+                  <button id="vault-backup" disabled>Reveal recovery key</button>
+                  <pre id="backup" class="hidden"></pre>
+                </details>
+                <details>
+                  <summary>Send / Sweep XMR</summary>
+                  <label>Monero address<input id="send-to" autocomplete="off" /></label
+                  ><label>Amount in XMR<input id="send-amount" inputmode="decimal" /></label
+                  ><label class="inline"><input type="checkbox" id="sweep" />Sweep spendable balance</label
+                  ><button id="send-review" class="primary">Review send</button
+                  ><button id="send-confirm" class="primary" hidden>Sign &amp; send XMR</button>
+                  <p id="send-note" role="status"></p>
+                </details>
+              </div>
+              <div id="wallet-status" role="status"></div>
+            </div>
+          </details>
+        </div>
+      </section>
       <button id="banner" data-panel="journal-card" hidden>
         <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
         ><span id="banner-legs"></span>
@@ -843,102 +964,8 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
         </div>
         <div class="choices" role="group" aria-label="Vault type">
           <button id="vault-tab-zk" type="button" aria-pressed="true" aria-controls="zk-vault-panel">Private (ZK)</button>
-          <button id="vault-tab-xmr" type="button" aria-pressed="false" aria-controls="xmr-vault-panel">Monero (XMR)</button>
+          <button id="vault-tab-xmr" type="button" aria-pressed="false" title="Open the Monero page">Monero →</button>
         </div>
-      </div>
-      <div id="xmr-vault-panel" hidden>
-      <div class="row">Local WASM XMR Vault<span id="vault-state" class="badge"></span></div>
-      <p>Non-custodial browser Monero wallet (keys never leave your device) + live trustless BasicSwap DEX atomic-swap routing. Zero wrapped tokens, zero CEX custody.</p>
-      <div class="v2-quote-card" id="xmr-atomic-card">
-        <div class="row">
-          <strong>BasicSwap DEX · Native XMR Atomic Swap</strong>
-          <span class="pill" id="xmr-atomic-depth">Loading depth…</span>
-        </div>
-        <div class="row">
-          <span class="pill" id="xmr-pq-badge">Post-Quantum · ML-KEM-768 + X25519</span>
-          <span class="fine">HNDL-Resistant · Self-Custodial WAL</span>
-        </div>
-        <div class="choices" role="group" aria-label="Atomic swap direction" id="xmr-atomic-dir">
-          <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → XMR</button>
-          <button id="xmr-dir-sell" type="button" aria-pressed="false">XMR → SOL</button>
-          <button id="xmr-dir-route" type="button" aria-pressed="false">SOL → XMR → SOL</button>
-        </div>
-        <label>
-          <span id="xmr-atomic-amt-label">Amount (SOL)</span>
-          <input id="xmr-atomic-amount" inputmode="decimal" value="5" autocomplete="off" />
-        </label>
-        <label class="inline" id="xmr-quantum-wrap">
-          <input type="checkbox" id="xmr-quantum-shield" />
-          <span>Quantum-Shielded Railgun ZK barrier (+0.55% · 20-Yr HNDL immunity)</span>
-        </label>
-        <div class="row"><span>Estimated Output</span><strong class="mono" id="xmr-atomic-out">Fetching live P2P book…</strong></div>
-        <div class="row"><span>Optimal Trustless Route</span><span class="mono" id="xmr-atomic-route">—</span></div>
-        <div class="row"><span>Fees</span><span id="xmr-atomic-meta">0.30% Neat (0.15% treasury + 0.15% $Neat burn) · 0% BasicSwap DEX</span></div>
-        <div class="row">
-          <span>Hidden Settings XMR Address</span>
-          <span class="mono" id="xmr-vault-saved-addr">Not set</span>
-        </div>
-        <button id="xmr-open-settings-btn" type="button">Configure Hidden XMR Address in Settings</button>
-        <p class="fine" id="xmr-atomic-status">Live auto-accepting maker quotes from BasicSwap DEX (LTC/ETH/BTC ⇄ Native XMR). Every job &amp; recovery WAL is sealed with NIST FIPS 203 ML-KEM-768 + X25519 — your XMR address stays encrypted client-side and is never sent in plaintext to Neat servers.</p>
-      </div>
-      <label
-        >Vault PIN<input
-          type="password"
-          inputmode="numeric"
-          id="pin"
-          placeholder="6+ digits"
-          autocomplete="off"
-      /></label>
-      <button id="vault-create" class="primary" disabled>Create XMR Vault</button>
-      <button id="vault-unlock" class="primary" hidden>Unlock vault</button>
-      <div id="vault-tools" hidden>
-        <div class="row">Received (LWS)<span id="xmr-received">—</span></div>
-        <details id="withdraw">
-          <summary>Withdraw to SOL (Unlinked Exit)</summary>
-          <p>
-            Choose any available XMR amount independently of past deposits. This does not guarantee
-            unlinkability.
-          </p>
-          <div class="row">
-            <label for="withdraw-amount">Amount in XMR</label
-            ><span class="balance" id="withdraw-balance"></span>
-          </div>
-          <input inputmode="decimal" autocomplete="off" id="withdraw-amount" placeholder="0.00" />
-          <label
-            >Solana recipient<input
-              autocomplete="off"
-              spellcheck="false"
-              id="withdraw-to"
-              placeholder="SOL wallet address"
-          /></label>
-          <div role="group" aria-label="Withdrawal venue" id="withdraw-venues" class="choices">
-            <button data-withdraw="ptlc" aria-pressed="true">PTLC Solvers</button>
-            <button data-withdraw="thor" aria-pressed="false">Untagged THORChain Streaming</button>
-          </div>
-          <button class="primary" id="withdraw-review">Review unlinked exit</button>
-          <button class="primary" id="withdraw-execute" hidden>Start unlinked exit</button>
-          <p role="status" id="withdraw-note"></p>
-        </details>
-        <h3>Receive XMR</h3>
-        <pre id="xmr-address"></pre>
-        <button id="copy">Copy address</button>
-        <details id="seed">
-          <summary>Seed backup</summary>
-          <p>Anyone with this recovery key can spend your funds. Never share it.</p>
-          <button id="vault-backup" disabled>Reveal recovery key</button>
-          <pre id="backup" class="hidden"></pre>
-        </details>
-        <details>
-          <summary>Send / Sweep XMR</summary>
-          <label>Monero address<input id="send-to" autocomplete="off" /></label
-          ><label>Amount in XMR<input id="send-amount" inputmode="decimal" /></label
-          ><label class="inline"><input type="checkbox" id="sweep" />Sweep spendable balance</label
-          ><button id="send-review" class="primary">Review send</button
-          ><button id="send-confirm" class="primary" hidden>Sign &amp; send XMR</button>
-          <p id="send-note" role="status"></p>
-        </details>
-      </div>
-      <div id="wallet-status" role="status"></div>
       </div>
       <div id="zk-vault-panel">
         <div id="zk-onboarding" class="vault-surface">
@@ -1100,33 +1127,33 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
         <h2 id="settings-card-title">Settings</h2>
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
       </div>
-      <div class="v2-quote-card" id="settings-xmr-hidden-card">
-        <div class="row">
-          <strong>Private Monero (XMR) Destination</strong>
-          <span class="pill" id="s-xmr-hidden-badge">Hidden from Neat</span>
+      <section class="xmr-card xmr-settings" id="settings-xmr-hidden-card" aria-label="Private Monero destination">
+        <div class="xmr-head">
+          <span class="xmr-title-wrap"><svg class="xmr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M10.6 5.1A10.6 10.6 0 0 1 12 5c5 0 9 4.5 10 7a13.4 13.4 0 0 1-3.2 4.3M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2.5 5 7 10 7 1.8 0 3.4-.5 4.8-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg><strong class="xmr-title">Private Monero Destination</strong></span>
+          <span class="xmr-pill xmr-pill-pq" id="s-xmr-hidden-badge">Hidden from Neat</span>
         </div>
-        <p class="fine">Save a mainnet Monero address (<code>4…</code> primary or <code>8…</code> subaddress) with strict Base58 + Keccak + Ed25519 curve validation. Stored strictly in your browser (Session RAM or AES-256-GCM encrypted with a 12+ char passphrase) and sealed with Hybrid Post-Quantum <code>ML-KEM-768 + X25519</code> — never sent in plaintext to Neat.</p>
-        <label>
-          Monero Address (Mainnet 4… or 8…)
-          <input id="s-xmr-addr-input" type="password" autocomplete="off" spellcheck="false" placeholder="4… or 8… (95 characters)" />
+        <p class="xmr-sub">Stored only in this browser · sealed with ML-KEM-768 + X25519.</p>
+        <div class="xmr-seg xmr-seg-2" role="group" aria-label="Hidden XMR storage mode">
+          <button id="s-xmr-mode-session" type="button" aria-pressed="true">Session only</button>
+          <button id="s-xmr-mode-encrypted" type="button" aria-pressed="false">Encrypted</button>
+        </div>
+        <label class="xmr-field">
+          <span class="xmr-label">Monero address</span>
+          <input id="s-xmr-addr-input" type="password" autocomplete="off" spellcheck="false" placeholder="4… or 8… · 95 characters" />
         </label>
-        <div class="choices" role="group" aria-label="Hidden XMR storage mode">
-          <button id="s-xmr-mode-session" type="button" aria-pressed="true">Session RAM only</button>
-          <button id="s-xmr-mode-encrypted" type="button" aria-pressed="false">Encrypted in browser</button>
-        </div>
-        <label id="s-xmr-pass-wrap" hidden>
-          Encryption Passphrase (12+ chars, no numeric PINs)
-          <input id="s-xmr-passphrase" type="password" autocomplete="new-password" placeholder="At least 12 characters with letters/words" />
+        <label class="xmr-field" id="s-xmr-pass-wrap" hidden>
+          <span class="xmr-label">Passphrase</span>
+          <input id="s-xmr-passphrase" type="password" autocomplete="new-password" placeholder="12+ characters, not a PIN" />
         </label>
-        <div class="row">
-          <button id="s-xmr-save-btn" class="primary" type="button">Save Hidden Address</button>
-          <button id="s-xmr-unlock-btn" type="button" hidden>Unlock Saved</button>
-          <button id="s-xmr-lock-btn" type="button" hidden>Lock</button>
-          <button id="s-xmr-reveal-btn" type="button" hidden>Reveal</button>
-          <button id="s-xmr-clear-btn" type="button" hidden>Clear</button>
+        <div class="xmr-actions">
+          <button id="s-xmr-save-btn" class="xmr-btn-primary" type="button">Save address</button>
+          <button id="s-xmr-unlock-btn" class="xmr-btn" type="button" hidden>Unlock</button>
+          <button id="s-xmr-lock-btn" class="xmr-btn" type="button" hidden>Lock</button>
+          <button id="s-xmr-reveal-btn" class="xmr-btn" type="button" hidden>Reveal</button>
+          <button id="s-xmr-clear-btn" class="xmr-btn xmr-btn-quiet" type="button" hidden>Clear</button>
         </div>
-        <p class="fine mono" id="s-xmr-status" role="status">No private XMR address set.</p>
-      </div>
+        <p class="xmr-status mono" id="s-xmr-status" role="status">No private XMR address set.</p>
+      </section>
       <p>Changes save automatically. Use separate hosts for Solana and Monero.</p>
       <button id="net">THORChain mainnet</button>
       <label>Solana RPC URL<input id="s-rpc" type="url" spellcheck="false" placeholder="https://" /></label>

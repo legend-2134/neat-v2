@@ -1,3 +1,4 @@
+import { showPage } from "./v2/page-nav";
 import { railName, type Rail } from "./shield";
 // Presentation only. No keys, transaction submission, persistence or background scheduling.
 const node = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -242,7 +243,7 @@ export function mountFunding(changed: () => void, viewBook: () => void) {
   button("view-otc").addEventListener("click", viewBook);
   button("open-vault").addEventListener("click", () => {
     dialog().close();
-    node<HTMLDialogElement>("wallet-card").showModal();
+    showPage("xmr");
   });
   button("verify-words").addEventListener("click", checkBackup);
   dialog().addEventListener("close", () => {

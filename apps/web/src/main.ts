@@ -1,3 +1,4 @@
+import { currentPage, PAGE_EVENT, showPage, type PageEventDetail } from "./v2/page-nav";
 import * as shield from "./shield";
 import * as funding from "./funding";
 import * as ui from "./terminal";
@@ -126,9 +127,18 @@ let lastVaultSpendablePiconeros: bigint | null = null;
 
 const bases = () => THORNODE[settings.thorNet];
 
+/** Switch to the dedicated Monero page and expand the local WASM wallet (replaces the old drawer tab). */
+function openXmrVaultPage() {
+  showPage("xmr");
+  const lw = document.getElementById("xmr-local-wallet") as HTMLDetailsElement | null;
+  if (!lw) return;
+  lw.open = true;
+  lw.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
 function status(msg: string, bad = false) {
   const el = $("status");
-  if ($<HTMLDialogElement>("wallet-card").open) {
+  if (currentPage() === "xmr") {
     $("wallet-status").textContent = msg;
     $("wallet-status").classList.toggle("bad", bad);
   }
@@ -812,7 +822,7 @@ function renderSteps() {
 
 function otcStatus(msg: string, bad = false) {
   const el = $("otc-status");
-  if ($<HTMLDialogElement>("wallet-card").open) {
+  if (currentPage() === "xmr") {
     $("wallet-status").textContent = msg;
     $("wallet-status").classList.toggle("bad", bad);
   }
@@ -899,7 +909,7 @@ let resumeBusy = false;
 
 function resumeStatus(msg: string, bad = false) {
   const el = $("resume-status");
-  if ($<HTMLDialogElement>("wallet-card").open) {
+  if (currentPage() === "xmr") {
     $("wallet-status").textContent = msg;
     $("wallet-status").classList.toggle("bad", bad);
   }
@@ -1170,7 +1180,7 @@ function cancelRouteToVault(routeId: string) {
     renderRoutesList();
   }
   $<HTMLDialogElement>("journal-card").close();
-  $<HTMLDialogElement>("wallet-card").showModal();
+  openXmrVaultPage();
   $("wallet-status").textContent = "Remaining XMR stays in your local vault. Use Send / Sweep XMR below to move it to any address.";
 }
 
@@ -1738,7 +1748,7 @@ async function startPrivateRoute() {
   if (!vault) {
     routeStatus("Unlock your local Neat XMR Vault first (Leg 1 settles into it).", true);
     $<HTMLDialogElement>("summary").close();
-    $<HTMLDialogElement>("wallet-card").showModal();
+    openXmrVaultPage();
     return;
   }
   if (draft.source === "SOL" && (!wallet || !account)) {
@@ -2517,7 +2527,10 @@ async function main() {
   $("quote").addEventListener("click", () => {
     if (!ui.supported() || otcBusy) return;
     // Open vault drawer when paying to local Neat XMR vault and vault isn't unlocked yet
-    if ($("address").hidden && !vault) return $<HTMLDialogElement>("wallet-card").showModal();
+    if ($("address").hidden && !vault) {
+      openXmrVaultPage();
+      return;
+    }
     void getQuote();
   });
   $("go").addEventListener("click", async () => {
@@ -2545,11 +2558,16 @@ function clearBackup() {
   $("vault-backup").textContent = "Reveal recovery key";
 }
 $("seed").ontoggle = () => { if (!$<HTMLDetailsElement>("seed").open) clearBackup(); };
-$("wallet-card").addEventListener("close", () => {
+function resetXmrVaultTransient() {
   clearBackup();
   $("wallet-status").textContent = "";
   pendingVaultSend = null;
   $("send-confirm").hidden = true;
+}
+$("wallet-card").addEventListener("close", resetXmrVaultTransient);
+// Leaving the Monero page clears revealed seeds / pending sends, like closing the old drawer did.
+window.addEventListener(PAGE_EVENT, (ev) => {
+  if ((ev as CustomEvent<PageEventDetail>).detail?.page !== "xmr") resetXmrVaultTransient();
 });
 $("size").oninput = () => {
   const raw = $<HTMLInputElement>("size").value.trim();

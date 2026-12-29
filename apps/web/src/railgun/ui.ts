@@ -5,6 +5,7 @@
 import { formatEther, isAddress } from "ethers";
 import { formatUnits, parseUnits, SOL_DECIMALS } from "../amounts";
 import { validateAssetAddress } from "../thor-assets";
+import { showPage } from "../v2/page-nav";
 import {
   getSolanaWalletState,
   subscribeSolanaWallet,
@@ -282,23 +283,23 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     }
   }
 
+  // The drawer is ZK-only now; the Monero vault lives on its own page (#xmr-page).
   function setVaultDrawerTab(tab: "xmr" | "zk") {
-    $("wallet-card-title").textContent = tab === "zk" ? "Private Vault" : "XMR Vault";
-    $("vault-tab-xmr").setAttribute("aria-pressed", String(tab === "xmr"));
-    $("vault-tab-zk").setAttribute("aria-pressed", String(tab === "zk"));
-    $("xmr-vault-panel").hidden = tab !== "xmr";
-    $("zk-vault-panel").hidden = tab !== "zk";
-    $("zk-vault-state").hidden = tab !== "zk";
-    $("zk-vault-lock").hidden = tab !== "zk" || !getUnlockedZkVault();
-    drawer.scrollTop = 0;
-    if (tab === "zk") {
-      void renderZkVaultState();
-      void renderZkRoutes();
-      if (getUnlockedZkVault() && !syncButton.disabled && balance?.chain !== selectedChain) void syncVault();
-    } else {
-      hidePhrase();
-      advanced.open = false;
+    if (tab === "xmr") {
+      if (drawer.open) drawer.close();
+      showPage("xmr");
+      return;
     }
+    $("wallet-card-title").textContent = "Private Vault";
+    $("vault-tab-xmr").setAttribute("aria-pressed", "false");
+    $("vault-tab-zk").setAttribute("aria-pressed", "true");
+    $("zk-vault-panel").hidden = false;
+    $("zk-vault-state").hidden = false;
+    $("zk-vault-lock").hidden = !getUnlockedZkVault();
+    drawer.scrollTop = 0;
+    void renderZkVaultState();
+    void renderZkRoutes();
+    if (getUnlockedZkVault() && !syncButton.disabled && balance?.chain !== selectedChain) void syncVault();
   }
 
   function setSelectedChain(chain: ZkChainKey, manual: boolean) {
@@ -1150,7 +1151,6 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   $("rail-opt-monero").addEventListener("click", () => setPrivateRail("monero"));
 
   // Bind Vault Drawer Tabs
-  $("vault-tab-xmr").addEventListener("click", () => setVaultDrawerTab("xmr"));
   $("vault-tab-zk").addEventListener("click", () => setVaultDrawerTab("zk"));
 
   // Bind ZK Chain Selector
@@ -1373,7 +1373,6 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
     hidePhrase();
     advanced.open = false;
     window.clearInterval(countdown);
-    setVaultDrawerTab("xmr");
   });
 
   // Initial state: ZK Rail LIVE NOW default while HALTXMRCHAIN=1, default amount 1.0 SOL preview.
@@ -1381,9 +1380,7 @@ export function mountZkUi(deps: ZkUiDeps): ZkUiHandle {
   syncSplitDisplay();
   syncSolDisplay();
   setPrivateRail("zk");
-  setVaultDrawerTab("xmr");
-  void renderZkRoutes();
-  void renderZkVaultState();
+  setVaultDrawerTab("zk");
 
   return {
     setPrivateRail,

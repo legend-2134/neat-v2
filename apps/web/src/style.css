@@ -2482,3 +2482,971 @@ button.header-ca-pill .header-ca-action {
   padding-left: 4px;
   border-left: 1px solid rgba(157, 197, 248, 0.22);
 }
+
+/* ============================================================================
+   Monero Vault + Private Monero Destination (Neo-Tactile)
+   ============================================================================ */
+#wallet-card {
+  overflow-x: hidden;
+}
+#settings-card {
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+#xmr-vault-panel {
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+/* Smoked-glass instrument card */
+#xmr-vault-panel .xmr-card,
+#settings-xmr-hidden-card.xmr-card {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border-radius: 22px;
+  background: linear-gradient(160deg, rgba(196, 216, 240, 0.1) 0%, rgba(22, 31, 45, 0.62) 55%, rgba(12, 17, 26, 0.78) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 20px 44px -16px rgba(3, 8, 18, 0.7),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: var(--nt-ink);
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+  color: var(--nt-ink);
+  white-space: nowrap;
+}
+#xmr-vault-panel .xmr-head-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Status pills */
+:is(#xmr-page, #settings-xmr-hidden-card) .xmr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  width: auto;
+  padding: 0 10px;
+  border-radius: 999px;
+  font: 500 11px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: rgba(10, 15, 24, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #b9c7d9;
+}
+:is(#xmr-page, #settings-xmr-hidden-card) .xmr-pill svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+#xmr-page .xmr-pill-live::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(85, 223, 177, 0.6);
+  flex: none;
+}
+:is(#xmr-page, #settings-xmr-hidden-card) .xmr-pill-pq {
+  color: #9fe9ff;
+  border-color: rgba(91, 228, 255, 0.28);
+}
+#vault-state {
+  text-transform: capitalize;
+}
+#vault-state:empty {
+  display: none;
+}
+
+/* Segmented pill switchers */
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-seg {
+  display: grid;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(10, 15, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.5);
+}
+#xmr-vault-panel .xmr-seg-3 {
+  grid-template-columns: 1fr 1fr 1.3fr;
+}
+#settings-xmr-hidden-card .xmr-seg-2 {
+  grid-template-columns: 1fr 1fr;
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-seg button {
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #8fa4be;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-seg button:hover:enabled {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: transparent;
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-seg button[aria-pressed="true"] {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  color: #fff;
+  border-color: transparent;
+  box-shadow:
+    0 4px 14px rgba(61, 113, 245, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+/* Hero amount & quote surface */
+#xmr-vault-panel .xmr-hero {
+  border-radius: 18px;
+  background: rgba(8, 12, 20, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  transition: border-color 0.15s;
+}
+#xmr-vault-panel .xmr-hero:focus-within {
+  border-color: rgba(91, 228, 255, 0.35);
+}
+#xmr-vault-panel .xmr-in,
+#xmr-vault-panel .xmr-out {
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px;
+}
+#xmr-vault-panel .xmr-out {
+  background: rgba(255, 255, 255, 0.02);
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-label {
+  display: block;
+  font-size: 12px;
+  letter-spacing: 0.01em;
+  color: var(--nt-muted);
+}
+#xmr-vault-panel .xmr-in-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#xmr-vault-panel #xmr-atomic-amount {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font: 600 30px/1.2 var(--mono);
+  letter-spacing: -1.2px;
+  font-variant-numeric: tabular-nums;
+  color: #f6f9ff;
+}
+#xmr-vault-panel #xmr-atomic-amount:focus,
+#xmr-vault-panel #xmr-atomic-amount:focus-visible {
+  outline: 0;
+  border: 0;
+}
+#xmr-vault-panel .xmr-token {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font: 600 13px var(--mono);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--nt-ink);
+}
+#xmr-vault-panel .xmr-hero-divider {
+  position: relative;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.07);
+}
+#xmr-vault-panel .xmr-hero-divider span {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: #121822;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--nt-muted);
+}
+#xmr-vault-panel .xmr-hero-divider svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#xmr-vault-panel .xmr-out-value {
+  font: 600 20px/1.3 var(--mono);
+  letter-spacing: -0.6px;
+  font-variant-numeric: tabular-nums;
+  color: #6ceaff;
+  text-shadow: 0 0 18px rgba(91, 228, 255, 0.22);
+  overflow-wrap: anywhere;
+}
+
+/* Quantum Shield pill toggle */
+#xmr-vault-panel .xmr-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(10, 15, 24, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+}
+#xmr-vault-panel .xmr-toggle-text {
+  display: grid;
+  gap: 2px;
+}
+#xmr-vault-panel .xmr-toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nt-ink);
+}
+#xmr-vault-panel .xmr-tag {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font: 500 10.5px var(--mono);
+  background: rgba(91, 228, 255, 0.1);
+  border: 1px solid rgba(91, 228, 255, 0.22);
+  color: #9fe9ff;
+}
+#xmr-vault-panel .xmr-toggle-sub {
+  font-size: 12px;
+  color: var(--nt-muted);
+}
+#xmr-vault-panel #xmr-quantum-shield.xmr-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  position: relative;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  transition:
+    background 0.18s,
+    border-color 0.18s;
+}
+#xmr-vault-panel #xmr-quantum-shield.xmr-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #c9d4e3;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+  transition: transform 0.18s;
+}
+#xmr-vault-panel #xmr-quantum-shield.xmr-switch:checked {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  border-color: rgba(145, 200, 255, 0.55);
+}
+#xmr-vault-panel #xmr-quantum-shield.xmr-switch:checked::before {
+  transform: translateX(16px);
+  background: #fff;
+}
+#xmr-vault-panel #xmr-quantum-shield.xmr-switch:focus-visible {
+  outline: 2px solid var(--nt-cyan);
+  outline-offset: 2px;
+}
+
+/* Inset details card */
+#xmr-vault-panel .xmr-details {
+  display: grid;
+  margin: 0;
+  padding: 4px 14px;
+  border-radius: 16px;
+  background: rgba(10, 15, 24, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+#xmr-vault-panel .xmr-drow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  padding: 9px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+#xmr-vault-panel .xmr-drow:last-child {
+  border-bottom: 0;
+}
+#xmr-vault-panel .xmr-drow dt {
+  font-size: 12px;
+  color: var(--nt-muted);
+  white-space: nowrap;
+}
+#xmr-vault-panel .xmr-drow dd {
+  margin: 0;
+  min-width: 0;
+  text-align: right;
+  font-size: 12px;
+  color: var(--nt-ink);
+}
+#xmr-vault-panel #xmr-atomic-route {
+  font-family: var(--mono);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+#xmr-vault-panel #xmr-atomic-meta {
+  line-height: 1.45;
+  color: #c4d0df;
+  overflow-wrap: anywhere;
+}
+#xmr-vault-panel .xmr-drow-dest dd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+#xmr-vault-panel .xmr-dest-addr {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #c4d0df;
+}
+#xmr-vault-panel .xmr-mini-btn {
+  flex: none;
+  min-height: 26px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(196, 216, 240, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--nt-ink);
+}
+#xmr-vault-panel .xmr-mini-btn:hover:enabled {
+  background: rgba(196, 216, 240, 0.18);
+  border-color: rgba(91, 228, 255, 0.45);
+}
+#xmr-vault-panel .xmr-foot {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #7f91a8;
+  text-align: center;
+}
+
+/* Local Browser XMR Wallet accordion */
+#xmr-vault-panel .xmr-local-wallet {
+  padding: 0;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(14, 20, 30, 0.55);
+  overflow: hidden;
+  transition:
+    border-color 0.15s,
+    background 0.15s;
+}
+#xmr-vault-panel .xmr-local-wallet[open] {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(16, 23, 34, 0.7);
+}
+#xmr-vault-panel .xmr-local-wallet > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 50px;
+  padding: 12px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nt-ink);
+  list-style: none;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+#xmr-vault-panel .xmr-local-wallet > summary:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+#xmr-vault-panel .xmr-local-wallet > summary::after {
+  margin: 0 2px 3px 4px;
+}
+#xmr-vault-panel .xmr-local-wallet[open] > summary::after {
+  margin-bottom: -4px;
+}
+#xmr-vault-panel .xmr-lw-title {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+#xmr-vault-panel .xmr-lw-title svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--nt-muted);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+#xmr-vault-panel .xmr-local-wallet > .xmr-lw-body {
+  display: grid;
+  gap: 12px;
+  margin-top: 0;
+  padding: 14px 16px 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+#xmr-vault-panel .xmr-lw-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--nt-muted);
+}
+#xmr-vault-panel .xmr-lw-body details {
+  padding: 6px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(8, 12, 20, 0.4);
+}
+#xmr-vault-panel .xmr-lw-body pre {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(6, 10, 18, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#xmr-vault-panel .xmr-lw-body button:not(.xmr-btn-primary, .primary, [aria-pressed]) {
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(196, 216, 240, 0.12) 0%, rgba(120, 146, 178, 0.08) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+#xmr-vault-panel .xmr-lw-body button:not(.xmr-btn-primary, .primary, [aria-pressed]):hover:enabled {
+  border-color: rgba(91, 228, 255, 0.45);
+}
+
+/* Recessed inputs */
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-field {
+  display: grid;
+  gap: 6px;
+}
+#xmr-vault-panel .xmr-lw-body input:not([type="checkbox"]),
+#settings-xmr-hidden-card input {
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 14px;
+  border-radius: 13px;
+  background: rgba(9, 14, 23, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: var(--nt-ink);
+  font-family: var(--mono);
+  font-size: 13px;
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.42);
+}
+#xmr-vault-panel .xmr-lw-body input:not([type="checkbox"])::placeholder,
+#settings-xmr-hidden-card input::placeholder {
+  color: #6c809a;
+}
+#xmr-vault-panel .xmr-lw-body input:not([type="checkbox"]):focus,
+#settings-xmr-hidden-card input:focus {
+  outline: 0;
+  border-color: rgba(91, 228, 255, 0.58);
+  background: rgba(11, 18, 29, 0.78);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.45),
+    0 0 0 3px rgba(91, 228, 255, 0.14);
+}
+
+/* Pill buttons */
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-btn-primary {
+  width: 100%;
+  min-height: 46px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 650;
+  color: #fff;
+  border: 1px solid rgba(145, 200, 255, 0.5);
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  box-shadow:
+    0 8px 20px -6px rgba(61, 113, 245, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-btn-primary:hover:enabled {
+  background: linear-gradient(180deg, var(--nt-cobalt-hi) 0%, var(--nt-cobalt-lo) 100%);
+  border-color: rgba(145, 200, 255, 0.7);
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+:is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  filter: none;
+}
+#settings-xmr-hidden-card .xmr-btn {
+  min-height: 38px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--nt-ink);
+  background: linear-gradient(180deg, rgba(196, 216, 240, 0.14) 0%, rgba(120, 146, 178, 0.09) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+#settings-xmr-hidden-card .xmr-btn:hover:enabled {
+  background: rgba(196, 216, 240, 0.2);
+  border-color: rgba(91, 228, 255, 0.45);
+}
+#settings-xmr-hidden-card .xmr-btn-quiet {
+  background: transparent;
+  color: #ff9f9f;
+  border-color: rgba(255, 140, 140, 0.22);
+  box-shadow: none;
+}
+#settings-xmr-hidden-card .xmr-btn-quiet:hover:enabled {
+  background: rgba(255, 120, 120, 0.08);
+  border-color: rgba(255, 140, 140, 0.4);
+}
+
+/* Private Monero Destination specifics */
+#settings-xmr-hidden-card .xmr-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+#settings-xmr-hidden-card .xmr-title {
+  font-size: 14px;
+}
+#settings-xmr-hidden-card .xmr-ico {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: var(--nt-cyan);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.9;
+}
+#settings-xmr-hidden-card .xmr-sub {
+  margin: -6px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--nt-muted);
+}
+#settings-xmr-hidden-card .xmr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#settings-xmr-hidden-card .xmr-actions .xmr-btn-primary {
+  flex: 1 1 100%;
+}
+#settings-xmr-hidden-card .xmr-actions .xmr-btn {
+  flex: 1 1 0;
+  min-width: 72px;
+}
+#settings-xmr-hidden-card .xmr-status {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(6, 10, 18, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font: 11.5px/1.45 var(--mono);
+  color: #a9bad0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 430px) {
+  #xmr-vault-panel .xmr-card,
+  #settings-xmr-hidden-card.xmr-card {
+    padding: 14px;
+    gap: 12px;
+    border-radius: 20px;
+  }
+  #xmr-vault-panel #xmr-atomic-amount {
+    font-size: 26px;
+  }
+  :is(#xmr-vault-panel, #settings-xmr-hidden-card) .xmr-seg button {
+    padding: 4px;
+    font-size: 11px;
+  }
+  #xmr-vault-panel .xmr-out-value {
+    font-size: 18px;
+  }
+  #xmr-vault-panel .xmr-head-pills {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 360px) {
+  #xmr-vault-panel .xmr-seg-3 {
+    grid-template-columns: 1fr 1fr;
+    border-radius: 18px;
+  }
+  #xmr-vault-panel #xmr-dir-route {
+    grid-column: 1 / -1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #xmr-vault-panel #xmr-quantum-shield.xmr-switch,
+  #xmr-vault-panel #xmr-quantum-shield.xmr-switch::before,
+  #xmr-vault-panel .xmr-hero,
+  #xmr-vault-panel .xmr-local-wallet {
+    transition: none;
+  }
+}
+
+/* ============================================================================
+   Page switcher (Private Send ⇄ Monero) + dedicated Monero page (#xmr-page)
+   ============================================================================ */
+header h1 {
+  cursor: pointer;
+  border-radius: 12px;
+}
+header h1:focus-visible {
+  outline: 2px solid var(--nt-cyan);
+  outline-offset: 4px;
+}
+
+.nav-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(10, 15, 24, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(18px) saturate(130%);
+  -webkit-backdrop-filter: blur(18px) saturate(130%);
+}
+.nav-switch button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--nt-muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.1px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    box-shadow 0.18s;
+}
+.nav-switch button:hover {
+  color: var(--nt-ink);
+  background: rgba(255, 255, 255, 0.04);
+}
+.nav-switch button[aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(212, 226, 244, 0.2) 0%, rgba(132, 156, 188, 0.1) 100%);
+  color: #f4f8fd;
+  box-shadow:
+    0 4px 12px -4px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+.nav-switch button:focus-visible {
+  outline: 2px solid var(--nt-cyan);
+  outline-offset: 2px;
+}
+.nav-xmr-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: #f26822;
+  box-shadow: 0 0 8px rgba(242, 104, 34, 0.7);
+  flex: none;
+}
+#header-xmr-vault-btn[aria-pressed="true"] {
+  border-color: rgba(242, 104, 34, 0.45);
+}
+@media (max-width: 750px) {
+  .nav-switch {
+    order: 1;
+    width: 100%;
+  }
+  .nav-switch button {
+    flex: 1;
+  }
+}
+
+/* Monero page stage */
+#xmr-page {
+  display: grid;
+  gap: 18px;
+  padding-bottom: 28px;
+  animation: xmr-page-in 0.28s ease-out;
+}
+#xmr-page[hidden] {
+  display: none;
+}
+@keyframes xmr-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.xmr-page-head {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 8px 0 2px;
+  text-align: center;
+}
+.xmr-page-kicker {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgba(242, 140, 82, 0.92);
+}
+#xmr-page-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.6px;
+  color: #f4f8fd;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.45);
+}
+.xmr-page-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+#xmr-page #xmr-vault-panel {
+  display: grid;
+  gap: 18px;
+  padding: 0;
+}
+
+/* Hero swap card: same Neo-Tactile chassis as `main > article`, plus a calm stealth aura */
+#xmr-page #xmr-atomic-card {
+  position: relative;
+  gap: 14px;
+  border-radius: 30px;
+  padding: 18px;
+  background: linear-gradient(
+    155deg,
+    rgba(182, 204, 230, 0.18) 0%,
+    rgba(88, 112, 144, 0.12) 44%,
+    rgba(18, 26, 39, 0.62) 100%
+  );
+  backdrop-filter: blur(32px) saturate(140%);
+  -webkit-backdrop-filter: blur(32px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 36px 76px -14px rgba(3, 8, 18, 0.78),
+    0 14px 44px -10px rgba(91, 228, 255, 0.24),
+    0 0 90px -30px rgba(242, 104, 34, 0.22),
+    inset 0 1px 1px rgba(255, 255, 255, 0.36),
+    inset -1px -1px 22px rgba(91, 228, 255, 0.2);
+}
+#xmr-page .xmr-head {
+  padding: 0 4px;
+}
+#xmr-page .xmr-head-note {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--nt-muted);
+}
+
+/* You send / You receive inset dark-glass boxes */
+#xmr-page #xmr-vault-panel .xmr-hero {
+  position: relative;
+  display: grid;
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+#xmr-page #xmr-vault-panel .xmr-box {
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px;
+  border-radius: 20px;
+  background: rgba(6, 10, 17, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow:
+    inset 0 2px 10px rgba(0, 0, 0, 0.45),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  transition: border-color 0.15s;
+}
+#xmr-page #xmr-vault-panel .xmr-box:focus-within {
+  border-color: rgba(91, 228, 255, 0.35);
+}
+#xmr-page #xmr-vault-panel .xmr-out.xmr-box {
+  background: rgba(6, 10, 17, 0.42);
+}
+#xmr-page .xmr-arrow {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin: -10px auto;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #1c2533 0%, #111823 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--nt-ink);
+  box-shadow:
+    0 0 0 4px rgba(12, 18, 27, 0.9),
+    0 6px 14px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+#xmr-page .xmr-arrow svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#xmr-page #xmr-vault-panel .xmr-out-value {
+  flex: 1;
+  min-width: 0;
+  font: 600 30px/1.2 var(--mono);
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+  color: #f6f9ff;
+  text-shadow: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#xmr-page #xmr-vault-panel .xmr-out-value[data-state="status"] {
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--nt-muted);
+  white-space: normal;
+}
+#xmr-page .xmr-out-usd {
+  min-height: 16px;
+  font: 500 12px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--nt-muted);
+}
+#xmr-page #xmr-vault-panel .xmr-token {
+  height: 34px;
+  padding: 0 14px;
+  background: linear-gradient(180deg, rgba(212, 226, 244, 0.14) 0%, rgba(132, 156, 188, 0.06) 100%);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+/* Local WASM wallet: lighter companion card */
+#xmr-page #xmr-vault-panel .xmr-local-wallet {
+  border-radius: 24px;
+  background: linear-gradient(160deg, rgba(196, 216, 240, 0.08) 0%, rgba(16, 23, 34, 0.62) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  box-shadow:
+    0 20px 44px -18px rgba(3, 8, 18, 0.7),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+#xmr-page #xmr-vault-panel .xmr-local-wallet > summary {
+  min-height: 56px;
+  padding: 14px 18px;
+}
+
+@media (max-width: 480px) {
+  #xmr-page #xmr-atomic-card {
+    padding: 12px;
+    border-radius: 22px;
+  }
+  #xmr-page #xmr-vault-panel .xmr-out-value,
+  #xmr-page #xmr-vault-panel #xmr-atomic-amount {
+    font-size: 24px;
+  }
+  #xmr-page-title {
+    font-size: 22px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #xmr-page {
+    animation: none;
+  }
+  .nav-switch button,
+  #xmr-page #xmr-vault-panel .xmr-box {
+    transition: none;
+  }
+}
