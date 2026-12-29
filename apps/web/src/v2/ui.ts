@@ -1859,6 +1859,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const cmd = $("verify-cli-cmd")?.textContent?.trim() || "";
     void copyTextWithFeedback($<HTMLButtonElement>("verify-copy-cmd"), cmd);
   });
+  $("footer-ca-copy")?.addEventListener("click", () => {
+    const ca = $("footer-ca-val")?.textContent?.trim() || "";
+    void copyTextWithFeedback($<HTMLButtonElement>("footer-ca-copy"), ca);
+  });
 
   for (const dlg of [howDialog, verifyDialog, termsDialog]) {
     if (!dlg) continue;
