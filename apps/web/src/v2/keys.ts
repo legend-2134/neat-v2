@@ -11,7 +11,7 @@
 
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
-import { Wallet, hexlify, toUtf8Bytes } from "ethers";
+import { Wallet, getBytes, hexlify, toUtf8Bytes } from "ethers";
 import { poseidon2, poseidon3 } from "poseidon-lite";
 import { base58Encode } from "../base58";
 import { signMessage, type StdAccount, type StdWallet } from "../wallet";
@@ -278,6 +278,38 @@ export function deriveV2TransferKeysFromSignature(
     exitRecoveryEoa,
     unshieldToOriginEoa,
   };
+}
+
+/**
+ * Deterministically derives a unique per-leg `exitRecoveryEoa` (Mayan SWIFT `trader`) from
+ * `(splitSeedHex, jobIdHex, legIndex)` using HKDF-SHA256 + secp256k1.
+ * Matches `derive_split_leg_exit_recovery_signing_key()` in `crates/neat-rofl/src/crypto.rs`
+ * bit-for-bit so multi-leg exits never share an on-chain Mayan `trader` while remaining 100%
+ * self-custodially recoverable from the user's recovery receipt.
+ */
+export function deriveSplitLegExitRecoveryWallet(
+  splitSeedHex: string,
+  jobIdHex: string,
+  legIndex: number,
+): Wallet {
+  if (!Number.isInteger(legIndex) || legIndex < 0) {
+    throw new Error("legIndex must be a non-negative integer");
+  }
+  const seedBytes = getBytes(splitSeedHex);
+  if (seedBytes.length !== 32) {
+    throw new Error("splitSeedHex must be 32 bytes");
+  }
+  const info = `exit-recovery-v25:${jobIdHex.toLowerCase()}:${legIndex}`;
+  const skBytes = hkdf(
+    sha256,
+    seedBytes,
+    toUtf8Bytes("neat-v2-compact-split-v1"),
+    toUtf8Bytes(info),
+    32,
+  );
+  const wallet = new Wallet(hexlify(skBytes));
+  skBytes.fill(0);
+  return wallet;
 }
 
 /**

@@ -671,8 +671,7 @@ pub fn build_clean_exit_router_calldata_for_leg(
             .map_err(|_| "invalid_origin_addr")?;
         let tb_params = TrackBExitParams {
             dest_solana_wallet: leg.dest_solana_wallet,
-            exit_recovery_eoa: parse_evm_address(&tb.exit_recovery_eoa)
-                .map_err(|_| "invalid_exit_recovery_eoa")?,
+            exit_recovery_eoa: leg.exit_recovery_eoa,
             max_slippage_bps: tb.max_slippage_bps,
             not_before: leg.not_before,
             auction_duration: tb.auction_duration,

@@ -255,4 +255,228 @@ theorem compliance_refund_returns_to_solana_origin
       subst hEq
       exact hMem hWb
 
+/-!
+  # Neat v2.5.0 Anti-Forensics Formal Proofs (Theorems 23–25)
+  1. `quantized_unshield_conservation_and_band_collision`: Whole-dollar quantized gross unshielding
+     strictly conserves `sum(grossLegs) + privateChange = S`, keeps `privateChange < totalStep`
+     privately in Output `[0]`, enforces `legStep | g` on every leg, and collapses every shield in
+     `[m * totalStep, (m + 1) * totalStep)` onto the identical quantized gross total.
+  2. `per_leg_recovery_eoa_isolation`: Domain-separated per-leg Mayan SWIFT `trader`
+     (`exit_recovery_eoa[i]`) is pairwise distinct across all legs `i ≠ j` and disjoint from all
+     per-leg `exit_eoa[j]`.
+  3. `epoch_aligned_dwell_band_uniformity`: Snapping dwell bases onto coarse UTC epochs
+     `((t + minDwell) / epochSecs + 1) * epochSecs` maps all arrivals in the same UTC epoch window
+     to the exact same wakeup distribution base while strictly preserving `epochBase ≥ t + minDwell`.
+-/
+
+def quantizeTotalGross (S totalStep : Nat) : Nat :=
+  (S / totalStep) * totalStep
+
+def quantizePrivateChange (S totalStep : Nat) : Nat :=
+  S - quantizeTotalGross S totalStep
+
+/-- Partition `remExtra` extra `legStep`-sized units proportionally across `bps`, adding `minUnits`
+    base units to every leg and scaling each leg by `legStep` (`allocate_quantized_gross_by_bps`). -/
+def allocateQuantizedUnitsAux (remExtra totalDist minUnits legStep : Nat) : List Nat → List Nat
+  | [] => []
+  | [_] => [(minUnits + remExtra) * legStep]
+  | b :: rest =>
+      let extra := min ((totalDist * b) / 10000) remExtra
+      ((minUnits + extra) * legStep) ::
+        allocateQuantizedUnitsAux (remExtra - extra) totalDist minUnits legStep rest
+
+def allocateQuantizedGross (S totalStep legStep minUnits : Nat) (bps : List Nat) : List Nat :=
+  let totalUnits := quantizeTotalGross S totalStep / legStep
+  let dist := totalUnits - minUnits * bps.length
+  allocateQuantizedUnitsAux dist dist minUnits legStep bps
+
+private theorem allocateQuantizedUnitsAux_props
+    (remExtra totalDist minUnits legStep : Nat) (bps : List Nat) (hne : bps ≠ []) :
+    sumList (allocateQuantizedUnitsAux remExtra totalDist minUnits legStep bps) =
+      (minUnits * bps.length + remExtra) * legStep ∧
+    (∀ g, g ∈ allocateQuantizedUnitsAux remExtra totalDist minUnits legStep bps →
+      g % legStep = 0 ∧ g ≥ minUnits * legStep) := by
+  induction bps generalizing remExtra with
+  | nil => contradiction
+  | cons b rest ih =>
+      cases rest with
+      | nil =>
+          simp only [allocateQuantizedUnitsAux, sumList, List.length_singleton, Nat.mul_one,
+            Nat.add_zero, List.mem_singleton]
+          refine ⟨trivial, ?_⟩
+          intro g hg
+          subst hg
+          refine ⟨Nat.mul_mod_left _ _, ?_⟩
+          exact Nat.mul_le_mul_right legStep (Nat.le_add_right _ _)
+      | cons b2 rest2 =>
+          have hRestNe : b2 :: rest2 ≠ [] := by simp
+          simp only [allocateQuantizedUnitsAux, sumList, List.length_cons, List.mem_cons]
+          let extra := min ((totalDist * b) / 10000) remExtra
+          have hExtraLe : extra ≤ remExtra := Nat.min_le_right _ _
+          have hRec := ih (remExtra - extra) hRestNe
+          constructor
+          · change (minUnits + extra) * legStep +
+                sumList (allocateQuantizedUnitsAux (remExtra - extra) totalDist minUnits legStep (b2 :: rest2)) =
+              (minUnits * (rest2.length + 1 + 1) + remExtra) * legStep
+            rw [hRec.1]
+            have hUnits :
+                (minUnits + extra) + (minUnits * (rest2.length + 1) + (remExtra - extra)) =
+                  minUnits * (rest2.length + 1 + 1) + remExtra := by
+              have hMul : minUnits * (rest2.length + 1 + 1) =
+                  minUnits * (rest2.length + 1) + minUnits := by
+                rw [Nat.mul_add, Nat.mul_one]
+              omega
+            rw [← Nat.add_mul]
+            simp only [List.length_cons]
+            rw [hUnits]
+          · intro g hg
+            cases hg with
+            | inl hEq =>
+                subst hEq
+                refine ⟨Nat.mul_mod_left _ _, ?_⟩
+                exact Nat.mul_le_mul_right legStep (Nat.le_add_right _ _)
+            | inr hIn =>
+                exact hRec.2 g hIn
+
+private theorem execGrossChain_sub (rem : Nat) (gs : List Nat) (hLe : sumList gs ≤ rem) :
+    execGrossChain rem gs = rem - sumList gs := by
+  induction gs generalizing rem with
+  | nil =>
+      simp [execGrossChain, sumList]
+  | cons g rest ih =>
+      simp only [sumList] at hLe
+      simp only [execGrossChain, sumList]
+      have hRestLe : sumList rest ≤ rem - g := by omega
+      rw [ih (rem - g) hRestLe]
+      omega
+
+/-- Theorem 23 (Neat v2.5.0 Quantized Whole-Dollar Unshield Conservation & Band Collision):
+    For any shielded note `S`, step schedule `totalStep = k * legStep` (`k > 0`, `legStep > 0`),
+    non-empty `bps`, and `minUnits * bps.length ≤ quantizeTotalGross S totalStep / legStep`:
+    1. `sumList grossLegs = quantizeTotalGross S totalStep`
+    2. `sumList grossLegs + quantizePrivateChange S totalStep = S`
+    3. `quantizePrivateChange S totalStep < totalStep`
+    4. `execGrossChain S grossLegs = quantizePrivateChange S totalStep` (final Output `[0]`)
+    5. Every leg satisfies `g % legStep = 0 ∧ g ≥ minUnits * legStep`
+    6. Any two shields `S₁, S₂ ∈ [m * totalStep, (m + 1) * totalStep)` produce identical
+       `quantizeTotalGross S₁ totalStep = quantizeTotalGross S₂ totalStep`. -/
+theorem quantized_unshield_conservation_and_band_collision
+    (S S1 S2 m k legStep minUnits : Nat) (bps : List Nat)
+    (hkPos : k > 0)
+    (hLegPos : legStep > 0)
+    (hne : bps ≠ [])
+    (hEnough : minUnits * bps.length ≤ quantizeTotalGross S (k * legStep) / legStep)
+    (hBand1Lo : m * (k * legStep) ≤ S1)
+    (hBand1Hi : S1 < (m + 1) * (k * legStep))
+    (hBand2Lo : m * (k * legStep) ≤ S2)
+    (hBand2Hi : S2 < (m + 1) * (k * legStep)) :
+    let totalStep := k * legStep
+    let grossLegs := allocateQuantizedGross S totalStep legStep minUnits bps
+    let privChange := quantizePrivateChange S totalStep
+    sumList grossLegs = quantizeTotalGross S totalStep ∧
+    sumList grossLegs + privChange = S ∧
+    privChange < totalStep ∧
+    execGrossChain S grossLegs = privChange ∧
+    (∀ g, g ∈ grossLegs → g % legStep = 0 ∧ g ≥ minUnits * legStep) ∧
+    quantizeTotalGross S1 totalStep = quantizeTotalGross S2 totalStep := by
+  dsimp only
+  let totalStep := k * legStep
+  have hStepPos : totalStep > 0 := Nat.mul_pos hkPos hLegPos
+  have hQuantEqUnits : (quantizeTotalGross S totalStep / legStep) * legStep =
+      quantizeTotalGross S totalStep := by
+    unfold quantizeTotalGross
+    have hAssoc : (S / totalStep) * totalStep = ((S / totalStep) * k) * legStep := by
+      simp only [totalStep, Nat.mul_assoc]
+    rw [hAssoc, Nat.mul_div_cancel _ hLegPos]
+  have hProps :=
+    allocateQuantizedUnitsAux_props
+      (quantizeTotalGross S totalStep / legStep - minUnits * bps.length)
+      (quantizeTotalGross S totalStep / legStep - minUnits * bps.length)
+      minUnits legStep bps hne
+  have hSum : sumList (allocateQuantizedGross S totalStep legStep minUnits bps) =
+      quantizeTotalGross S totalStep := by
+    unfold allocateQuantizedGross
+    rw [hProps.1]
+    have hAdd : minUnits * bps.length +
+        (quantizeTotalGross S totalStep / legStep - minUnits * bps.length) =
+        quantizeTotalGross S totalStep / legStep := Nat.add_sub_cancel' hEnough
+    rw [hAdd, hQuantEqUnits]
+  have hQuantLe : quantizeTotalGross S totalStep ≤ S := by
+    unfold quantizeTotalGross
+    rw [Nat.mul_comm]
+    exact Nat.mul_div_le S totalStep
+  have hCons : sumList (allocateQuantizedGross S totalStep legStep minUnits bps) +
+      quantizePrivateChange S totalStep = S := by
+    unfold quantizePrivateChange
+    omega
+  have hChangeBound : quantizePrivateChange S totalStep < totalStep := by
+    unfold quantizePrivateChange quantizeTotalGross
+    have hMod := Nat.mod_lt S hStepPos
+    have hDivMod := Nat.div_add_mod S totalStep
+    have hComm : totalStep * (S / totalStep) = (S / totalStep) * totalStep := Nat.mul_comm _ _
+    omega
+  have hExec : execGrossChain S (allocateQuantizedGross S totalStep legStep minUnits bps) =
+      quantizePrivateChange S totalStep := by
+    have hLe : sumList (allocateQuantizedGross S totalStep legStep minUnits bps) ≤ S := by omega
+    rw [execGrossChain_sub S _ hLe, hSum]
+    rfl
+  have hBandEq : quantizeTotalGross S1 totalStep = quantizeTotalGross S2 totalStep := by
+    unfold quantizeTotalGross
+    have hDiv1 : S1 / totalStep = m := by
+      have h1 : m ≤ S1 / totalStep := (Nat.le_div_iff_mul_le hStepPos).mpr hBand1Lo
+      have h2 : S1 / totalStep < m + 1 := (Nat.div_lt_iff_lt_mul hStepPos).mpr hBand1Hi
+      omega
+    have hDiv2 : S2 / totalStep = m := by
+      have h1 : m ≤ S2 / totalStep := (Nat.le_div_iff_mul_le hStepPos).mpr hBand2Lo
+      have h2 : S2 / totalStep < m + 1 := (Nat.div_lt_iff_lt_mul hStepPos).mpr hBand2Hi
+      omega
+    rw [hDiv1, hDiv2]
+  exact ⟨hSum, hCons, hChangeBound, hExec, hProps.2, hBandEq⟩
+
+/-- Abstract domain-separated per-leg key derivation model (HKDF tag bit `0` = exit EOA,
+    tag bit `1` = exit recovery EOA / Mayan SWIFT `trader`). -/
+def domainTaggedLegKey (domainTag legIdx : Nat) : Nat :=
+  2 * legIdx + domainTag
+
+/-- Theorem 24 (Neat v2.5.0 Per-Leg Mayan `trader` / `exit_recovery_eoa` Isolation):
+    Under domain-separated per-leg derivation (`domainTag = 0` for `exit_eoa`, `domainTag = 1`
+    for `exit_recovery_eoa`), no two distinct legs share a recovery EOA (`i ≠ j → rec i ≠ rec j`)
+    and no leg's recovery EOA collides with any leg's exit EOA (`rec i ≠ exit j`). -/
+theorem per_leg_recovery_eoa_isolation (i j : Nat) :
+    (i ≠ j → domainTaggedLegKey 1 i ≠ domainTaggedLegKey 1 j) ∧
+    domainTaggedLegKey 1 i ≠ domainTaggedLegKey 0 j := by
+  unfold domainTaggedLegKey
+  constructor <;> omega
+
+/-- Epoch-aligned dwell wakeup base (`((t + minDwell) / epochSecs + 1) * epochSecs`). -/
+def epochAlignedDwellBase (t minDwell epochSecs : Nat) : Nat :=
+  ((t + minDwell) / epochSecs + 1) * epochSecs
+
+/-- Theorem 25 (Neat v2.5.0 Epoch-Aligned Dwell Band Uniformity & PPOI Floor):
+    When `minDwell` is a multiple of `epochSecs` (`minDwell = d * epochSecs`, `epochSecs > 0`, e.g.
+    `3600 = 2 * 1800` for Standard 1–2h or `28800 = 8 * 3600` for Deep 8–24h):
+    1. Every arrival `t` strictly satisfies `epochAlignedDwellBase t minDwell epochSecs ≥ t + minDwell`
+       (never violates Railgun's mandatory PPOI standby floor).
+    2. Any two arrivals `t₁, t₂` in the same UTC epoch (`t₁ / epochSecs = t₂ / epochSecs`) share the
+       EXACT same wakeup base (`epochAlignedDwellBase t₁ = epochAlignedDwellBase t₂`), eliminating
+       FIFO arrival-time correlation inside the wave. -/
+theorem epoch_aligned_dwell_band_uniformity
+    (t1 t2 d epochSecs : Nat)
+    (hEpochPos : epochSecs > 0)
+    (hSameEpoch : t1 / epochSecs = t2 / epochSecs) :
+    let minDwell := d * epochSecs
+    epochAlignedDwellBase t1 minDwell epochSecs ≥ t1 + minDwell ∧
+    epochAlignedDwellBase t1 minDwell epochSecs =
+      epochAlignedDwellBase t2 minDwell epochSecs := by
+  dsimp only
+  unfold epochAlignedDwellBase
+  constructor
+  · have hDivMod := Nat.div_add_mod (t1 + d * epochSecs) epochSecs
+    have hModLt := Nat.mod_lt (t1 + d * epochSecs) hEpochPos
+    have hExpand : ((t1 + d * epochSecs) / epochSecs + 1) * epochSecs =
+        epochSecs * ((t1 + d * epochSecs) / epochSecs) + epochSecs := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+    omega
+  · rw [Nat.add_mul_div_right t1 d hEpochPos, Nat.add_mul_div_right t2 d hEpochPos, hSameEpoch]
+
 end NeatV2

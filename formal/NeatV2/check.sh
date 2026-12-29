@@ -14,7 +14,7 @@ echo "clean (0 sorry, 0 admit, 0 custom axioms)"
 echo "== 2. lake build (warnings as errors) =="
 lake --wfail build 2>&1
 
-echo "== 3. #print axioms audit (22 required theorems) =="
+echo "== 3. #print axioms audit (25 required theorems) =="
 THEOREMS=(
   forwarder_tip_bounded
   forwarder_conserves_usdc
@@ -38,6 +38,9 @@ THEOREMS=(
   auto_stagger_1to1_breaks_amount_match_and_conserves
   solana_origin_screen_fail_closed_blocks_shield
   compliance_refund_returns_to_solana_origin
+  quantized_unshield_conservation_and_band_collision
+  per_leg_recovery_eoa_isolation
+  epoch_aligned_dwell_band_uniformity
 )
 
 # Keep the required list and the public declarations in sync.

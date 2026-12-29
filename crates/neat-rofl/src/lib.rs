@@ -1219,10 +1219,7 @@ mod tests {
 
         let tb_params = TrackBExitParams {
             dest_solana_wallet: leg99.dest_solana_wallet,
-            exit_recovery_eoa: neat_coprover::config::parse_evm_address(
-                &opened.track_b_exit.as_ref().unwrap().exit_recovery_eoa,
-            )
-            .unwrap(),
+            exit_recovery_eoa: leg99.exit_recovery_eoa,
             max_slippage_bps: 300,
             not_before: leg99.not_before,
             auction_duration: 300,
@@ -1230,6 +1227,14 @@ mod tests {
             gas_drop_sol: 0,
             salt: leg99.intent_salt,
         };
+        assert_ne!(
+            leg99.exit_recovery_eoa,
+            neat_coprover::config::parse_evm_address(
+                &opened.track_b_exit.as_ref().unwrap().exit_recovery_eoa,
+            )
+            .unwrap(),
+            "v2.5.0: compact split legs must derive unique per-leg exit_recovery_eoa"
+        );
         let intent_digest = hash_exit_intent(
             opened.chain_id,
             router_addr,
@@ -1383,12 +1388,31 @@ mod tests {
             .iter()
             .map(|l| l.gross_unshield_usdc.unwrap())
             .sum();
-        assert_eq!(arb_gross_sum, actual_shielded_arb, "zero dust conservation");
+        let (expected_arb_quantized, expected_arb_change) =
+            crate::policy::quantize_total_gross_usdc(actual_shielded_arb);
+        assert_eq!(
+            arb_gross_sum, expected_arb_quantized,
+            "v2.5.0 quantized gross sum must match $2 total step"
+        );
+        assert_eq!(
+            arb_gross_sum + expected_arb_change,
+            actual_shielded_arb,
+            "gross + private 0zk change must conserve actual shielded note exactly"
+        );
+        assert!(expected_arb_change < crate::policy::QUANTIZE_TOTAL_STEP_LOW_USDC);
         let mut seen_eoas = HashSet::new();
+        let mut seen_recoveries = HashSet::new();
         for (i, leg) in arb_legs.iter().enumerate() {
+            let g = leg.gross_unshield_usdc.unwrap();
+            assert_eq!(g % 1_000_000, 0, "Arbitrum leg gross must be exact whole dollar");
             assert!(leg.tranche_usdc >= MIN_SPLIT_LEG_ARB_USDC);
-            assert!(leg.gross_unshield_usdc.unwrap() < actual_shielded_arb);
+            assert!(g < actual_shielded_arb);
             assert!(seen_eoas.insert(leg.exit_eoa), "distinct exitEOA per leg");
+            assert!(
+                seen_recoveries.insert(leg.exit_recovery_eoa),
+                "v2.5.0: distinct exit_recovery_eoa (Mayan trader) per leg"
+            );
+            assert_ne!(leg.exit_eoa, leg.exit_recovery_eoa);
             if i > 0 {
                 assert!(leg.not_before >= arb_legs[i - 1].not_before + 300);
             }
@@ -1416,16 +1440,23 @@ mod tests {
             .resolve_exit_legs_for_shield(actual_shielded_eth, 25)
             .unwrap();
         assert!((2..=3).contains(&eth_legs.len()));
+        let (expected_eth_quantized, expected_eth_change) =
+            crate::policy::quantize_total_gross_usdc(actual_shielded_eth);
+        assert_eq!(expected_eth_quantized, 2_470_000_000);
+        assert_eq!(expected_eth_change, 2_516_803);
         assert_eq!(
             eth_legs.iter().map(|l| l.gross_unshield_usdc.unwrap()).sum::<u128>(),
-            actual_shielded_eth
+            expected_eth_quantized
         );
         let eth_token = parse_evm_address(ETHEREUM_NATIVE_USDC_HEX).unwrap();
         let eth_router = parse_evm_address(&p_eth.exit_params.exit_router_contract).unwrap();
+        let mut seen_eth_recoveries = HashSet::new();
         for leg in &eth_legs {
+            assert_eq!(leg.gross_unshield_usdc.unwrap() % 1_000_000, 0);
+            assert!(seen_eth_recoveries.insert(leg.exit_recovery_eoa));
             assert!(leg.tranche_usdc >= MIN_SPLIT_LEG_ETH_USDC);
             assert!(leg.tranche_usdc >= min_split_leg_usdc_for_chain(CHAIN_ID_ETHEREUM));
-            // Verify EIP-3009 and EIP-712 ExitIntent ecrecover for proportional runtime amounts!
+            // Verify EIP-3009 and EIP-712 ExitIntent ecrecover for quantized runtime amounts + per-leg recovery EOA!
             let ad = hash_usdc_transfer_with_authorization(
                 CHAIN_ID_ETHEREUM,
                 eth_token,
@@ -1450,7 +1481,7 @@ mod tests {
 
             let tb_p = TrackBExitParams {
                 dest_solana_wallet: leg.dest_solana_wallet,
-                exit_recovery_eoa: parse_evm_address(&p_eth.track_b_exit.as_ref().unwrap().exit_recovery_eoa).unwrap(),
+                exit_recovery_eoa: leg.exit_recovery_eoa,
                 max_slippage_bps: 300,
                 not_before: leg.not_before,
                 auction_duration: 300,
@@ -1535,6 +1566,7 @@ mod tests {
         };
 
         let mut total_gross_proved = 0u128;
+        let mut last_commitment_out_0 = Bn254Fr::from(0u64);
         for idx in 0..arb_legs.len() {
             let out = process_sealed_job_leg(
                 &pending,
@@ -1561,13 +1593,142 @@ mod tests {
             assert_eq!(proved.exit_mode, ExitMode::CleanModeB);
             assert_eq!(proved.total_legs, arb_legs.len());
             assert_eq!(proved.resolved_leg.exit_eoa, arb_legs[idx].exit_eoa);
+            assert_eq!(
+                proved.resolved_leg.exit_recovery_eoa,
+                arb_legs[idx].exit_recovery_eoa
+            );
             assert!(proved.exit_router_calldata.is_some());
             total_gross_proved += proved.task.gross_unshield_usdc;
+            last_commitment_out_0 = proved.task.commitment_out_0;
             tree.insert_leaf((idx as u32) + 1, proved.task.commitment_out_0);
         }
         assert_eq!(
-            total_gross_proved, actual_shielded_arb,
-            "100.00% of odd shielded note exited with 0 stranded 0zk dust"
+            total_gross_proved, expected_arb_quantized,
+            "v2.5.0: quantized whole-dollar unshields sum to exact step multiple"
+        );
+        // Verify final Output [0] privately conserves exact sub-step private_change inside user's 0zk note!
+        use std::str::FromStr;
+        let final_rand =
+            Bn254Fr::from_str(&arb_legs.last().unwrap().random_change_dec).unwrap();
+        let expected_final_change_commit = poseidon3(
+            poseidon2(mpk, final_rand),
+            token_fr,
+            Bn254Fr::from(expected_arb_change),
+        );
+        assert_eq!(
+            last_commitment_out_0, expected_final_change_commit,
+            "v2.5.0: final leg Output [0] must commit exact private 0zk change UTXO"
+        );
+    }
+
+    #[test]
+    fn test_v25_quantized_whole_dollar_k30_collision_and_unique_recovery_eoa() {
+        use crate::crypto::derive_split_leg_exit_recovery_signing_key;
+        use crate::policy::{
+            quantize_steps_usdc, quantize_total_gross_usdc, QUANTIZE_LEG_STEP_HIGH_USDC,
+            QUANTIZE_LEG_STEP_LOW_USDC, QUANTIZE_LEG_STEP_MID_USDC, QUANTIZE_TOTAL_STEP_HIGH_USDC,
+            QUANTIZE_TOTAL_STEP_LOW_USDC, QUANTIZE_TOTAL_STEP_MID_USDC,
+        };
+        use neat_coprover::config::{CHAIN_ID_ETHEREUM, ETHEREUM_NATIVE_USDC_HEX};
+        use std::collections::HashSet;
+
+        // 1. Verify 3-tier quantization schedule boundaries
+        assert_eq!(
+            quantize_steps_usdc(98_741_312),
+            (QUANTIZE_TOTAL_STEP_LOW_USDC, QUANTIZE_LEG_STEP_LOW_USDC)
+        );
+        assert_eq!(
+            quantize_steps_usdc(500_000_000),
+            (QUANTIZE_TOTAL_STEP_MID_USDC, QUANTIZE_LEG_STEP_MID_USDC)
+        );
+        assert_eq!(
+            quantize_steps_usdc(2_500_000_000),
+            (QUANTIZE_TOTAL_STEP_HIGH_USDC, QUANTIZE_LEG_STEP_HIGH_USDC)
+        );
+        assert_eq!(quantize_total_gross_usdc(2_973_412_889), (2_950_000_000, 23_412_889));
+
+        // 2. Simulate all 30 concurrent $100 Arbitrum shields across 98.588258..98.986142 USDC:
+        //    EVERY single transfer MUST collide onto identical $98.000000 gross (k = 30),
+        //    every leg MUST be an exact $1.000000 multiple, and every leg MUST have a strictly
+        //    unique exitEOA AND strictly unique exit_recovery_eoa (zero shared Mayan trader!).
+        let mut all_exit_eoas = HashSet::new();
+        let mut all_recovery_eoas = HashSet::new();
+        let mut unique_gross_totals = HashSet::new();
+        for i in 0..30u8 {
+            let (mut p, _) = sample_payload();
+            p.job_id = format!("0x{:02x}{}", i + 1, "aa".repeat(31));
+            p.split_seed_hex = Some(format!("0x{:02x}{}", i + 10, "55".repeat(31)));
+            p.track_b_exit = Some(crate::crypto::TrackBExitJob {
+                dest_solana_wallet: format!("0x{:02x}{}", i + 1, "bb".repeat(31)),
+                exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+                max_slippage_bps: 300,
+                not_before: p.target_dwell_unix,
+                auction_duration: 300,
+                max_keeper_tip_usdc: 100_000,
+                gas_drop_sol: 0,
+                salt: format!("0x{}", "cc".repeat(32)),
+            });
+            let shielded = 98_588_258u128 + (i as u128) * 13_720u128; // spans 98.588258..98.986138
+            let legs = p.resolve_exit_legs_for_shield(shielded, 25).unwrap();
+            assert!((2..=3).contains(&legs.len()));
+            let total_gross: u128 = legs.iter().map(|l| l.gross_unshield_usdc.unwrap()).sum();
+            unique_gross_totals.insert(total_gross);
+            assert_eq!(total_gross, 98_000_000, "all 30 shields must collide on $98.000000 gross");
+            for leg in &legs {
+                let g = leg.gross_unshield_usdc.unwrap();
+                assert_eq!(g % 1_000_000, 0, "every leg must be an exact whole dollar");
+                assert_eq!(leg.tranche_usdc + (g * 25) / 10_000, g);
+                assert!(all_exit_eoas.insert(leg.exit_eoa), "global exitEOA uniqueness");
+                assert!(
+                    all_recovery_eoas.insert(leg.exit_recovery_eoa),
+                    "global Mayan trader (exit_recovery_eoa) uniqueness"
+                );
+                assert_ne!(leg.exit_eoa, leg.exit_recovery_eoa);
+            }
+        }
+        assert_eq!(unique_gross_totals.len(), 1, "k=30 total gross collision achieved");
+
+        // 3. Verify high-band ($3,000 Ethereum L1) uses exact $5 per-leg multiples summing to $25 step
+        let (mut p_hi, _) = sample_payload();
+        p_hi.chain_id = CHAIN_ID_ETHEREUM;
+        p_hi.token = ETHEREUM_NATIVE_USDC_HEX.to_string();
+        p_hi.split_seed_hex = Some(format!("0x{}", "77".repeat(32)));
+        p_hi.track_b_exit = Some(crate::crypto::TrackBExitJob {
+            dest_solana_wallet: format!("0x{}", "ab".repeat(32)),
+            exit_recovery_eoa: format!("0x{}", "ee".repeat(20)),
+            max_slippage_bps: 300,
+            not_before: p_hi.target_dwell_unix,
+            auction_duration: 300,
+            max_keeper_tip_usdc: 750_000,
+            gas_drop_sol: 0,
+            salt: format!("0x{}", "dd".repeat(32)),
+        });
+        let hi_legs = p_hi
+            .resolve_exit_legs_for_shield(2_973_412_889, 25)
+            .unwrap();
+        assert_eq!(
+            hi_legs.iter().map(|l| l.gross_unshield_usdc.unwrap()).sum::<u128>(),
+            2_950_000_000
+        );
+        for leg in &hi_legs {
+            assert_eq!(leg.gross_unshield_usdc.unwrap() % 5_000_000, 0);
+        }
+
+        // 4. Deterministic HKDF vector for cross-language TS <-> Rust parity
+        let seed = [0x11u8; 32];
+        let job_id_hex = format!("0x{}", "22".repeat(32));
+        let (_, rec0) = derive_split_leg_exit_recovery_signing_key(&seed, &job_id_hex, 0).unwrap();
+        let (_, rec1) = derive_split_leg_exit_recovery_signing_key(&seed, &job_id_hex, 1).unwrap();
+        assert_ne!(rec0, rec1);
+        assert_eq!(
+            format!("0x{}", hex::encode(rec0)),
+            "0x5ddd2d74f644dfcb8bad925102dbecdcfc994640",
+            "Rust leg-0 exit_recovery_eoa HKDF must match TypeScript keys.ts bit-for-bit"
+        );
+        assert_eq!(
+            format!("0x{}", hex::encode(rec1)),
+            "0xdfdbd4efeb7848bb7c6674a6422035efef171ac2",
+            "Rust leg-1 exit_recovery_eoa HKDF must match TypeScript keys.ts bit-for-bit"
         );
     }
 

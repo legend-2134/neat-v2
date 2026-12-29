@@ -384,6 +384,56 @@ export const V2_MIN_ANY_AMOUNT_ETH_USD = 50;
 export const V2_AUTO_STAGGER_ARB_MIN_USD = 20;
 export const V2_AUTO_STAGGER_ETH_MIN_USD = 50;
 
+/** Neat v2.5.0 Quantized Whole-Dollar Unshield Denominations (6-dec USDC, mirrors policy.rs). */
+export const V2_QUANTIZE_BAND_MID_USDC = 500_000_000n; // $500
+export const V2_QUANTIZE_BAND_HIGH_USDC = 2_500_000_000n; // $2,500
+export const V2_QUANTIZE_TOTAL_STEP_LOW_USDC = 2_000_000n; // $2 total step (< $500)
+export const V2_QUANTIZE_LEG_STEP_LOW_USDC = 1_000_000n; // $1 per-leg step (< $500)
+export const V2_QUANTIZE_TOTAL_STEP_MID_USDC = 5_000_000n; // $5 total step ($500..<$2,500)
+export const V2_QUANTIZE_LEG_STEP_MID_USDC = 1_000_000n; // $1 per-leg step ($500..<$2,500)
+export const V2_QUANTIZE_TOTAL_STEP_HIGH_USDC = 25_000_000n; // $25 total step (>= $2,500)
+export const V2_QUANTIZE_LEG_STEP_HIGH_USDC = 5_000_000n; // $5 per-leg step (>= $2,500)
+
+/** Returns canonical `(totalStepUsdc, legStepUsdc)` matching `quantize_steps_usdc()` in Rust bit-for-bit. */
+export function getQuantizeStepsUsdc(actualShieldedUsdc: bigint): {
+  totalStepUsdc: bigint;
+  legStepUsdc: bigint;
+} {
+  if (actualShieldedUsdc >= V2_QUANTIZE_BAND_HIGH_USDC) {
+    return {
+      totalStepUsdc: V2_QUANTIZE_TOTAL_STEP_HIGH_USDC,
+      legStepUsdc: V2_QUANTIZE_LEG_STEP_HIGH_USDC,
+    };
+  }
+  if (actualShieldedUsdc >= V2_QUANTIZE_BAND_MID_USDC) {
+    return {
+      totalStepUsdc: V2_QUANTIZE_TOTAL_STEP_MID_USDC,
+      legStepUsdc: V2_QUANTIZE_LEG_STEP_MID_USDC,
+    };
+  }
+  return {
+    totalStepUsdc: V2_QUANTIZE_TOTAL_STEP_LOW_USDC,
+    legStepUsdc: V2_QUANTIZE_LEG_STEP_LOW_USDC,
+  };
+}
+
+/**
+ * Floors an actual shielded note to the canonical integer-dollar gross unshield total, leaving the
+ * `< totalStep` sub-step residual privately inside Output [0] (user's own Railgun 0zk change note).
+ * Matches `quantize_total_gross_usdc()` in `crates/neat-rofl/src/policy.rs` bit-for-bit.
+ */
+export function quantizeTotalGrossUsdc(actualShieldedUsdc: bigint): {
+  quantizedTotalGrossUsdc: bigint;
+  privateChangeUsdc: bigint;
+  totalStepUsdc: bigint;
+  legStepUsdc: bigint;
+} {
+  const { totalStepUsdc, legStepUsdc } = getQuantizeStepsUsdc(actualShieldedUsdc);
+  const quantizedTotalGrossUsdc = (actualShieldedUsdc / totalStepUsdc) * totalStepUsdc;
+  const privateChangeUsdc = actualShieldedUsdc - quantizedTotalGrossUsdc;
+  return { quantizedTotalGrossUsdc, privateChangeUsdc, totalStepUsdc, legStepUsdc };
+}
+
 /**
  * Neat v2.4.0 "True Any-Amount" route & chain selector:
  * Accepts ANY exact deposit amount `>= $10` (Arbitrum) / `>= $50` (Ethereum) with zero bucket
@@ -444,8 +494,14 @@ export function selectV2AnyAmountChain(
   const preShield = rawArrivalUsdc > effectiveTip ? rawArrivalUsdc - effectiveTip : 0n;
   const shieldFee = (preShield * BigInt(V2_RAILGUN_SHIELD_FEE_BPS)) / 10_000n;
   const expectedPostShieldUsdc = preShield - shieldFee;
-  const unshieldFee = (expectedPostShieldUsdc * BigInt(V2_RAILGUN_UNSHIELD_FEE_BPS)) / 10_000n;
-  const trancheUsdc = expectedPostShieldUsdc - unshieldFee;
+  const { quantizedTotalGrossUsdc, privateChangeUsdc } = quantizeTotalGrossUsdc(
+    expectedPostShieldUsdc,
+  );
+  const effectiveGross =
+    quantizedTotalGrossUsdc > 0n ? quantizedTotalGrossUsdc : expectedPostShieldUsdc;
+  const effectiveChange = quantizedTotalGrossUsdc > 0n ? privateChangeUsdc : 0n;
+  const unshieldFee = (effectiveGross * BigInt(V2_RAILGUN_UNSHIELD_FEE_BPS)) / 10_000n;
+  const trancheUsdc = effectiveGross - unshieldFee;
   const trancheUsd = Math.round((Number(trancheUsdc) / 1e6) * 100) / 100;
 
   const chainReason = forceArbitrumForFanout
@@ -467,14 +523,14 @@ export function selectV2AnyAmountChain(
       trancheUsd,
       trancheUsdc,
       keeperTipUsdc,
-      grossUnshieldUsdc: expectedPostShieldUsdc,
+      grossUnshieldUsdc: effectiveGross,
       standardizedLeg1TargetUsdc: rawArrivalUsdc,
       expectedPostShieldUsdc,
-      bandMinPostShieldUsdc: expectedPostShieldUsdc,
+      bandMinPostShieldUsdc: effectiveGross,
       bandMaxPostShieldUsdc: expectedPostShieldUsdc,
     },
     recommendedLeg1Usdc: rawArrivalUsdc,
-    estimatedChangeUsdc: 0n,
+    estimatedChangeUsdc: effectiveChange,
   };
 }
 
@@ -670,16 +726,32 @@ export function sampleCsprngInt(min: number, max: number): number {
   }
 }
 
+/** Coarse UTC epoch alignment (30m for Standard, 60m for Deep) to eliminate FIFO arrival correlation. */
+export const V2_DWELL_EPOCH_SECS: Record<V2PrivacyLevel, number> = {
+  standard: 1800, // 30-minute UTC epochs
+  deep: 3600, // 60-minute UTC epochs
+};
+
+export function computeEpochAlignedDwellBase(level: V2PrivacyLevel, nowUnix: number): number {
+  const preset = V2_PRIVACY_PRESETS[level];
+  const epochSecs = V2_DWELL_EPOCH_SECS[level];
+  return (Math.floor((nowUnix + preset.minDwellSecs) / epochSecs) + 1) * epochSecs;
+}
+
 export function samplePrivacyTimings(
   level: V2PrivacyLevel,
   nowUnix = Math.floor(Date.now() / 1000),
 ): { dwellSecs: number; targetDwellUnix: number; exitJitterSecs: number } {
   const preset = V2_PRIVACY_PRESETS[level];
-  const dwellSecs = sampleCsprngInt(preset.minDwellSecs, preset.maxDwellSecs);
+  const epochBase = computeEpochAlignedDwellBase(level, nowUnix);
+  const spreadSecs = Math.max(0, preset.maxDwellSecs - preset.minDwellSecs);
+  const epochJitter = sampleCsprngInt(0, spreadSecs);
+  const targetDwellUnix = epochBase + epochJitter;
+  const dwellSecs = targetDwellUnix - nowUnix;
   const exitJitterSecs = sampleCsprngInt(preset.minJitterSecs, preset.maxJitterSecs);
   return {
     dwellSecs,
-    targetDwellUnix: nowUnix + dwellSecs,
+    targetDwellUnix,
     exitJitterSecs,
   };
 }

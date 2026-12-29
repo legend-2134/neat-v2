@@ -15,8 +15,11 @@ import {
   allocateRandomizedSplitUsdc,
   computeDisplayedSpreadBps,
   computeDynamicEthKeeperTipUsdc,
+  computeEpochAlignedDwellBase,
   getV2Config,
   parseRoflRelayUrls,
+  quantizeTotalGrossUsdc,
+  samplePrivacyTimings,
   sampleSplitWeights,
   sampleStaggeredLegSchedule,
   selectV2AnyAmountChain,
@@ -52,6 +55,7 @@ import {
   type RoflJobPayloadWire,
 } from "../v2/crypto";
 import {
+  deriveSplitLegExitRecoveryWallet,
   deriveV2TransferKeysFromSignature,
   bjjMulBase8,
   generateEphemeralV2TransferKeys,
@@ -986,16 +990,21 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(oddArb.ok).toBe(true);
     if (oddArb.ok) {
       expect(oddArb.chain).toBe("arbitrum");
-      expect(oddArb.estimatedChangeUsdc).toBe(0n);
-      expect(oddArb.trancheUsd).toBeGreaterThan(23.0);
+      // v2.5.0 quantizes < $500 gross to $2 steps -> $22.00 gross, <$2 private 0zk residual
+      expect(oddArb.tierSizing.grossUnshieldUsdc).toBe(22_000_000n);
+      expect(oddArb.estimatedChangeUsdc).toBeGreaterThan(0n);
+      expect(oddArb.estimatedChangeUsdc).toBeLessThan(2_000_000n);
+      expect(oddArb.trancheUsd).toBeGreaterThan(21.5);
     }
 
     const oddEth = selectV2AnyAmountChain(2377.42, 0.1, true);
     expect(oddEth.ok).toBe(true);
     if (oddEth.ok) {
       expect(oddEth.chain).toBe("ethereum");
-      expect(oddEth.estimatedChangeUsdc).toBe(0n);
-      expect(oddEth.trancheUsd).toBeGreaterThan(2360);
+      // v2.5.0 quantizes $500..<$2,500 gross to $5 steps, leaving <$5 private 0zk residual
+      expect(oddEth.tierSizing.grossUnshieldUsdc % 5_000_000n).toBe(0n);
+      expect(oddEth.estimatedChangeUsdc).toBeLessThan(5_000_000n);
+      expect(oddEth.trancheUsd).toBeGreaterThan(2355);
     }
 
     const tooTiny = selectV2AnyAmountChain(8.0, 0.1, true);
@@ -1078,7 +1087,9 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(q40.estimatedNetSolOut).toBeLessThan(40.0);
     expect(q40.selection.chain).toBe("ethereum");
     expect(q40.autoStaggerEligible).toBe(true);
-    expect(q40.privateBufferBps).toBe(0);
+    expect(q40.selection.tierSizing.grossUnshieldUsdc % 5_000_000n).toBe(0n);
+    expect(q40.selection.estimatedChangeUsdc).toBeLessThan(5_000_000n);
+    expect(q40.privateBufferBps).toBeLessThanOrEqual(25);
     const depositSol = Number(q40.depositAmountFormatted);
     const manualSolDiffBps = ((depositSol - q40.estimatedNetSolOut) / depositSol) * 10_000;
     expect(Math.abs(q40.totalEstimatedFeeBps - manualSolDiffBps)).toBeLessThanOrEqual(5);
@@ -1122,6 +1133,67 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       Number(m[1]),
     );
     expect(pillMatches).toEqual([25, 50, 100, 500, 1000, 5000]);
+  });
+
+  it("v2.5.0 Anti-Forensics: quantized whole-dollar k=30 collision, unique per-leg Mayan trader parity with Rust, and epoch-aligned dwell uniformity", () => {
+    // 1. All 30 concurrent $100 Arbitrum shields across 98.588258..98.986142 USDC collide on $98.000000 gross
+    const totals = new Set<bigint>();
+    for (let i = 0; i < 30; i++) {
+      const shielded = 98_588_258n + BigInt(i) * 13_720n;
+      const q = quantizeTotalGrossUsdc(shielded);
+      totals.add(q.quantizedTotalGrossUsdc);
+      expect(q.quantizedTotalGrossUsdc).toBe(98_000_000n);
+      expect(q.quantizedTotalGrossUsdc + q.privateChangeUsdc).toBe(shielded);
+      expect(q.privateChangeUsdc).toBeLessThan(2_000_000n);
+      expect(q.legStepUsdc).toBe(1_000_000n);
+    }
+    expect(totals.size).toBe(1);
+
+    // Band boundaries: $500..<$2,500 uses $5/$1, >=$2,500 uses $25/$5
+    const qMid = quantizeTotalGrossUsdc(2_472_516_803n);
+    expect(qMid.quantizedTotalGrossUsdc).toBe(2_470_000_000n);
+    expect(qMid.privateChangeUsdc).toBe(2_516_803n);
+    const qHi = quantizeTotalGrossUsdc(2_973_412_889n);
+    expect(qHi.quantizedTotalGrossUsdc).toBe(2_950_000_000n);
+    expect(qHi.privateChangeUsdc).toBe(23_412_889n);
+    expect(qHi.legStepUsdc).toBe(5_000_000n);
+
+    // 2. Per-leg Mayan trader (exitRecoveryEoa) matches Rust HKDF vector bit-for-bit & is pairwise unique
+    const seedHex = `0x${"11".repeat(32)}`;
+    const jobIdHex = `0x${"22".repeat(32)}`;
+    const w0 = deriveSplitLegExitRecoveryWallet(seedHex, jobIdHex, 0);
+    const w1 = deriveSplitLegExitRecoveryWallet(seedHex, jobIdHex, 1);
+    expect(w0.address.toLowerCase()).toBe("0x5ddd2d74f644dfcb8bad925102dbecdcfc994640");
+    expect(w1.address.toLowerCase()).toBe("0xdfdbd4efeb7848bb7c6674a6422035efef171ac2");
+    const seenRec = new Set<string>();
+    for (let i = 0; i < 10; i++) {
+      seenRec.add(deriveSplitLegExitRecoveryWallet(seedHex, jobIdHex, i).address.toLowerCase());
+    }
+    expect(seenRec.size).toBe(10);
+
+    // 3. Epoch-aligned dwell schedule: all arrivals inside a 30-minute UTC window share identical epoch base
+    const epochStart = 1_800_000_000 - (1_800_000_000 % 1800);
+    const baseEarly = computeEpochAlignedDwellBase("standard", epochStart + 10);
+    const baseMid = computeEpochAlignedDwellBase("standard", epochStart + 900);
+    const baseLate = computeEpochAlignedDwellBase("standard", epochStart + 1790);
+    expect(baseEarly).toBe(baseMid);
+    expect(baseMid).toBe(baseLate);
+    expect(baseEarly % 1800).toBe(0);
+    expect(baseLate).toBeGreaterThanOrEqual(epochStart + 1790 + 3600);
+
+    const sampled = samplePrivacyTimings("standard", epochStart + 1790);
+    expect(sampled.dwellSecs).toBeGreaterThanOrEqual(3600);
+    expect(sampled.targetDwellUnix).toBeGreaterThanOrEqual(baseLate);
+    expect(sampled.targetDwellUnix).toBeLessThanOrEqual(baseLate + 3600);
+
+    // Deep epoch alignment (60m UTC epochs, >= 28800s PPOI floor)
+    const hourStart = 1_800_000_000 - (1_800_000_000 % 3600);
+    expect(computeEpochAlignedDwellBase("deep", hourStart + 5)).toBe(
+      computeEpochAlignedDwellBase("deep", hourStart + 3595),
+    );
+    expect(computeEpochAlignedDwellBase("deep", hourStart + 3595)).toBeGreaterThanOrEqual(
+      hourStart + 3595 + 28_800,
+    );
   });
 
   it("detects confirmed SOL and SPL USDC deposits directly via Solana RPC without throwing on errors", async () => {

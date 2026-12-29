@@ -53,6 +53,7 @@ import {
   type TrackBShieldParams,
 } from "./crypto";
 import {
+  deriveSplitLegExitRecoveryWallet,
   generateEphemeralV2TransferKeys,
   requestV2TransferKeysFromSolanaWallet,
   type DerivedV2TransferKeys,
@@ -623,7 +624,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const splitCount = Math.max(1, getRecipientInputs().length);
 
     if (trancheEl) {
-      trancheEl.textContent = `≈ ${fmtUsd(q.inputUsd)} · 0 dust`;
+      trancheEl.textContent = `≈ ${fmtUsd(q.inputUsd)} · quantized`;
     }
     if (chainEl) {
       chainEl.textContent =
@@ -686,7 +687,9 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         makeInfoRow("Quote Window", `${Math.round(V2_DEPOSIT_QUOTE_VALIDITY_SECS / 60)} min (one-time address)`),
         makeInfoRow(
           "Shielded Allocation",
-          "100% proportional (0 stranded 0zk dust)",
+          q.selection.estimatedChangeUsdc > 0n
+            ? `Whole-dollar quantized (~$${(Number(q.selection.estimatedChangeUsdc) / 1e6).toFixed(2)} private 0zk residual)`
+            : "Whole-dollar quantized (integer-dollar exits)",
         ),
         makeInfoRow(
           "Keeper Gas Tips",
@@ -981,9 +984,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const authNonceHex = keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex}`));
     const intentSaltHex = keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex}`));
 
+    const leg0RecoveryWallet = deriveSplitLegExitRecoveryWallet(
+      params.keys.splitSeedHex,
+      jobIdHex,
+      0,
+    );
     const exitParams: TrackBExitParams = {
       destSolanaWallet: solanaPubkeyToBytes32Hex(leg0WalletB),
-      exitRecoveryEoa: params.keys.exitRecoveryEoa.address,
+      exitRecoveryEoa: leg0RecoveryWallet.address,
       maxSlippageBps: 300,
       notBefore: leg0Sched.notBeforeUnix,
       auctionDuration: 300,

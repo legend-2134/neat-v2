@@ -111,12 +111,14 @@ pub struct ResolvedExitLeg {
     pub leg_index: usize,
     pub dest_solana_wallet: [u8; 32],
     pub tranche_usdc: u128,
-    /// Exact Railgun gross unshield amount for v2.4.0 proportional actual-note allocation (`None` for legacy fixed-tranche).
+    /// Exact Railgun gross unshield amount for v2.5.0 quantized whole-dollar allocation (`None` for legacy fixed-tranche).
     pub gross_unshield_usdc: Option<u128>,
     pub min_out_lamports: u64,
     pub not_before: u64,
     pub exit_jitter_secs: u64,
     pub exit_eoa: [u8; 20],
+    /// Per-leg isolated Mayan SWIFT `trader` (`exitRecoveryEoa`) — unique per leg in v2.5.0 to kill trader clustering.
+    pub exit_recovery_eoa: [u8; 20],
     pub random_change_dec: String,
     pub auth_valid_after: u64,
     pub auth_valid_before: u64,
@@ -391,6 +393,28 @@ pub struct RoflJobPayload {
     pub solana_source_wallet: Option<String>,
 }
 
+/// Deterministically derive a unique per-leg `exit_recovery_eoa` (Mayan SWIFT `trader`)
+/// from `split_seed`, `job_id`, and `leg_index` (`0..N-1`) via HKDF-SHA256 + secp256k1.
+/// Strictly matches `deriveSplitLegExitRecoveryWallet()` in `apps/web/src/v2/keys.ts` bit-for-bit,
+/// eliminating cross-leg Mayan SWIFT `trader` clustering while keeping any expired-auction refund
+/// 100% self-custodially recoverable from the user's recovery receipt.
+pub fn derive_split_leg_exit_recovery_signing_key(
+    split_seed: &[u8; 32],
+    job_id_hex: &str,
+    leg_index: usize,
+) -> Result<(k256::ecdsa::SigningKey, [u8; 20]), &'static str> {
+    let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), split_seed);
+    let info = format!("exit-recovery-v25:{}:{leg_index}", job_id_hex.to_lowercase());
+    let mut sk_bytes = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut sk_bytes)
+        .map_err(|_| "hkdf_expand_err")?;
+    let sk = k256::ecdsa::SigningKey::from_bytes((&sk_bytes).into())
+        .map_err(|_| "invalid_derived_recovery_sk")?;
+    sk_bytes.zeroize();
+    let addr = crate::router::evm_address_from_signing_key(&sk);
+    Ok((sk, addr))
+}
+
 /// Deterministically derive the job's isolated `unshieldToOrigin` EVM recovery signing key from
 /// `split_seed_hex` (`HKDF-SHA256(ikm = split_seed, salt = "neat-v2-origin-recovery-salt", info = "neat-v2-origin-recovery-eoa")`).
 /// Strictly matches `apps/web/src/v2/keys.ts` bit-for-bit. Used inside TDX RAM ONLY to
@@ -469,16 +493,20 @@ impl RoflJobPayload {
         )
         .map_err(|_| "invalid_exit_intent_sig_hex")?;
 
-        let (leg0_dest, leg0_not_before, leg0_salt) = if let Some(ref tb) = self.track_b_exit {
-            (
-                neat_coprover::config::parse_bytes32(&tb.dest_solana_wallet)
-                    .map_err(|_| "invalid_dest_solana_wallet")?,
-                tb.not_before,
-                neat_coprover::config::parse_bytes32(&tb.salt).map_err(|_| "invalid_exit_salt")?,
-            )
-        } else {
-            ([0u8; 32], self.target_dwell_unix, [0u8; 32])
-        };
+        let (leg0_dest, leg0_not_before, leg0_salt, leg0_recovery_eoa) =
+            if let Some(ref tb) = self.track_b_exit {
+                (
+                    neat_coprover::config::parse_bytes32(&tb.dest_solana_wallet)
+                        .map_err(|_| "invalid_dest_solana_wallet")?,
+                    tb.not_before,
+                    neat_coprover::config::parse_bytes32(&tb.salt)
+                        .map_err(|_| "invalid_exit_salt")?,
+                    neat_coprover::config::parse_evm_address(&tb.exit_recovery_eoa)
+                        .map_err(|_| "invalid_exit_recovery_eoa")?,
+                )
+            } else {
+                ([0u8; 32], self.target_dwell_unix, [0u8; 32], [0u8; 20])
+            };
 
         let mut legs = Vec::new();
         legs.push(ResolvedExitLeg {
@@ -490,6 +518,7 @@ impl RoflJobPayload {
             not_before: leg0_not_before.max(self.target_dwell_unix),
             exit_jitter_secs: self.exit_jitter_secs,
             exit_eoa: leg0_eoa,
+            exit_recovery_eoa: leg0_recovery_eoa,
             random_change_dec: self.random_change_dec.clone(),
             auth_valid_after: self.eip3009_auth.valid_after,
             auth_valid_before: self.eip3009_auth.valid_before,
@@ -519,9 +548,6 @@ impl RoflJobPayload {
                 let router_addr =
                     neat_coprover::config::parse_evm_address(&self.exit_params.exit_router_contract)
                         .map_err(|_| "invalid_exit_router")?;
-                let recovery_addr =
-                    neat_coprover::config::parse_evm_address(&tb.exit_recovery_eoa)
-                        .map_err(|_| "invalid_exit_recovery_eoa")?;
 
                 let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), &split_seed);
                 let job_low = self.job_id.to_lowercase();
@@ -538,6 +564,11 @@ impl RoflJobPayload {
                     let sk = k256::ecdsa::SigningKey::from_bytes((&sk_bytes).into())
                         .map_err(|_| "invalid_derived_leg_sk")?;
                     let leg_eoa = crate::router::evm_address_from_signing_key(&sk);
+                    let (_, leg_recovery_eoa) = derive_split_leg_exit_recovery_signing_key(
+                        &split_seed,
+                        &self.job_id,
+                        leg_index,
+                    )?;
 
                     let mut rand_bytes = [0u8; 16];
                     let rand_info = format!("rand:{job_low}:{leg_index}");
@@ -564,7 +595,7 @@ impl RoflJobPayload {
 
                     let tb_params = crate::router::TrackBExitParams {
                         dest_solana_wallet: cleg.dest_solana_wallet,
-                        exit_recovery_eoa: recovery_addr,
+                        exit_recovery_eoa: leg_recovery_eoa,
                         max_slippage_bps: tb.max_slippage_bps,
                         not_before: cursor_ts,
                         auction_duration: tb.auction_duration,
@@ -594,6 +625,7 @@ impl RoflJobPayload {
                         not_before: cursor_ts,
                         exit_jitter_secs: cleg.exit_jitter_secs as u64,
                         exit_eoa: leg_eoa,
+                        exit_recovery_eoa: leg_recovery_eoa,
                         random_change_dec: rand_u128.to_string(),
                         auth_valid_after: 0,
                         auth_valid_before,
@@ -623,6 +655,7 @@ impl RoflJobPayload {
                     not_before: ex.not_before,
                     exit_jitter_secs: ex.exit_jitter_secs,
                     exit_eoa: ex.exit_eoa,
+                    exit_recovery_eoa: leg0_recovery_eoa,
                     random_change_dec: ex.random_change.to_string(),
                     auth_valid_after: 0,
                     auth_valid_before: ex.not_before.saturating_add(86_400),
@@ -638,16 +671,16 @@ impl RoflJobPayload {
         Ok(legs)
     }
 
-    /// Neat v2.4.0 Proportional Actual-Note & Auto-Staggered `1 -> 1` Leg Resolver:
-    /// - When `split_seed_hex` is present (all v2.4.0 jobs), computes every leg's exact gross & net
-    ///   USDC proportionally from the **actual on-chain shielded Railgun note** (`actual_shielded_usdc`)
-    ///   using `bps` summing to `10_000` (giving any rounding remainder to the final leg so 100.00%
-    ///   of the shielded note exits with zero stranded `0zk` dust).
-    /// - For single-recipient (`1 -> 1`) jobs with `actual_shielded_usdc >= $20` (Arbitrum) or
+    /// Neat v2.5.0 Quantized Whole-Dollar + Per-Leg Recovery EOA + Auto-Staggered `1 -> 1` Leg Resolver:
+    /// - Floors total gross unshield (`sum(gross_i)`) and every individual leg to clean integer-dollar
+    ///   steps (`$2/$1` for `<$500`, `$5/$1` for `$500..<$2,500`, `$25/$5` for `>=$2,500`), leaving
+    ///   the `< total_step` sub-step residual privately inside Output `[0]` (user's own `0zk` note)
+    ///   to eliminate micro-USDC conservation & blind subset-sum linkage across concurrent transfers.
+    /// - Derives a strictly unique per-leg `exit_recovery_eoa[i]` (Mayan SWIFT `trader`) from
+    ///   `split_seed_hex` so multi-leg exits never share an on-chain `trader` address.
+    /// - For single-recipient (`1 -> 1`) jobs with `quantized_total_gross >= $20` (Arbitrum) or
     ///   `>= $50` (Ethereum), automatically unshields into **2–3 deterministically-seeded CSPRNG
-    ///   randomized, staggered legs** (each `>=` chain per-leg floor, capped at 3 legs) to break
-    ///   1-to-1 Railgun shield/unshield amount correlation while remaining bit-for-bit identical
-    ///   across active-active ROFL replicas.
+    ///   randomized, staggered whole-dollar legs** bit-for-bit identically across ROFL replicas.
     /// - For legacy jobs without `split_seed_hex`, falls back cleanly to `resolve_exit_legs()`.
     pub fn resolve_exit_legs_for_shield(
         &self,
@@ -673,8 +706,9 @@ impl RoflJobPayload {
         let router_addr =
             neat_coprover::config::parse_evm_address(&self.exit_params.exit_router_contract)
                 .map_err(|_| "invalid_exit_router")?;
-        let recovery_addr = neat_coprover::config::parse_evm_address(&tb.exit_recovery_eoa)
-            .map_err(|_| "invalid_exit_recovery_eoa")?;
+        let origin_addr =
+            neat_coprover::config::parse_evm_address(&self.unshield_to_origin_addr)
+                .map_err(|_| "invalid_origin_addr")?;
         let leg0_dest = neat_coprover::config::parse_bytes32(&tb.dest_solana_wallet)
             .map_err(|_| "invalid_dest_solana_wallet")?;
         let base_not_before = tb.not_before.max(self.target_dwell_unix);
@@ -685,6 +719,10 @@ impl RoflJobPayload {
         }
         let min_leg_net = crate::policy::min_split_leg_usdc_for_chain(self.chain_id);
         let min_leg_gross = (min_leg_net * 10_000u128).div_ceil(10_000u128 - fee_bps);
+        let (_, leg_step) = crate::policy::quantize_steps_usdc(actual_shielded_usdc);
+        let (quantized_total_gross, _) =
+            crate::policy::quantize_total_gross_usdc(actual_shielded_usdc);
+        let min_leg_gross_quantized = min_leg_gross.div_ceil(leg_step).saturating_mul(leg_step);
 
         let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), &split_seed);
         let job_low = self.job_id.to_lowercase();
@@ -698,7 +736,7 @@ impl RoflJobPayload {
         };
 
         if !compact_extra.is_empty() {
-            // Multi-wallet 1 -> N (N = 2..100): proportional scaling from client-specified relative weights
+            // Multi-wallet 1 -> N (N = 2..100): quantized whole-dollar scaling from client relative weights
             specs.push((
                 leg0_dest,
                 self.tranche_usdc.max(1),
@@ -716,17 +754,17 @@ impl RoflJobPayload {
                 ));
             }
         } else {
-            // Single-recipient 1 -> 1: auto-stagger into 2–3 randomized legs when above chain threshold
+            // Single-recipient 1 -> 1: auto-stagger into 2–3 randomized whole-dollar legs
             let auto_thresh = crate::policy::auto_stagger_threshold_usdc_for_chain(self.chain_id);
             let mut ent = [0u8; 32];
             let ent_info = format!("auto-split-v24:{job_low}");
             hk.expand(ent_info.as_bytes(), &mut ent)
                 .map_err(|_| "hkdf_expand_err")?;
 
-            let target_legs = if actual_shielded_usdc >= auto_thresh {
-                if actual_shielded_usdc >= min_leg_gross.saturating_mul(3) {
+            let target_legs = if quantized_total_gross >= auto_thresh {
+                if quantized_total_gross >= min_leg_gross_quantized.saturating_mul(3) {
                     2 + ((ent[0] as usize) % 2) // 2 or 3 legs (capped at 3)
-                } else if actual_shielded_usdc >= min_leg_gross.saturating_mul(2) {
+                } else if quantized_total_gross >= min_leg_gross_quantized.saturating_mul(2) {
                     2
                 } else {
                     1
@@ -757,19 +795,12 @@ impl RoflJobPayload {
 
         let n = specs.len();
         let weights: Vec<u128> = specs.iter().map(|s| s.1).collect();
-        let min_bps = if actual_shielded_usdc >= min_leg_gross.saturating_mul(n as u128) {
-            let raw_min_bps = (min_leg_gross * 10_000u128).div_ceil(actual_shielded_usdc);
-            if raw_min_bps * (n as u128) <= 10_000u128 {
-                raw_min_bps as u16
-            } else {
-                0u16
-            }
-        } else {
-            0u16
-        };
-        let bps = crate::policy::normalize_weights_to_bps(&weights, min_bps)?;
-        let gross_legs =
-            crate::policy::allocate_proportional_gross_by_bps(actual_shielded_usdc, &bps)?;
+        let bps = crate::policy::normalize_weights_to_bps(&weights, 0)?;
+        let (gross_legs, _private_change) = crate::policy::allocate_quantized_gross_by_bps(
+            actual_shielded_usdc,
+            &bps,
+            min_leg_gross,
+        )?;
 
         let mut legs = Vec::with_capacity(n);
         for (leg_index, ((dest_wallet, _, not_before, exit_jitter), gross)) in
@@ -789,6 +820,18 @@ impl RoflJobPayload {
             let sk = k256::ecdsa::SigningKey::from_bytes((&sk_bytes).into())
                 .map_err(|_| "invalid_derived_leg_sk")?;
             let leg_eoa = crate::router::evm_address_from_signing_key(&sk);
+
+            let (_, leg_recovery_eoa) =
+                derive_split_leg_exit_recovery_signing_key(&split_seed, &self.job_id, leg_index)?;
+            if leg_recovery_eoa == [0u8; 20]
+                || leg_recovery_eoa == leg_eoa
+                || leg_recovery_eoa == router_addr
+                || leg_recovery_eoa == origin_addr
+            {
+                sk_bytes.zeroize();
+                split_seed.zeroize();
+                return Err("invalid_exit_recovery_eoa");
+            }
 
             let mut rand_bytes = [0u8; 16];
             let rand_info = format!("rand-v24:{job_low}:{leg_index}");
@@ -814,7 +857,7 @@ impl RoflJobPayload {
 
             let tb_params = crate::router::TrackBExitParams {
                 dest_solana_wallet: dest_wallet,
-                exit_recovery_eoa: recovery_addr,
+                exit_recovery_eoa: leg_recovery_eoa,
                 max_slippage_bps: tb.max_slippage_bps,
                 not_before,
                 auction_duration: tb.auction_duration,
@@ -843,6 +886,7 @@ impl RoflJobPayload {
                 not_before,
                 exit_jitter_secs: exit_jitter,
                 exit_eoa: leg_eoa,
+                exit_recovery_eoa: leg_recovery_eoa,
                 random_change_dec: rand_u128.to_string(),
                 auth_valid_after: 0,
                 auth_valid_before,

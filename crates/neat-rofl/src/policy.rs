@@ -123,6 +123,101 @@ pub fn allocate_proportional_gross_by_bps(
     Ok(out)
 }
 
+/// Neat v2.5.0 Quantized Whole-Dollar Unshield Denominations (6-decimal USDC).
+/// Eliminates micro-USDC exact conservation & blind subset-sum linkage by flooring gross unshields
+/// to clean integer-dollar steps and keeping the `< total_step` sub-step residual privately inside
+/// Output `[0]` (user's own self-custodial Railgun `0zk` change UTXO).
+pub const QUANTIZE_BAND_MID_USDC: u128 = 500_000_000; // $500
+pub const QUANTIZE_BAND_HIGH_USDC: u128 = 2_500_000_000; // $2,500
+pub const QUANTIZE_TOTAL_STEP_LOW_USDC: u128 = 2_000_000; // $2 total step for < $500
+pub const QUANTIZE_LEG_STEP_LOW_USDC: u128 = 1_000_000; // $1 per-leg step for < $500
+pub const QUANTIZE_TOTAL_STEP_MID_USDC: u128 = 5_000_000; // $5 total step for $500..<$2,500
+pub const QUANTIZE_LEG_STEP_MID_USDC: u128 = 1_000_000; // $1 per-leg step for $500..<$2,500
+pub const QUANTIZE_TOTAL_STEP_HIGH_USDC: u128 = 25_000_000; // $25 total step for >= $2,500
+pub const QUANTIZE_LEG_STEP_HIGH_USDC: u128 = 5_000_000; // $5 per-leg step for >= $2,500
+
+/// Canonical `(total_step_usdc, leg_step_usdc)` quantization schedule for an actual shielded note.
+/// Mirrors `getQuantizeStepsUsdc()` in `apps/web/src/v2/config.ts` bit-for-bit.
+pub fn quantize_steps_usdc(actual_shielded_usdc: u128) -> (u128, u128) {
+    if actual_shielded_usdc >= QUANTIZE_BAND_HIGH_USDC {
+        (QUANTIZE_TOTAL_STEP_HIGH_USDC, QUANTIZE_LEG_STEP_HIGH_USDC)
+    } else if actual_shielded_usdc >= QUANTIZE_BAND_MID_USDC {
+        (QUANTIZE_TOTAL_STEP_MID_USDC, QUANTIZE_LEG_STEP_MID_USDC)
+    } else {
+        (QUANTIZE_TOTAL_STEP_LOW_USDC, QUANTIZE_LEG_STEP_LOW_USDC)
+    }
+}
+
+/// Floor `actual_shielded_usdc` to the canonical integer-dollar total gross unshield step,
+/// returning `(quantized_total_gross, private_change_usdc)` where:
+/// - `quantized_total_gross + private_change_usdc == actual_shielded_usdc`
+/// - `private_change_usdc < total_step`
+/// - Every note in `[m * total_step, (m + 1) * total_step)` maps to identical `m * total_step`.
+pub fn quantize_total_gross_usdc(actual_shielded_usdc: u128) -> (u128, u128) {
+    let (total_step, _) = quantize_steps_usdc(actual_shielded_usdc);
+    let quantized_total = (actual_shielded_usdc / total_step) * total_step;
+    let private_change = actual_shielded_usdc - quantized_total;
+    (quantized_total, private_change)
+}
+
+/// Partition `actual_shielded_usdc` into quantized whole-dollar gross unshield legs summing to
+/// `quantized_total_gross = (actual_shielded_usdc / total_step) * total_step`, where every leg
+/// is an exact positive multiple of `leg_step`, and the sub-step remainder `private_change < total_step`
+/// remains privately inside Output `[0]` (user's own Railgun `0zk` change note) on the final leg.
+///
+/// Falls back cleanly to `allocate_proportional_gross_by_bps` only if `quantized_total < leg_step * n`.
+pub fn allocate_quantized_gross_by_bps(
+    actual_shielded_usdc: u128,
+    bps: &[u16],
+    min_leg_gross_usdc: u128,
+) -> Result<(Vec<u128>, u128), &'static str> {
+    if bps.is_empty() || bps.len() > crate::crypto::MAX_SPLIT_LEGS {
+        return Err("invalid_bps_leg_count");
+    }
+    let bps_sum: u32 = bps.iter().map(|&b| b as u32).sum();
+    if bps_sum != 10_000 {
+        return Err("bps_sum_not_10000");
+    }
+    if actual_shielded_usdc == 0 {
+        return Err("zero_shielded_note");
+    }
+
+    let (total_step, leg_step) = quantize_steps_usdc(actual_shielded_usdc);
+    let quantized_total = (actual_shielded_usdc / total_step) * total_step;
+    let n = bps.len();
+    let n_u128 = n as u128;
+    let total_units = quantized_total / leg_step;
+
+    if quantized_total == 0 || total_units < n_u128 {
+        let fallback = allocate_proportional_gross_by_bps(actual_shielded_usdc, bps)?;
+        return Ok((fallback, 0));
+    }
+
+    let min_units_desired = min_leg_gross_usdc.div_ceil(leg_step).max(1);
+    let min_units = if min_units_desired.saturating_mul(n_u128) <= total_units {
+        min_units_desired
+    } else {
+        1u128
+    };
+    let distributable_units = total_units - min_units * n_u128;
+    let mut rem_extra = distributable_units;
+    let mut out = Vec::with_capacity(n);
+
+    for (i, &b) in bps.iter().enumerate() {
+        let units = if i + 1 == n {
+            min_units + rem_extra
+        } else {
+            let extra = ((distributable_units * (b as u128)) / 10_000u128).min(rem_extra);
+            rem_extra -= extra;
+            min_units + extra
+        };
+        out.push(units * leg_step);
+    }
+
+    let private_change = actual_shielded_usdc - quantized_total;
+    Ok((out, private_change))
+}
+
 /// Standardized per-tier pre-shield buffer (`1.25%` = `125 bps`) over tranche + Railgun fees + fixed keeper tip,
 /// rounded up to clean `$0.25` increments so every concurrent user in a tier lands inside the same tight
 /// post-shield anonymity band instead of leaking arbitrary Leg 1 SOL inputs.

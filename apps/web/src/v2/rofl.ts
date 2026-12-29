@@ -17,6 +17,7 @@ import {
   V2_RAILGUN_SHIELD_FEE_BPS,
   V2_RAILGUN_UNSHIELD_FEE_BPS,
   computeDisplayedSpreadBps,
+  quantizeTotalGrossUsdc,
   selectV2AnyAmountChain,
   selectV2TrancheAndChain,
   type TrancheSelection,
@@ -1060,7 +1061,7 @@ export async function fetchV2AllInQuote(params: {
             : 30 + leg1FeeBps;
       const leg1SpreadBps = Math.max(0, leg1TotalBps - leg1FeeBps);
 
-      // Exact v2.4.0 proportional 100%-of-note unshield math (zero stranded 0zk dust!)
+      // Exact v2.5.0 quantized whole-dollar unshield math ($2/$5/$25 total step; < step kept in private 0zk change!)
       const effectiveTip =
         selection.keeperTipUsdc < niQuote.amountOutUsdc / 20n
           ? selection.keeperTipUsdc
@@ -1069,14 +1070,20 @@ export async function fetchV2AllInQuote(params: {
         niQuote.amountOutUsdc > effectiveTip ? niQuote.amountOutUsdc - effectiveTip : 0n;
       const shieldFee = (preShield * BigInt(V2_RAILGUN_SHIELD_FEE_BPS)) / 10_000n;
       const actualShieldedUsdc = preShield - shieldFee;
-      const unshieldFee = (actualShieldedUsdc * BigInt(V2_RAILGUN_UNSHIELD_FEE_BPS)) / 10_000n;
-      const actualNetUsdc = actualShieldedUsdc - unshieldFee;
+      const { quantizedTotalGrossUsdc, privateChangeUsdc } = quantizeTotalGrossUsdc(
+        actualShieldedUsdc,
+      );
+      const effectiveGrossUsdc =
+        quantizedTotalGrossUsdc > 0n ? quantizedTotalGrossUsdc : actualShieldedUsdc;
+      const effectiveChangeUsdc = quantizedTotalGrossUsdc > 0n ? privateChangeUsdc : 0n;
+      const unshieldFee = (effectiveGrossUsdc * BigInt(V2_RAILGUN_UNSHIELD_FEE_BPS)) / 10_000n;
+      const actualNetUsdc = effectiveGrossUsdc - unshieldFee;
 
       // Account for 1->1 auto-staggered or 1->N exit keeper tips (deducted by NeatExitRouter per leg)
       const autoThreshUsd =
         selection.chain === "ethereum" ? V2_AUTO_STAGGER_ETH_MIN_USD : V2_AUTO_STAGGER_ARB_MIN_USD;
-      const postShieldUsd = Number(actualShieldedUsdc) / 1e6;
-      const autoStaggerEligible = recipientCount === 1 && postShieldUsd >= autoThreshUsd;
+      const quantizedGrossUsd = Number(effectiveGrossUsdc) / 1e6;
+      const autoStaggerEligible = recipientCount === 1 && quantizedGrossUsd >= autoThreshUsd;
       const estExitLegs = recipientCount > 1 ? recipientCount : autoStaggerEligible ? 2 : 1;
       const totalExitTipsUsdc = selection.keeperTipUsdc * BigInt(estExitLegs);
       const netSwappedUsdc =
@@ -1091,7 +1098,10 @@ export async function fetchV2AllInQuote(params: {
 
       const totalTipsUsd = (Number(effectiveTip + totalExitTipsUsdc) / 1e6);
       const keeperTipBps = depositUsd > 0 ? Math.round((totalTipsUsd / depositUsd) * 10_000) : 0;
-      const privateBufferBps = 0; // v2.4.0 proportional allocation leaves 0 stranded 0zk dust!
+      const privateBufferBps =
+        depositUsd > 0
+          ? Math.round(((Number(effectiveChangeUsdc) / 1e6) / depositUsd) * 10_000)
+          : 0;
       const protocolFeesBps = leg1SpreadBps + leg1FeeBps + keeperTipBps + railgunFeeBps + mayanSpreadBps;
       // Headline % matches visible `(exactDeposit - estimatedReceived) / exactDeposit` to 2 decimal places!
       const totalEstimatedFeeBps =
@@ -1114,15 +1124,15 @@ export async function fetchV2AllInQuote(params: {
           trancheUsd: exactNetUsd,
           trancheUsdc: actualNetUsdc,
           recommendedLeg1Usdc: niQuote.amountOutUsdc,
-          estimatedChangeUsdc: 0n,
+          estimatedChangeUsdc: effectiveChangeUsdc,
           tierSizing: {
             ...selection.tierSizing,
             trancheUsd: exactNetUsd,
             trancheUsdc: actualNetUsdc,
-            grossUnshieldUsdc: actualShieldedUsdc,
+            grossUnshieldUsdc: effectiveGrossUsdc,
             standardizedLeg1TargetUsdc: niQuote.amountOutUsdc,
             expectedPostShieldUsdc: actualShieldedUsdc,
-            bandMinPostShieldUsdc: actualShieldedUsdc,
+            bandMinPostShieldUsdc: effectiveGrossUsdc,
             bandMaxPostShieldUsdc: actualShieldedUsdc,
           },
         },
