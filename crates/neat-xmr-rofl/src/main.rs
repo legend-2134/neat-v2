@@ -1,116 +1,99 @@
-//! `neat-xmr-rofl` CLI daemon for Neat v3.2 Post-Quantum Native Monero (XMR) TDX Enclave.
-//! Derives independent domain-separated KMS keys (`neat-xmr-pq-v3`, `neat-xmr-sol-v3`) strictly
-//! from Oasis ROFL `/run/rofl-appd.sock` in production (hard-refusing dev mock seeds if the
-//! production socket exists — fixes Neon C1 / Claude C1).
+//! `neat-xmr-rofl` CLI daemon for Neat v3.3 Post-Quantum Native Monero (XMR) TDX Enclave.
+//! Derives independent domain-separated KMS keys (`neat-xmr-pq-v3`, `neat-xmr-sol-v3`,
+//! `neat-xmr-read-auth-v3`, `neat-xmr-cursor-v3`) strictly from Oasis ROFL `/run/rofl-appd.sock`
+//! in production (hard-refusing `--local-dev-mock` if the production socket exists), registers
+//! `setEnclaveConfig(authHash, pqPubkeyCommitment)` on `NeatXmrJobQueue.sol`, runs the crash-safe
+//! persisted-cursor background worker loop, and serves the zero-PII HTTPS relay.
 
 use clap::Parser;
+use neat_xmr_rofl::appd::{XmrAppdClient, DEFAULT_APPD_SOCKET};
+use neat_xmr_rofl::churn_policy::{JobMoneroIsolationGuard, MultiGatewayBroadcastRotator};
+use neat_xmr_rofl::drivers::{
+    LiveBasicSwapDriver, LiveSapphireQueueDriver, LiveSolanaExecutionDriver, SealedCursorStore,
+};
 use neat_xmr_rofl::http::{
     build_xmr_relay_router, EnclaveSolSeed, HashedIpRateLimiter, XmrRelayState, DEFAULT_XMR_POW_BITS,
 };
 use neat_xmr_rofl::pq_crypto::HybridPqKeypair;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use neat_xmr_rofl::worker::{
+    advance_xmr_job_step, CoarseFinalizeBatcher, JobStepCursor, JobStepOutcome, WorkerExecContext,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use std::time::Duration;
 use zeroize::Zeroize;
 
-const DEFAULT_APPD_SOCKET: &str = "/run/rofl-appd.sock";
 const KEY_ID_XMR_PQ_SEED: &str = "neat-xmr-pq-v3";
 const KEY_ID_XMR_SOL_SEED: &str = "neat-xmr-sol-v3";
+const KEY_ID_XMR_READ_AUTH: &str = "neat-xmr-read-auth-v3";
+const KEY_ID_XMR_CURSOR_KEY: &str = "neat-xmr-cursor-v3";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "neat-xmr-rofl",
     version,
-    about = "Neat v3.2 Post-Quantum Native Monero (XMR) Oasis ROFL TDX Enclave Supervisor"
+    about = "Neat v3.3 Post-Quantum Native Monero (XMR) Oasis ROFL TDX Enclave Supervisor"
 )]
 struct Cli {
-    #[arg(long, default_value = "127.0.0.1:8081")]
+    #[arg(long, env = "HTTP_BIND", default_value = "0.0.0.0:8080")]
     http_bind: String,
 
-    #[arg(long, default_value = DEFAULT_APPD_SOCKET)]
+    #[arg(long, env = "ROFL_APPD_SOCKET", default_value = DEFAULT_APPD_SOCKET)]
     appd_socket: PathBuf,
 
-    #[arg(long, default_value_t = DEFAULT_XMR_POW_BITS)]
+    #[arg(long, env = "POW_DIFFICULTY_BITS", default_value_t = DEFAULT_XMR_POW_BITS)]
     pow_difficulty_bits: u32,
 
-    #[arg(long, default_value = "http://127.0.0.1:12700")]
+    #[arg(long, env = "BASICSWAP_URL", default_value = "http://127.0.0.1:12700")]
     basicswap_url: String,
+
+    #[arg(
+        long,
+        env = "SAPPHIRE_RPC_URL",
+        default_value = "https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire"
+    )]
+    sapphire_rpc_url: String,
+
+    #[arg(long, env = "SAPPHIRE_XMR_JOB_QUEUE", default_value = "")]
+    sapphire_job_queue: String,
+
+    #[arg(
+        long,
+        env = "SOLANA_RPC_URL",
+        default_value = "https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com"
+    )]
+    solana_rpc_url: String,
+
+    #[arg(
+        long,
+        env = "MONERO_RPC_URLS",
+        default_value = "https://node.sethforprivacy.com:443,https://xmr-node.cakewallet.com:18081,https://nodes.hashvault.pro:18081,https://node.moneroworld.com:18089"
+    )]
+    monero_rpc_urls: String,
+
+    #[arg(long, env = "STATE_DIR", default_value = "/tmp/neat-xmr-state")]
+    state_dir: PathBuf,
+
+    #[arg(long, env = "POLL_INTERVAL_SECS", default_value_t = 15)]
+    poll_interval_secs: u64,
 
     /// Local dev mock mode ONLY (hard-rejected if `/run/rofl-appd.sock` exists).
     #[arg(long)]
     local_dev_mock: bool,
 }
 
-#[derive(Serialize)]
-struct AppdKeyGenReq<'a> {
-    key_id: &'a str,
-    kind: &'a str,
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
-#[derive(Deserialize)]
-struct AppdKeyGenResp {
-    key: String,
-}
-
-async fn fetch_appd_kms_key_32(sock: &Path, key_id: &str) -> Result<[u8; 32], &'static str> {
-    let body = serde_json::to_vec(&AppdKeyGenReq {
-        key_id,
-        kind: "raw-256",
-    })
-    .map_err(|_| "appd_encode_err")?;
-    let mut stream = UnixStream::connect(sock)
-        .await
-        .map_err(|_| "appd_connect_err")?;
-    let req = format!(
-        "POST /rofl/v1/keys/generate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|_| "appd_write_err")?;
-    stream.write_all(&body).await.map_err(|_| "appd_write_err")?;
-    stream.flush().await.map_err(|_| "appd_flush_err")?;
-
-    let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .await
-        .map_err(|_| "appd_read_err")?;
-    let split = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("appd_http_malformed")?;
-    let header_str = String::from_utf8_lossy(&resp[..split]);
-    let status = header_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&status) {
-        return Err("appd_http_error");
-    }
-    let parsed: AppdKeyGenResp =
-        serde_json::from_slice(&resp[split + 4..]).map_err(|_| "appd_json_err")?;
-    let mut raw = hex::decode(parsed.key.strip_prefix("0x").unwrap_or(&parsed.key))
-        .map_err(|_| "appd_hex_err")?;
-    if raw.len() != 32 {
-        raw.zeroize();
-        return Err("appd_key_len_err");
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&raw);
-    raw.zeroize();
-    Ok(out)
-}
-
-/// Strict loopback URL validation blocking `http://127.0.0.1:@evil.com/` userinfo SSRF (Neon M4 / Claude M10).
+/// Strict loopback URL validation blocking `http://127.0.0.1:@evil.com/` userinfo SSRF.
 fn is_strict_loopback_http_url(raw: &str) -> bool {
     let Some(rest) = raw.strip_prefix("http://") else {
         return false;
@@ -137,62 +120,259 @@ async fn main() -> ExitCode {
 
     let socket_present = cli.appd_socket.exists();
     if cli.local_dev_mock && socket_present {
-        eprintln!("neat-xmr-rofl: REFUSING --local-dev-mock while production rofl-appd socket exists");
+        eprintln!(
+            "neat-xmr-rofl: REFUSING --local-dev-mock while production rofl-appd socket exists"
+        );
+        return ExitCode::FAILURE;
+    }
+    if !cli.local_dev_mock && !socket_present {
+        eprintln!("neat-xmr-rofl: missing rofl-appd socket (fail closed)");
         return ExitCode::FAILURE;
     }
 
-    let (mut pq_seed, mut sol_seed) = if cli.local_dev_mock {
-        let mut p = [0u8; 32];
-        p.copy_from_slice(&Sha256::digest(b"neat-xmr-local-dev-pq-seed"));
-        let mut s = [0u8; 32];
-        s.copy_from_slice(&Sha256::digest(b"neat-xmr-local-dev-sol-seed"));
-        (p, s)
+    let appd = if cli.local_dev_mock {
+        XmrAppdClient::local_dev_mock()
     } else {
-        if !socket_present {
-            eprintln!("neat-xmr-rofl: missing rofl-appd socket (fail closed)");
-            return ExitCode::FAILURE;
-        }
-        let Ok(p) = fetch_appd_kms_key_32(&cli.appd_socket, KEY_ID_XMR_PQ_SEED).await else {
-            eprintln!("neat-xmr-rofl: failed to derive PQ KMS seed from rofl-appd");
-            return ExitCode::FAILURE;
-        };
-        let Ok(s) = fetch_appd_kms_key_32(&cli.appd_socket, KEY_ID_XMR_SOL_SEED).await else {
-            eprintln!("neat-xmr-rofl: failed to derive SOL KMS seed from rofl-appd");
-            return ExitCode::FAILURE;
-        };
-        (p, s)
+        XmrAppdClient::unix(&cli.appd_socket)
+    };
+
+    let Ok(mut pq_seed) = appd.fetch_kms_key_32(KEY_ID_XMR_PQ_SEED) else {
+        eprintln!("neat-xmr-rofl: failed to derive PQ KMS seed from rofl-appd");
+        return ExitCode::FAILURE;
+    };
+    let Ok(mut sol_seed) = appd.fetch_kms_key_32(KEY_ID_XMR_SOL_SEED) else {
+        pq_seed.zeroize();
+        eprintln!("neat-xmr-rofl: failed to derive SOL KMS seed from rofl-appd");
+        return ExitCode::FAILURE;
+    };
+    let Ok(mut read_auth_token) = appd.fetch_kms_key_32(KEY_ID_XMR_READ_AUTH) else {
+        pq_seed.zeroize();
+        sol_seed.zeroize();
+        return ExitCode::FAILURE;
+    };
+    let Ok(mut cursor_key) = appd.fetch_kms_key_32(KEY_ID_XMR_CURSOR_KEY) else {
+        pq_seed.zeroize();
+        sol_seed.zeroize();
+        read_auth_token.zeroize();
+        return ExitCode::FAILURE;
     };
 
     let Ok(pq_kp) = HybridPqKeypair::from_kms_seed(&pq_seed) else {
         pq_seed.zeroize();
         sol_seed.zeroize();
+        read_auth_token.zeroize();
+        cursor_key.zeroize();
         return ExitCode::FAILURE;
     };
     pq_seed.zeroize();
 
+    let pq_kp_arc = Arc::new(pq_kp);
     let sol_seed_arc = Arc::new(EnclaveSolSeed::new(sol_seed));
     sol_seed.zeroize();
 
-    // Non-blocking loopback probe with 2s timeout (never blocks Tokio executor — Neon M4)
-    let bs_url = format!("{}/json/state", cli.basicswap_url.trim_end_matches('/'));
-    let _ = tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(2))
-            .build();
-        let _ = agent.get(&bs_url).call();
-    })
-    .await;
+    let sapphire_rpcs = split_csv(&cli.sapphire_rpc_url);
+    let solana_rpcs = split_csv(&cli.solana_rpc_url);
+    let monero_rpcs = split_csv(&cli.monero_rpc_urls);
+
+    let sapphire_driver = if !cli.sapphire_job_queue.trim().is_empty() {
+        match LiveSapphireQueueDriver::new(
+            appd.clone(),
+            sapphire_rpcs,
+            cli.sapphire_job_queue.trim(),
+            read_auth_token,
+        ) {
+            Ok(drv) => Some(Arc::new(drv)),
+            Err(e) => {
+                eprintln!("neat-xmr-rofl: invalid SAPPHIRE_XMR_JOB_QUEUE ({e})");
+                read_auth_token.zeroize();
+                cursor_key.zeroize();
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    read_auth_token.zeroize();
+
+    // Publish ROFL on-chain metadata & bind `setEnclaveConfig(authHash, pqPubkeyCommitment)` on boot.
+    let pq_commitment = pq_kp_arc.pq_pubkey_commitment();
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "neat_xmr_x25519_pubkey".to_string(),
+        format!("0x{}", hex::encode(pq_kp_arc.public_key.x25519_public_key)),
+    );
+    meta.insert(
+        "neat_xmr_pq_commitment".to_string(),
+        format!("0x{}", hex::encode(pq_commitment)),
+    );
+    if let Some(ref s) = sapphire_driver {
+        meta.insert("neat_xmr_job_queue".to_string(), s.contract_hex().to_string());
+    }
+    let _ = appd.publish_metadata(&meta);
+
+    if let Some(ref s) = sapphire_driver {
+        if !cli.local_dev_mock {
+            if let Err(e) = s.ensure_enclave_config(&pq_commitment) {
+                eprintln!("neat-xmr-rofl: warning — setEnclaveConfig deferred ({e})");
+            }
+        }
+    }
+
+    let cursor_store = match SealedCursorStore::new(&cli.state_dir, cursor_key) {
+        Ok(st) => Arc::new(st),
+        Err(e) => {
+            eprintln!("neat-xmr-rofl: failed to initialize sealed cursor store ({e})");
+            cursor_key.zeroize();
+            return ExitCode::FAILURE;
+        }
+    };
+    cursor_key.zeroize();
+
+    let initial_cursors = cursor_store.load().unwrap_or_default();
+    let job_cursors = Arc::new(Mutex::new(initial_cursors));
+    let basicswap_ready = Arc::new(AtomicBool::new(false));
+
+    // Spawn background supervisor loop: polls BasicSwap health + Sapphire pending jobs and advances
+    // every job by one crash-safe persisted-cursor FSM transition per cycle.
+    {
+        let pq_for_bg = Arc::clone(&pq_kp_arc);
+        let sol_seed_for_bg = Arc::clone(&sol_seed_arc);
+        let cursors_for_bg = Arc::clone(&job_cursors);
+        let store_for_bg = Arc::clone(&cursor_store);
+        let sapphire_for_bg = sapphire_driver.clone();
+        let bs_ready_for_bg = Arc::clone(&basicswap_ready);
+        let bs_url_for_bg = cli.basicswap_url.clone();
+        let poll_secs = cli.poll_interval_secs.max(5);
+        let local_mock = cli.local_dev_mock;
+
+        tokio::spawn(async move {
+            let mut isolation = JobMoneroIsolationGuard::default();
+            let mut gateways = MultiGatewayBroadcastRotator::new(monero_rpcs.clone())
+                .unwrap_or_else(|_| {
+                    MultiGatewayBroadcastRotator::new(vec![
+                        "https://node.sethforprivacy.com:443".to_string(),
+                        "https://xmr-node.cakewallet.com:18081".to_string(),
+                        "https://nodes.hashvault.pro:18081".to_string(),
+                        "https://node.moneroworld.com:18089".to_string(),
+                    ])
+                    .expect("static gateway list")
+                });
+            let mut finalizer = CoarseFinalizeBatcher::default();
+            let mut config_synced = local_mock;
+
+            loop {
+                let bs_probe_url = bs_url_for_bg.clone();
+                let monero_probe = monero_rpcs.clone();
+                let ready = tokio::task::spawn_blocking(move || {
+                    LiveBasicSwapDriver::new(bs_probe_url, monero_probe).probe_ready()
+                })
+                .await
+                .unwrap_or(false);
+                bs_ready_for_bg.store(ready, Ordering::Relaxed);
+
+                if let Some(sapphire_arc) = sapphire_for_bg.clone() {
+                    if !config_synced {
+                        let s_cfg = Arc::clone(&sapphire_arc);
+                        let comm = pq_for_bg.pq_pubkey_commitment();
+                        if tokio::task::spawn_blocking(move || s_cfg.ensure_enclave_config(&comm))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some()
+                        {
+                            config_synced = true;
+                        }
+                    }
+
+                    let s_poll = Arc::clone(&sapphire_arc);
+                    let fetched = tokio::task::spawn_blocking(move || {
+                        let now = s_poll.latest_sapphire_timestamp();
+                        let jobs = s_poll.fetch_pending_jobs(0, 64).unwrap_or_default();
+                        (now, jobs)
+                    })
+                    .await;
+
+                    if let Ok((sapphire_now, jobs)) = fetched {
+                        let mut sapphire_mut = (*sapphire_arc).clone();
+                        let fallback_refund = sol_seed_for_bg
+                            .derive_job_key(&[0x55u8; 32])
+                            .map(|k| k.address_base58())
+                            .unwrap_or_default();
+                        let mut sol_drv = LiveSolanaExecutionDriver::new(
+                            solana_rpcs.clone(),
+                            bs_url_for_bg.clone(),
+                            fallback_refund,
+                        );
+                        let mut bs_drv =
+                            LiveBasicSwapDriver::new(bs_url_for_bg.clone(), monero_rpcs.clone());
+
+                        let exec_ctx = WorkerExecContext {
+                            pq_keypair: &pq_for_bg,
+                            enclave_sol_seed: sol_seed_for_bg.seed_bytes(),
+                            sapphire_now_unix: sapphire_now,
+                            mode_b_bucket_k: 0,
+                            lease_duration_secs: 1800,
+                            expected_min_lock_confs: 2,
+                        };
+
+                        let mut dirty = false;
+                        for job in jobs {
+                            let cur = cursors_for_bg
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&job.job_id).cloned())
+                                .unwrap_or(JobStepCursor::AwaitingDeposit);
+                            if let Ok(JobStepOutcome::Progressed { next_cursor }) =
+                                advance_xmr_job_step(
+                                    &exec_ctx,
+                                    job.job_id,
+                                    job.lease_epoch,
+                                    &job.encrypted_payload,
+                                    &cur,
+                                    &mut sapphire_mut,
+                                    &mut sol_drv,
+                                    &mut bs_drv,
+                                    &mut isolation,
+                                    &mut gateways,
+                                    &mut finalizer,
+                                )
+                            {
+                                if let Ok(mut m) = cursors_for_bg.lock() {
+                                    m.insert(job.job_id, next_cursor);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        let _ = finalizer.maybe_flush(&mut sapphire_mut, sapphire_now);
+                        if dirty {
+                            if let Ok(snapshot) = cursors_for_bg.lock().map(|m| m.clone()) {
+                                let _ = store_for_bg.save(&snapshot);
+                            }
+                        }
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+            }
+        });
+    }
 
     let state = XmrRelayState {
-        pq_keypair: Arc::new(pq_kp),
+        pq_keypair: pq_kp_arc,
         enclave_sol_seed: sol_seed_arc,
         pow_difficulty_bits: cli.pow_difficulty_bits,
         rate_limiter: Arc::new(Mutex::new(HashedIpRateLimiter::new(5, 60))),
         pending_jobs: Arc::new(Mutex::new(HashMap::new())),
+        job_cursors,
+        sapphire: sapphire_driver,
+        basicswap_ready,
+        mode_b_enabled: false,
+        quantum_shield_enabled: false,
     };
 
     let router = build_xmr_relay_router(state);
     let Ok(listener) = tokio::net::TcpListener::bind(&cli.http_bind).await else {
+        eprintln!("neat-xmr-rofl: failed to bind {}", cli.http_bind);
         return ExitCode::FAILURE;
     };
     if axum::serve(listener, router).await.is_err() {

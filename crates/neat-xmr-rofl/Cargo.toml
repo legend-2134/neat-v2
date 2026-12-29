@@ -8,6 +8,7 @@ description = "Neat v3.3 Post-Quantum HNDL-Resistant Native Monero (XMR) Oasis R
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 axum = "0.7"
+base64 = "0.22"
 bs58 = "0.5"
 clap = { version = "4.5", features = ["derive", "env"] }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["precomputed-tables"] }

@@ -30,6 +30,10 @@ export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
 /** Verified live Oasis Sapphire Mainnet silent zero-leak `NeatJobQueue` (`v2.5.1`, 0 events, auth-gated reads). */
 export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3";
+/** Verified live Oasis Sapphire Mainnet silent Post-Quantum `NeatXmrJobQueue` (`v3.3`, ML-KEM-768 + X25519). */
+export const DEFAULT_SAPPHIRE_XMR_JOB_QUEUE = "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab";
+export const DEFAULT_XMR_ROFL_APP_ID = "rofl1qpug7t5fvvac635nmwdwr95x9jhmam5spgt5wnsy";
+export const DEFAULT_XMR_ROFL_RELAY_URL = "https://p8080.m372.opf-mainnet-rofl-55.rofl.app";
 export const DEFAULT_LEG1_APP_FEE_BPS = 30;
 /** Public `$Neat` SPL token mint (Tokenkeg, 6 decimals, mint/freeze authority revoked). */
 export const NEAT_TOKEN_MINT = "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";
@@ -233,6 +237,9 @@ export interface V2RuntimeConfig {
   feeEvmAddress: string;
   /** Optional secondary NEAR Intents `appFees` recipient (lowercase `0x...` / 64-hex implicit / `.near`) for 50% buy-and-burn split. */
   burnFeeRecipient: string;
+  sapphireXmrJobQueueAddress: string;
+  xmrRoflAppId: string;
+  xmrRoflRelayUrl: string;
 }
 
 /** Parse comma- or whitespace-separated ROFL replica relay URLs into a deduplicated ordered list. */
@@ -321,6 +328,14 @@ export function getV2Config(): V2RuntimeConfig {
     feeEvmAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_EVM_ADDRESS),
     burnFeeRecipient:
       cleanEnv(import.meta.env.VITE_NEAT_BURN_FEE_RECIPIENT) || DEFAULT_NEAT_BURN_FEE_RECIPIENT,
+    sapphireXmrJobQueueAddress:
+      cleanEnv(import.meta.env.VITE_SAPPHIRE_XMR_JOB_QUEUE) || DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
+    xmrRoflAppId: cleanEnv(import.meta.env.VITE_XMR_ROFL_APP_ID) || DEFAULT_XMR_ROFL_APP_ID,
+    xmrRoflRelayUrl:
+      (cleanEnv(import.meta.env.VITE_XMR_ROFL_RELAY_URL) || DEFAULT_XMR_ROFL_RELAY_URL).replace(
+        /\/+$/,
+        "",
+      ),
   };
 }
 

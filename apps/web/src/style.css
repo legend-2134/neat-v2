@@ -2893,6 +2893,73 @@ button.header-ca-pill .header-ca-action {
   color: #7f91a8;
   text-align: center;
 }
+#xmr-vault-panel .xmr-inline-dest {
+  display: grid;
+  gap: 6px;
+}
+#xmr-vault-panel .xmr-inline-dest input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 10px 13px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(11, 16, 24, 0.65);
+  color: var(--nt-ink);
+  font-family: var(--mono);
+  font-size: 16px;
+}
+#xmr-vault-panel .xmr-inline-dest input:focus {
+  outline: none;
+  border-color: rgba(91, 228, 255, 0.55);
+}
+#xmr-vault-panel .xmr-active-swap {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(91, 228, 255, 0.25);
+  background: rgba(10, 17, 27, 0.78);
+}
+#xmr-vault-panel .xmr-active-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#xmr-vault-panel .xmr-active-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: #c4d0df;
+}
+#xmr-vault-panel .xmr-active-addr-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(6, 10, 17, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+#xmr-vault-panel .xmr-active-addr-row code {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #eef4fc;
+  overflow-wrap: anywhere;
+}
+#xmr-vault-panel .xmr-active-qr-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+#xmr-vault-panel .xmr-active-actions {
+  flex: 1;
+  min-width: 170px;
+  display: grid;
+  gap: 8px;
+}
 
 /* Local Browser XMR Wallet accordion */
 #xmr-vault-panel .xmr-local-wallet {

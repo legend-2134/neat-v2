@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+# Reproducible linux/amd64 BasicSwap 0.19.7 --light sidecar for `neat-xmr-rofl` TDX enclave.
+# Pre-packages GPG-verified Particl/BTC/LTC/Monero coin binaries at build time (zero wallet seeds
+# baked in — `/tmp/bs-prep` is deleted) so TDX runtime boots cleanly in --light mode.
+
+FROM --platform=linux/amd64 neat-basicswap:local
+
+USER root
+COPY deploy/rofl-xmr/entrypoint-basicswap.sh /usr/local/bin/entrypoint-basicswap.sh
+RUN chmod 0755 /usr/local/bin/entrypoint-basicswap.sh && \
+    mkdir -p /opt/bs-bin /coindata /tmp/bs-prep && \
+    chown -R swap_user:swap_user /opt/bs-bin /coindata /tmp/bs-prep
+
+RUN gosu swap_user basicswap-prepare \
+      --datadir=/tmp/bs-prep \
+      --bindir=/opt/bs-bin \
+      --mainnet \
+      --light \
+      --particl_mnemonic=none \
+      --withcoin=particl,bitcoin,litecoin,monero,ethereum && \
+    rm -rf /tmp/bs-prep
+
+ENV DATADIRS=/coindata
+ENTRYPOINT ["/usr/local/bin/entrypoint-basicswap.sh"]

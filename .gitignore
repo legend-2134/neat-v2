@@ -13,5 +13,7 @@ solver.env
 .env
 .env.local
 *.orc
+deploy/rofl/rofl.yaml
+deploy/rofl-xmr/rofl.yaml
 .vercel
 .env.*.local

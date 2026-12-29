@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { generateHybridPqKeypair, openHybridPqBytes } from "../v2/pq-seal";
+import {
+  computePqPubkeyCommitment,
+  fetchAndVerifyXmrEnclaveHealth,
+  solveXmrHashcashPow,
+  submitSealedXmrSwapJob,
+} from "../v2/xmr-rofl";
 
 const root = resolve(__dirname, "..");
 const html = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
@@ -57,5 +64,99 @@ describe("dedicated Monero page", () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  it("verifies Sapphire PQ enclave commitment, rejects MITM mismatch, and seals live XMR swap job", async () => {
+    const enclaveKp = generateHybridPqKeypair();
+    const xHex = `0x${Buffer.from(enclaveKp.publicKey.x25519PublicKey).toString("hex")}`;
+    const mlHex = `0x${Buffer.from(enclaveKp.publicKey.mlKem768PublicKey).toString("hex")}`;
+    const commitment = computePqPubkeyCommitment(enclaveKp.publicKey);
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/xmr/health")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            version: "v3.3",
+            pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
+            pow_difficulty_bits: 8,
+            neat_x25519_pubkey: xHex,
+            neat_mlkem768_pubkey: mlHex,
+            pq_pubkey_commitment: commitment,
+            sapphire_job_queue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+            basicswap_ready: true,
+            supported_modes: ["sol_to_xmr"],
+            quantum_shield_enabled: false,
+            fee_bps_total: 30,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("sapphire")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: commitment }), { status: 200 });
+      }
+      if (url.endsWith("/v1/xmr/jobs")) {
+        const body = JSON.parse(String(init?.body)) as { job_id: string; encrypted_payload_hex: string };
+        const jobIdBytes = Buffer.from(body.job_id.slice(2), "hex");
+        const ct = Buffer.from(body.encrypted_payload_hex.slice(2), "hex");
+        const pt = openHybridPqBytes(enclaveKp.secretKey, enclaveKp.publicKey, jobIdBytes, ct, "job");
+        const parsed = JSON.parse(new TextDecoder().decode(pt)) as { mode: string; preferred_bridge_coin: string };
+        expect(parsed.mode).toBe("sol_to_xmr");
+        expect(parsed.preferred_bridge_coin).toBe("LTC");
+        return new Response(
+          JSON.stringify({
+            status: "queued",
+            job_id: body.job_id,
+            job_sol_ingress_addr: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            sapphire_persisted: true,
+          }),
+          { status: 201 },
+        );
+      }
+      throw new Error(`unexpected url ${url}`);
+    };
+
+    const health = await fetchAndVerifyXmrEnclaveHealth({
+      relayUrl: "https://xmr-enclave.test",
+      sapphireRpcUrl: "https://sapphire.oasis.io",
+      sapphireXmrJobQueue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+      fetchImpl: mockFetch,
+    });
+    expect(health.onChainCommitmentVerified).toBe(true);
+
+    // MITM key mismatch against Sapphire MUST reject!
+    await expect(
+      fetchAndVerifyXmrEnclaveHealth({
+        relayUrl: "https://xmr-enclave.test",
+        sapphireRpcUrl: "https://sapphire.oasis.io",
+        sapphireXmrJobQueue: "0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab",
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes("sapphire")) {
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: 1, result: `0x${"ab".repeat(32)}` }),
+              { status: 200 },
+            );
+          }
+          return mockFetch(input);
+        },
+      }),
+    ).rejects.toThrow(/SECURITY ALERT/);
+
+    // PoW + PQ sealed job submit round-trip
+    const pow = await solveXmrHashcashPow(new Uint8Array(32).fill(7), new Uint8Array([1, 2, 3]), 8);
+    expect(pow.length).toBeGreaterThan(0);
+
+    const submitted = await submitSealedXmrSwapJob({
+      health,
+      mode: "sol_to_xmr",
+      preferredBridgeCoin: "LTC",
+      destXmrAddress: "4" + "1".repeat(94),
+      fetchImpl: mockFetch,
+    });
+    expect(submitted.sapphirePersisted).toBe(true);
+    expect(submitted.jobSolIngressAddr).toBe("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
+    expect(submitted.recovery.version).toBe("neat-xmr-recovery-v3.3");
   });
 });

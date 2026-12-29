@@ -199,11 +199,11 @@ contract NeatXmrJobQueue {
         if (idxPlusOne != 0) {
             uint256 idx = idxPlusOne - 1;
             uint256 lastIdx = _pendingIds.length - 1;
-            if (idx != lastIdx) {
-                bytes32 lastId = _pendingIds[lastIdx];
-                _pendingIds[idx] = lastId;
-                _pendingIndexPlusOne[lastId] = idx + 1;
-            }
+            // Always perform swap-and-pop write (even when idx == lastIdx) so tail finalization
+            // has identical gas profile to interior finalization (closes swap-and-pop gas delta).
+            bytes32 lastId = _pendingIds[lastIdx];
+            _pendingIds[idx] = lastId;
+            _pendingIndexPlusOne[lastId] = idx + 1;
             _pendingIds.pop();
             delete _pendingIndexPlusOne[jobId];
         }

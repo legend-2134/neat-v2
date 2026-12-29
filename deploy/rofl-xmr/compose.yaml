@@ -1,0 +1,51 @@
+# Oasis ROFL runtime compose manifest for `neat-xmr-rofl` (Sapphire Mainnet v3.3 Post-Quantum Native Monero Edition)
+# Pinned immutable linux/amd64 SHA-256 digests — never use mutable tags inside Intel TDX enclaves.
+
+services:
+  neat-xmr-rofl:
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:f8be28659bbb09eee68e1315db65eb4fd0f4373e4595e1b0bbc474b4576d5030"
+    platform: linux/amd64
+    user: "0:0"
+    restart: always
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - /run/rofl-appd.sock:/run/rofl-appd.sock
+      - xmr_state:/data
+    ports:
+      - "8080:8080"
+    annotations:
+      net.oasis.proxy.ports.8080.mode: terminate-tls
+    environment:
+      - RUST_BACKTRACE=0
+      - HTTP_BIND=0.0.0.0:8080
+      - ROFL_APPD_SOCKET=/run/rofl-appd.sock
+      - POW_DIFFICULTY_BITS=20
+      - BASICSWAP_URL=http://127.0.0.1:12700
+      - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
+      - SAPPHIRE_XMR_JOB_QUEUE=0xB6b54b6B80a213E6D0cEA4b5f623159A4fcD42ab
+      - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
+      - MONERO_RPC_URLS=https://node.sethforprivacy.com:443,https://xmr-node.cakewallet.com:18081,https://nodes.hashvault.pro:18081,https://node.moneroworld.com:18089
+      - STATE_DIR=/data
+      - POLL_INTERVAL_SECS=15
+
+  basicswap:
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:c8e2d9db79851df1a3f79ec2353142f189c5e6d193023134628f91672c775823"
+    platform: linux/amd64
+    network_mode: "service:neat-xmr-rofl"
+    restart: always
+    depends_on:
+      - neat-xmr-rofl
+    volumes:
+      - basicswap_data:/coindata
+    environment:
+      - DATADIRS=/coindata
+
+volumes:
+  xmr_state:
+  basicswap_data:

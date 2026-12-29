@@ -1,6 +1,8 @@
 //! Neat v3.3 Post-Quantum HNDL-Resistant Native Monero (XMR) TDX Enclave Crate.
 
+pub mod appd;
 pub mod churn_policy;
+pub mod drivers;
 pub mod http;
 pub mod pq_crypto;
 pub mod sapphire_queue;
@@ -740,5 +742,91 @@ mod tests {
         let small_sealed = seal_hybrid_pq_bytes(&enc_kp.public_key, &small_id, &serde_json::to_vec(&small_job).unwrap(), Some(4096), PqEnvelopeContext::Job).unwrap();
         let res_small = advance_xmr_job_step(&ctx, small_id, 0, &small_sealed, &JobStepCursor::AwaitingDeposit, &mut sap, &mut sol_small, &mut bs, &mut iso, &mut gws, &mut finalizer).unwrap();
         assert!(matches!(res_small, JobStepOutcome::ReadyToFinalize { final_status: XMR_STATUS_ABORTED_TO_ORIGIN, .. }));
+    }
+
+    #[test]
+    fn test_live_driver_abi_decoders_cbor_iso8601_and_sealed_cursor_store() {
+        use crate::appd::{
+            decode_cbor_bytes, encode_sapphire_simulate_call_cbor, parse_sign_and_submit_response,
+        };
+        use crate::drivers::{format_unix_iso8601, SealedCursorStore};
+        use crate::sapphire_queue::{
+            decode_bool_return, decode_get_job_status, decode_get_pending_jobs,
+        };
+        use std::collections::HashMap;
+
+        assert_eq!(format_unix_iso8601(1_798_567_200), "2026-12-29T18:00:00Z");
+
+        // CBOR SimulateCallQuery + bstr roundtrip
+        let cbor = encode_sapphire_simulate_call_cbor([0x42u8; 20], &[0x5d, 0x22, 0x02, 0xe2], 5_000_000);
+        assert_eq!(cbor[0], 0xa6); // 6-key CBOR map
+        let bstr = [0x44u8, 0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(decode_cbor_bytes(&bstr).unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+
+        // Fail-closed sign-submit CBOR {"fail": ...} detection
+        assert!(parse_sign_and_submit_response(r#"{"data":"0xa1646661696c00"}"#).is_err());
+        assert!(parse_sign_and_submit_response(r#"{"data":"0xa167756e6b6e6f776e00"}"#).is_ok());
+
+        // ABI decode bool + getJobStatus
+        let mut word_true = vec![0u8; 32];
+        word_true[31] = 1;
+        assert!(decode_bool_return(&word_true).unwrap());
+
+        let mut status_raw = vec![0u8; 128];
+        status_raw[31] = 1; // PENDING
+        status_raw[63] = 3; // leaseEpoch=3
+        status_raw[95] = 2; // latestTranscriptEpoch=2
+        status_raw[96..128].copy_from_slice(&[0xabu8; 32]);
+        let st = decode_get_job_status(&status_raw).unwrap();
+        assert_eq!(st.status, 1);
+        assert_eq!(st.lease_epoch, 3);
+        assert_eq!(st.latest_transcript_epoch, 2);
+        assert_eq!(st.latest_state_hash, [0xabu8; 32]);
+
+        // ABI decode PendingXmrJob[] with 1 entry
+        fn push_u64(arr: &mut Vec<u8>, v: u64) {
+            arr.extend_from_slice(&[0u8; 24]);
+            arr.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut arr = Vec::new();
+        push_u64(&mut arr, 32); // offset to array
+        push_u64(&mut arr, 1); // length 1
+        push_u64(&mut arr, 32); // offset to struct[0] relative to elems_base
+        arr.extend_from_slice(&[0x11u8; 32]); // jobId
+        arr.extend_from_slice(&[0u8; 12]);
+        arr.extend_from_slice(&[0x22u8; 20]); // leaseHolder
+        push_u64(&mut arr, 4); // leaseEpoch
+        push_u64(&mut arr, 1_800_000_000); // leaseExpiresAt
+        arr.extend_from_slice(&[0x33u8; 32]); // latestTranscriptStateHash
+        push_u64(&mut arr, 192); // encryptedPayload offset relative to struct start
+        push_u64(&mut arr, 5); // payload len
+        arr.extend_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd]);
+        arr.resize(arr.len() + 27, 0u8);
+        let decoded = decode_get_pending_jobs(&arr).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].job_id, [0x11u8; 32]);
+        assert_eq!(decoded[0].lease_holder, [0x22u8; 20]);
+        assert_eq!(decoded[0].lease_epoch, 4);
+        assert_eq!(decoded[0].encrypted_payload, vec![0x02, 0xaa, 0xbb, 0xcc, 0xdd]);
+
+        // SealedCursorStore AES-256-GCM save/load + wrong-key rejection
+        let dir = std::env::temp_dir().join(format!("neat-xmr-cursor-test-{}", std::process::id()));
+        let store = SealedCursorStore::new(&dir, [0x77u8; 32]).unwrap();
+        let mut map = HashMap::new();
+        map.insert(
+            [0x44u8; 32],
+            JobStepCursor::SplitBroadcast {
+                lease_epoch: 1,
+                deposit_lamports: 500_000_000,
+                deposit_sapphire_unix: 1_798_567_200,
+                split_sig: "5sig".to_string(),
+            },
+        );
+        store.save(&map).unwrap();
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded, map);
+        let wrong_key_store = SealedCursorStore::new(&dir, [0x88u8; 32]).unwrap();
+        assert!(wrong_key_store.load().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,20 +1,26 @@
-//! Zero-PII HTTPS relay for Neat v3.2 Native Monero (XMR) TDX Enclave:
-//! - `GET /v1/xmr/health`: publishes enclave Hybrid PQ (`X25519` + `ML-KEM-768`) public keys and
-//!   their on-chain Sapphire commitment `pq_pubkey_commitment`.
+//! Zero-PII HTTPS relay for Neat v3.3 Native Monero (XMR) TDX Enclave:
+//! - `GET /v1/xmr/health`: publishes enclave Hybrid PQ (`X25519` + `ML-KEM-768`) public keys,
+//!   their on-chain Sapphire commitment `pq_pubkey_commitment`, queue contract, and supported modes.
 //! - `POST /v1/xmr/jobs`: verifies stateless SHA-256 Hashcash PoW, bounded hashed per-IP rate
-//!   limit, Hybrid PQ Envelope `v2` decryption + `validate_xmr_job_payload` BEFORE returning the
-//!   job's deterministic `job_sol_ingress_addr` (eliminates garbage-ciphertext DoS & ingress oracle).
+//!   limit, Hybrid PQ Envelope `v2` decryption + `validate_xmr_job_payload` + live Sapphire
+//!   `NeatXmrJobQueue.submitJob` persistence BEFORE returning the deterministic `job_sol_ingress_addr`.
+//! - `GET /v1/xmr/jobs/:job_id`: returns strictly opaque `{ status, stage, wal_epoch }` (zero PII).
 
+use crate::drivers::LiveSapphireQueueDriver;
 use crate::pq_crypto::{
     open_hybrid_pq_bytes, HybridPqKeypair, PqEnvelopeContext, MAX_SEALED_PAYLOAD_BYTES,
     PQ_HYBRID_ENVELOPE_VERSION, PQ_HYBRID_OVERHEAD_BYTES,
 };
+use crate::sapphire_queue::{
+    XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED, XMR_STATUS_NONE, XMR_STATUS_PENDING,
+};
 use crate::sol_splitter::{
     JobSolIngressKey, NEAT_BURN_COLLECTOR_SOL_ADDR, NEAT_TREASURY_SOL_ADDR,
 };
-use crate::wal::{validate_xmr_job_payload, XmrJobPayload};
+use crate::wal::{validate_xmr_job_payload, XmrJobPayload, XmrRouteMode};
+use crate::worker::JobStepCursor;
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,6 +29,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -43,6 +50,10 @@ impl EnclaveSolSeed {
 
     pub fn derive_job_key(&self, job_id: &[u8; 32]) -> Result<JobSolIngressKey, &'static str> {
         JobSolIngressKey::derive(&self.0, job_id)
+    }
+
+    pub fn seed_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
@@ -68,7 +79,6 @@ impl HashedIpRateLimiter {
         let mut key = [0u8; 16];
         key.copy_from_slice(&digest[..16]);
         if self.buckets.len() >= 10_000 && !self.buckets.contains_key(&key) {
-            // Bounded eviction of oldest half instead of wiping all rate-limit buckets (Neon H4)
             let cutoff = Duration::from_secs(600);
             self.buckets
                 .retain(|_, (_, last)| now.duration_since(*last) < cutoff);
@@ -131,17 +141,27 @@ pub struct XmrRelayState {
     pub pow_difficulty_bits: u32,
     pub rate_limiter: Arc<Mutex<HashedIpRateLimiter>>,
     pub pending_jobs: Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>,
+    pub job_cursors: Arc<Mutex<HashMap<[u8; 32], JobStepCursor>>>,
+    pub sapphire: Option<Arc<LiveSapphireQueueDriver>>,
+    pub basicswap_ready: Arc<AtomicBool>,
+    pub mode_b_enabled: bool,
+    pub quantum_shield_enabled: bool,
 }
 
 #[derive(Serialize)]
 struct XmrHealthResp {
     status: &'static str,
+    version: &'static str,
     envelope_version: u8,
     pq_kem: &'static str,
     pow_difficulty_bits: u32,
     neat_x25519_pubkey: String,
     neat_mlkem768_pubkey: String,
     pq_pubkey_commitment: String,
+    sapphire_job_queue: Option<String>,
+    basicswap_ready: bool,
+    supported_modes: Vec<&'static str>,
+    quantum_shield_enabled: bool,
     neat_treasury_sol: &'static str,
     neat_burn_collector_sol: &'static str,
     fee_bps_total: u64,
@@ -158,6 +178,15 @@ struct SubmitXmrJobResp {
     status: &'static str,
     job_id: String,
     job_sol_ingress_addr: String,
+    sapphire_persisted: bool,
+}
+
+#[derive(Serialize)]
+struct XmrJobStatusResp {
+    job_id: String,
+    status: &'static str,
+    stage: &'static str,
+    wal_epoch: u64,
 }
 
 #[derive(Serialize)]
@@ -183,10 +212,29 @@ async fn preflight() -> Response {
     with_cors(StatusCode::NO_CONTENT.into_response())
 }
 
+fn cursor_stage_label(cur: &JobStepCursor) -> &'static str {
+    match cur {
+        JobStepCursor::AwaitingDeposit => "awaiting_deposit",
+        JobStepCursor::SplitBroadcast { .. } => "leg1_bridging",
+        JobStepCursor::WalCheckpointed { .. } => "wal_checkpointed",
+        JobStepCursor::LockABroadcast { .. } => "atomic_swap_locked",
+        JobStepCursor::ModeBChurning { .. } => "monero_churning",
+        JobStepCursor::ModeBExitWalCheckpointed { .. } => "mode_b_exit_wal",
+        JobStepCursor::ModeBExitSwapped { .. } => "mode_b_exit_swapping",
+        JobStepCursor::ModeBResidualHandled { .. } => "egress_settling",
+        JobStepCursor::PendingFinalize { .. } => "finalizing",
+    }
+}
+
 async fn health(State(st): State<XmrRelayState>) -> Response {
+    let mut modes = vec!["sol_to_xmr"];
+    if st.mode_b_enabled {
+        modes.push("sol_xmr_sol");
+    }
     with_cors(
         Json(XmrHealthResp {
             status: "ok",
+            version: "v3.3",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -196,12 +244,87 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
                 hex::encode(&st.pq_keypair.public_key.ml_kem768_public_key)
             ),
             pq_pubkey_commitment: format!("0x{}", hex::encode(st.pq_keypair.pq_pubkey_commitment())),
+            sapphire_job_queue: st.sapphire.as_ref().map(|s| s.contract_hex().to_string()),
+            basicswap_ready: st.basicswap_ready.load(Ordering::Relaxed),
+            supported_modes: modes,
+            quantum_shield_enabled: st.quantum_shield_enabled,
             neat_treasury_sol: NEAT_TREASURY_SOL_ADDR,
             neat_burn_collector_sol: NEAT_BURN_COLLECTOR_SOL_ADDR,
             fee_bps_total: 30,
         })
         .into_response(),
     )
+}
+
+async fn get_job_status(
+    State(st): State<XmrRelayState>,
+    AxumPath(job_id_str): AxumPath<String>,
+) -> Response {
+    with_cors(get_job_status_inner(st, job_id_str).await)
+}
+
+async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response {
+    let id_raw = match hex::decode(job_id_str.strip_prefix("0x").unwrap_or(&job_id_str)) {
+        Ok(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrResp {
+                    error: "invalid_job_id",
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let local_stage = st
+        .job_cursors
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&id_raw).map(cursor_stage_label));
+
+    if let Some(sapphire) = st.sapphire.clone() {
+        let res = tokio::task::spawn_blocking(move || sapphire.get_job_status_info(&id_raw)).await;
+        if let Ok(Ok(info)) = res {
+            let status_str = match info.status {
+                XMR_STATUS_NONE => "not_found",
+                XMR_STATUS_PENDING => "pending",
+                XMR_STATUS_COMPLETED => "completed",
+                XMR_STATUS_ABORTED_TO_ORIGIN => "aborted_to_origin",
+                _ => "unknown",
+            };
+            let stage = match info.status {
+                XMR_STATUS_COMPLETED => "completed",
+                XMR_STATUS_ABORTED_TO_ORIGIN => "aborted_to_origin",
+                XMR_STATUS_PENDING => local_stage.unwrap_or("awaiting_deposit"),
+                _ => "not_found",
+            };
+            return Json(XmrJobStatusResp {
+                job_id: format!("0x{}", hex::encode(id_raw)),
+                status: status_str,
+                stage,
+                wal_epoch: info.latest_transcript_epoch,
+            })
+            .into_response();
+        }
+    }
+
+    let in_mem = st
+        .pending_jobs
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(&id_raw));
+    Json(XmrJobStatusResp {
+        job_id: format!("0x{}", hex::encode(id_raw)),
+        status: if in_mem { "pending" } else { "not_found" },
+        stage: local_stage.unwrap_or(if in_mem { "awaiting_deposit" } else { "not_found" }),
+        wal_epoch: 0,
+    })
+    .into_response()
 }
 
 async fn submit_job(
@@ -217,7 +340,6 @@ async fn submit_job_inner(
     headers: HeaderMap,
     req: SubmitXmrJobReq,
 ) -> Response {
-    // Use rightmost X-Forwarded-For hop added by reverse proxy (blocks attacker-spoofed leftmost IP)
     let client_ip = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -303,21 +425,19 @@ async fn submit_job_inner(
             .into_response();
     }
 
-    // HARD AUTHENTICATION GATE (Neon C2 & H4 + Claude M3): decrypt Hybrid PQ ciphertext with
-    // strict `PqEnvelopeContext::Job` domain separation BEFORE accepting or returning ingress addr!
     let mut plaintext =
         match open_hybrid_pq_bytes(&st.pq_keypair, &id_raw, &ct, PqEnvelopeContext::Job) {
-        Ok(p) => p,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrResp {
-                    error: "pq_decrypt_failed",
-                }),
-            )
-                .into_response();
-        }
-    };
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrResp {
+                        error: "pq_decrypt_failed",
+                    }),
+                )
+                    .into_response();
+            }
+        };
     let parsed: Result<XmrJobPayload, _> = serde_json::from_slice(&plaintext);
     plaintext.zeroize();
     let job = match parsed {
@@ -337,6 +457,24 @@ async fn submit_job_inner(
             StatusCode::BAD_REQUEST,
             Json(ErrResp {
                 error: "invalid_job_policy",
+            }),
+        )
+            .into_response();
+    }
+    if job.mode == XmrRouteMode::SolXmrSol && !st.mode_b_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrResp {
+                error: "mode_b_not_yet_enabled",
+            }),
+        )
+            .into_response();
+    }
+    if job.quantum_shielded_railgun && !st.quantum_shield_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrResp {
+                error: "quantum_shield_not_yet_enabled",
             }),
         )
             .into_response();
@@ -376,7 +514,37 @@ async fn submit_job_inner(
             )
                 .into_response();
         }
-        q.insert(id_raw, ct);
+        q.insert(id_raw, ct.clone());
+    }
+
+    let mut sapphire_persisted = false;
+    if let Some(sapphire) = st.sapphire.clone() {
+        let ct_for_chain = ct.clone();
+        let chain_res =
+            tokio::task::spawn_blocking(move || sapphire.submit_job(&id_raw, &ct_for_chain)).await;
+        match chain_res {
+            Ok(Ok(_)) => {
+                sapphire_persisted = true;
+            }
+            _ => {
+                if let Ok(mut q) = st.pending_jobs.lock() {
+                    q.remove(&id_raw);
+                }
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrResp {
+                        error: "sapphire_submit_failed",
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Ok(mut cursors) = st.job_cursors.lock() {
+        cursors
+            .entry(id_raw)
+            .or_insert(JobStepCursor::AwaitingDeposit);
     }
 
     (
@@ -385,6 +553,7 @@ async fn submit_job_inner(
             status: "queued",
             job_id: format!("0x{}", hex::encode(id_raw)),
             job_sol_ingress_addr: sol_addr,
+            sapphire_persisted,
         }),
     )
         .into_response()
@@ -394,6 +563,7 @@ pub fn build_xmr_relay_router(state: XmrRelayState) -> Router {
     Router::new()
         .route("/v1/xmr/health", get(health).options(preflight))
         .route("/v1/xmr/jobs", post(submit_job).options(preflight))
+        .route("/v1/xmr/jobs/:job_id", get(get_job_status).options(preflight))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }

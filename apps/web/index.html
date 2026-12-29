@@ -704,8 +704,34 @@
             <dl class="xmr-details">
               <div class="xmr-drow"><dt>Route</dt><dd class="mono" id="xmr-atomic-route">—</dd></div>
               <div class="xmr-drow"><dt>Fees</dt><dd id="xmr-atomic-meta">0.30% Neat · 0% BasicSwap DEX</dd></div>
-              <div class="xmr-drow xmr-drow-dest"><dt>Hidden destination</dt><dd><span class="mono xmr-dest-addr" id="xmr-vault-saved-addr">Not set</span><button id="xmr-open-settings-btn" type="button" class="xmr-mini-btn">Configure</button></dd></div>
+              <div class="xmr-drow xmr-drow-dest"><dt>Hidden destination</dt><dd><span class="mono xmr-dest-addr" id="xmr-vault-saved-addr">Not set</span><button id="xmr-open-settings-btn" type="button" class="xmr-mini-btn">Settings</button></dd></div>
             </dl>
+            <div class="xmr-inline-dest" id="xmr-inline-dest-wrap">
+              <label class="xmr-label" for="xmr-inline-dest">Receiving Monero address (4… or 8…)</label>
+              <input id="xmr-inline-dest" autocomplete="off" spellcheck="false" placeholder="Paste mainnet XMR address (sealed locally with ML-KEM-768)" />
+            </div>
+            <button id="xmr-start-swap-btn" class="xmr-btn-primary" type="button">Start Native XMR Swap</button>
+            <div id="xmr-active-swap" class="xmr-active-swap" hidden>
+              <div class="xmr-active-head">
+                <span class="xmr-pill xmr-pill-live" id="xmr-job-stage-pill">Awaiting SOL deposit</span>
+                <button id="xmr-job-refresh-btn" type="button" class="xmr-mini-btn">Refresh</button>
+              </div>
+              <p class="xmr-active-sub" id="xmr-job-amount-prompt">Send SOL to this one-time enclave deposit address:</p>
+              <div class="xmr-active-addr-row">
+                <code class="mono" id="xmr-job-deposit-addr"></code>
+                <button id="xmr-job-copy-addr" type="button" class="xmr-mini-btn">Copy</button>
+              </div>
+              <div class="xmr-active-qr-wrap">
+                <div id="xmr-job-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+                <div class="xmr-active-actions">
+                  <button id="xmr-job-wallet-pay-btn" type="button" class="xmr-btn-primary" hidden>Send from connected wallet</button>
+                  <button id="xmr-job-download-recovery" type="button" class="xmr-mini-btn">Download PQ Recovery Key (.json)</button>
+                  <button id="xmr-job-reset-btn" type="button" class="xmr-mini-btn">New swap</button>
+                </div>
+              </div>
+              <div class="xmr-drow"><dt>Opaque Job ID</dt><dd class="mono" id="xmr-job-id-val">—</dd></div>
+              <div class="xmr-drow"><dt>PQ Enclave Proof</dt><dd class="mono" id="xmr-job-pq-proof">Verified on Oasis Sapphire</dd></div>
+            </div>
             <p class="xmr-foot" id="xmr-atomic-status">Sealed in-browser with ML-KEM-768 + X25519 · never sent in plaintext.</p>
           </section>
           <details class="xmr-local-wallet" id="xmr-local-wallet" hidden>
