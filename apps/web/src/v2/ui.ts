@@ -58,6 +58,14 @@ import {
   requestV2TransferKeysFromSolanaWallet,
   type DerivedV2TransferKeys,
 } from "./keys";
+import {
+  computeBestXmrAtomicSwapQuote,
+  fetchBasicSwapOrderbook,
+  fetchXmrBridgePrices,
+  type BasicSwapOrderbookSnapshot,
+  type XmrSwapDirection,
+  type XmrVaultBridgePrices,
+} from "./xmr-vault";
 import { solveHashcashPowAsync } from "./pow";
 import {
   V2_DEPOSIT_QUOTE_VALIDITY_SECS,
@@ -1852,6 +1860,111 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (!termsDialog) return;
     if (!termsDialog.open) termsDialog.showModal();
   }
+
+  // Wire header "XMR Vault" button + live BasicSwap DEX Native XMR Atomic Swap estimator inside #xmr-vault-panel
+  let xmrAtomicDir: XmrSwapDirection = "sol_to_xmr";
+  let cachedXmrOrderbook: BasicSwapOrderbookSnapshot | null = null;
+  let cachedXmrPrices: XmrVaultBridgePrices | null = null;
+  let xmrOrderbookFetchedAt = 0;
+
+  async function refreshXmrAtomicQuote(forceReload = false) {
+    const outEl = $("xmr-atomic-out");
+    const routeEl = $("xmr-atomic-route");
+    const depthEl = $("xmr-atomic-depth");
+    const metaEl = $("xmr-atomic-meta");
+    const amtInput = $("xmr-atomic-amount") as HTMLInputElement | null;
+    if (!outEl || !routeEl || !amtInput) return;
+
+    const amt = Number(amtInput.value.trim());
+    if (!Number.isFinite(amt) || amt <= 0) {
+      outEl.textContent = "Enter a positive amount";
+      routeEl.textContent = "—";
+      return;
+    }
+
+    try {
+      const stale = Date.now() - xmrOrderbookFetchedAt > 30_000;
+      if (forceReload || !cachedXmrOrderbook || !cachedXmrPrices || stale) {
+        outEl.textContent = "Fetching live BasicSwap book…";
+        const [ob, prices] = await Promise.all([
+          fetchBasicSwapOrderbook(),
+          fetchXmrBridgePrices(),
+        ]);
+        cachedXmrOrderbook = ob;
+        cachedXmrPrices = prices;
+        xmrOrderbookFetchedAt = Date.now();
+      }
+
+      const quote = computeBestXmrAtomicSwapQuote({
+        direction: xmrAtomicDir,
+        amount: amt,
+        orderbook: cachedXmrOrderbook,
+        prices: cachedXmrPrices,
+        appFeeBps: cfg.leg1AppFeeBps,
+      });
+
+      if (!quote) {
+        outEl.textContent = "No auto-accept match for this size";
+        routeEl.textContent = "Try $25–$10,000 size";
+        return;
+      }
+
+      const fmtMoney = (v: number) =>
+        v >= 1_000_000
+          ? `$${(v / 1_000_000).toFixed(2)}M`
+          : v >= 1_000
+            ? `$${(v / 1_000).toFixed(1)}k`
+            : `$${v.toFixed(0)}`;
+
+      outEl.textContent =
+        quote.outputSymbol === "XMR"
+          ? `~${quote.outputAmount.toFixed(4)} XMR (≈ $${quote.outputUsd.toFixed(2)})`
+          : `~${quote.outputAmount.toFixed(4)} SOL (≈ $${quote.outputUsd.toFixed(2)})`;
+      routeEl.textContent = quote.routeLabel;
+      if (depthEl) {
+        depthEl.textContent = `${fmtMoney(quote.totalOrderbookDepthUsd)} P2P depth`;
+      }
+      if (metaEl) {
+        metaEl.textContent = `~$${quote.effectiveXmrUsd.toFixed(2)}/XMR · ${quote.offersMatched} maker${quote.offersMatched > 1 ? "s" : ""} · ~${quote.estimatedMinutes}m · 0% DEX fee`;
+      }
+    } catch {
+      outEl.textContent = "Orderbook temporarily unreachable";
+      routeEl.textContent = "Retry shortly";
+    }
+  }
+
+  $("header-xmr-vault-btn")?.addEventListener("click", () => {
+    const dlg = $("wallet-card") as HTMLDialogElement | null;
+    if (dlg && !dlg.open) dlg.showModal();
+    ($("vault-tab-xmr") as HTMLButtonElement | null)?.click();
+    void refreshXmrAtomicQuote(false);
+  });
+  $("vault-tab-xmr")?.addEventListener("click", () => {
+    void refreshXmrAtomicQuote(false);
+  });
+  $("xmr-dir-buy")?.addEventListener("click", () => {
+    xmrAtomicDir = "sol_to_xmr";
+    $("xmr-dir-buy")?.setAttribute("aria-pressed", "true");
+    $("xmr-dir-sell")?.setAttribute("aria-pressed", "false");
+    const lbl = $("xmr-atomic-amt-label");
+    if (lbl) lbl.textContent = "Amount (SOL)";
+    const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
+    if (inp && Number(inp.value) < 1) inp.value = "5";
+    void refreshXmrAtomicQuote(false);
+  });
+  $("xmr-dir-sell")?.addEventListener("click", () => {
+    xmrAtomicDir = "xmr_to_sol";
+    $("xmr-dir-buy")?.setAttribute("aria-pressed", "false");
+    $("xmr-dir-sell")?.setAttribute("aria-pressed", "true");
+    const lbl = $("xmr-atomic-amt-label");
+    if (lbl) lbl.textContent = "Amount (XMR)";
+    const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
+    if (inp && Number(inp.value) >= 2) inp.value = "0.5";
+    void refreshXmrAtomicQuote(false);
+  });
+  $("xmr-atomic-amount")?.addEventListener("input", () => {
+    void refreshXmrAtomicQuote(false);
+  });
 
   $("header-how-btn")?.addEventListener("click", openHowModal);
   $("open-how-btn")?.addEventListener("click", openHowModal);

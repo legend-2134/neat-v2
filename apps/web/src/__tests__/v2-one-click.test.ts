@@ -60,6 +60,11 @@ import {
   bjjMulBase8,
   generateEphemeralV2TransferKeys,
 } from "../v2/keys";
+import {
+  computeBestXmrAtomicSwapQuote,
+  simulateBasicSwapBookFill,
+  type BasicSwapOrderbookSnapshot,
+} from "../v2/xmr-vault";
 import { solveHashcashPowSync, verifyHashcashPow } from "../v2/pow";
 import {
   NEAR_INTENTS_ASSET_IDS,
@@ -1194,6 +1199,92 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(computeEpochAlignedDwellBase("deep", hourStart + 3595)).toBeGreaterThanOrEqual(
       hourStart + 3595 + 28_800,
     );
+  });
+
+  it("Native XMR Vault: simulates multi-offer BasicSwap DEX atomic-swap fills and selects optimal trustless SOL <-> Native XMR route", () => {
+    const orderbook: BasicSwapOrderbookSnapshot = {
+      source: "basicswap-dex",
+      updatedAt: "2026-12-29T00:00:00Z",
+      pairs: {
+        "XMR->LTC": [
+          {
+            offerId: "ltc-1",
+            coinFrom: "XMR",
+            coinTo: "LTC",
+            amountFrom: 10,
+            amountTo: 100, // 10 LTC per XMR ($400/XMR at $40 LTC)
+            minBidFrom: 0.01,
+            rate: 10,
+            amountNegotiable: true,
+            protocol: "xmr_swap_1",
+            networks: ["nostr", "smsg"],
+          },
+        ],
+        "XMR->ETH": [
+          {
+            offerId: "eth-1",
+            coinFrom: "XMR",
+            coinTo: "ETH",
+            amountFrom: 5,
+            amountTo: 1.35, // 0.27 ETH per XMR ($432/XMR at $1600 ETH — worse than LTC!)
+            minBidFrom: 0.01,
+            rate: 0.27,
+            amountNegotiable: true,
+            protocol: "evm_xmr_swap_1",
+            networks: ["nostr", "smsg"],
+          },
+        ],
+        "LTC->XMR": [
+          {
+            offerId: "sell-ltc-1",
+            coinFrom: "LTC",
+            coinTo: "XMR",
+            amountFrom: 50,
+            amountTo: 5.1, // maker pays 50 LTC for 5.1 XMR (rate = 0.102 XMR/LTC)
+            minBidFrom: 0.5,
+            rate: 0.102,
+            amountNegotiable: true,
+            protocol: "xmr_swap_1",
+            networks: ["nostr", "smsg"],
+          },
+        ],
+      },
+    };
+    const prices = { solUsd: 60, ltcUsd: 40, ethUsd: 1600, btcUsd: 65000 };
+
+    // Multi-offer walk check
+    const fill = simulateBasicSwapBookFill(orderbook.pairs["XMR->LTC"], 20);
+    expect(fill).not.toBeNull();
+    expect(fill!.receivedFrom).toBeCloseTo(2.0, 6);
+    expect(fill!.matchedOffers).toBe(1);
+
+    // Buy Native XMR with 10 SOL ($600): picks LTC (better rate than ETH), zero protocol fee
+    const buyQ = computeBestXmrAtomicSwapQuote({
+      direction: "sol_to_xmr",
+      amount: 10,
+      orderbook,
+      prices,
+      appFeeBps: 30,
+    });
+    expect(buyQ).not.toBeNull();
+    expect(buyQ!.bridgeCoin).toBe("LTC");
+    expect(buyQ!.protocol).toBe("xmr_swap_1");
+    expect(buyQ!.atomicSwapProtocolFeeBps).toBe(0);
+    expect(buyQ!.outputAmount).toBeGreaterThan(1.45);
+    expect(buyQ!.outputAmount).toBeLessThan(1.52);
+
+    // Sell 1 Native XMR -> SOL
+    const sellQ = computeBestXmrAtomicSwapQuote({
+      direction: "xmr_to_sol",
+      amount: 1.0,
+      orderbook,
+      prices,
+      appFeeBps: 30,
+    });
+    expect(sellQ).not.toBeNull();
+    expect(sellQ!.bridgeCoin).toBe("LTC");
+    expect(sellQ!.outputSymbol).toBe("SOL");
+    expect(sellQ!.outputAmount).toBeGreaterThan(6.4);
   });
 
   it("detects confirmed SOL and SPL USDC deposits directly via Solana RPC without throwing on errors", async () => {
