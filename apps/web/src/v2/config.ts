@@ -30,7 +30,15 @@ export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
 /** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (16 KiB, up to 100 wallets, `rofl.IsAuthorizedOrigin`). */
 export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x0571Bb4F988412E3d574df5f98E171a155ef84dd";
-export const DEFAULT_LEG1_APP_FEE_BPS = 15;
+export const DEFAULT_LEG1_APP_FEE_BPS = 30;
+/** Public `$Neat` SPL token mint (Tokenkeg, 6 decimals, mint/freeze authority revoked). */
+export const NEAT_TOKEN_MINT = "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";
+export const NEAT_TOKEN_INITIAL_SUPPLY = 1_000_000_000;
+/** Public Solana buy-and-burn collector wallet (`50%` of Leg 1 fees auto-swap & SPL Burn). */
+export const NEAT_BURN_COLLECTOR_SOL = "4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k";
+/** Default NEAR `intents.near` implicit account (`hex(pubkey)` of `NEAT_BURN_COLLECTOR_SOL`) for 50% auto buy-and-burn. */
+export const DEFAULT_NEAT_BURN_FEE_RECIPIENT =
+  "37a13609a4bed355c4375aa8eb4577b2ef6ecb419695c92a0e8f50093b992da9";
 export const V2_RAILGUN_SHIELD_FEE_BPS = 25;
 export const V2_RAILGUN_UNSHIELD_FEE_BPS = 25;
 /** Standardized per-tier pre-shield buffer (1.25% = 125 bps) routed into private 0zk change UTXO. */
@@ -311,7 +319,8 @@ export function getV2Config(): V2RuntimeConfig {
     leg1AppFeeBps,
     feeSolAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_SOL_ADDRESS),
     feeEvmAddress: cleanEnv(import.meta.env.VITE_NEAT_FEE_EVM_ADDRESS),
-    burnFeeRecipient: cleanEnv(import.meta.env.VITE_NEAT_BURN_FEE_RECIPIENT),
+    burnFeeRecipient:
+      cleanEnv(import.meta.env.VITE_NEAT_BURN_FEE_RECIPIENT) || DEFAULT_NEAT_BURN_FEE_RECIPIENT,
   };
 }
 

@@ -18,6 +18,8 @@ import {
   type StdWallet,
 } from "../wallet";
 import {
+  NEAT_TOKEN_INITIAL_SUPPLY,
+  NEAT_TOKEN_MINT,
   V2_PRIVACY_PRESETS,
   V2_REFUND_DELAY_SECS,
   ZERO_MAYAN_REFERRER,
@@ -674,7 +676,14 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       detailEl.append(
         makeInfoRow("Leg 1 Bridge", q.leg1BridgeLabel),
         ...(q.leg1FeeBps > 0
-          ? [makeInfoRow("Neat Interface Fee", `${(q.leg1FeeBps / 100).toFixed(2)}% (Leg 1)`)]
+          ? [
+              makeInfoRow(
+                "Neat Interface Fee",
+                cfg.burnFeeRecipient
+                  ? `${(q.leg1FeeBps / 100).toFixed(2)}% (50% auto $Neat buy & burn)`
+                  : `${(q.leg1FeeBps / 100).toFixed(2)}% (Leg 1)`,
+              ),
+            ]
           : []),
         makeInfoRow("Quote Window", `${Math.round(V2_DEPOSIT_QUOTE_VALIDITY_SECS / 60)} min (one-time address)`),
         makeInfoRow(
@@ -1793,6 +1802,37 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       );
       const xEl = $("verify-x25519-val");
       if (xEl && livePubs[0]) xEl.textContent = fmtShortHex(livePubs[0], 10, 8);
+
+      const burnedEl = $("verify-neat-burned-val");
+      if (burnedEl) {
+        try {
+          const supRes = await fetch("https://api.mainnet-beta.solana.com", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "getTokenSupply",
+              params: [NEAT_TOKEN_MINT],
+            }),
+            cache: "no-store",
+            credentials: "omit",
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (supRes.ok) {
+            const sj = (await supRes.json()) as {
+              result?: { value?: { uiAmount?: number; uiAmountString?: string } };
+            };
+            const cur = Number(sj.result?.value?.uiAmountString ?? sj.result?.value?.uiAmount ?? NaN);
+            if (Number.isFinite(cur) && cur > 0) {
+              const burned = Math.max(0, NEAT_TOKEN_INITIAL_SUPPLY - cur);
+              burnedEl.textContent = `${burned.toLocaleString("en-US", { maximumFractionDigits: 2 })} $Neat`;
+            }
+          }
+        } catch {
+          burnedEl.textContent = "Unavailable";
+        }
+      }
     } finally {
       if (btn) btn.disabled = false;
     }
