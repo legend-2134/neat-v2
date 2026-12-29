@@ -14,3 +14,4 @@ solver.env
 .env.local
 *.orc
 .vercel
+.env.*.local
