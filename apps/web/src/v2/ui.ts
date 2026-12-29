@@ -1769,24 +1769,50 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       let pendingText = "unreachable";
       let pendingOk = false;
       try {
-        const rpcRes = await fetch(cfg.sapphireRpcUrl, {
+        // v2.5.1+ silent zero-leak NeatJobQueue auth-gates pendingCount(bytes32) so queue depth
+        // cannot be scraped by third parties; probe isReadAuthInitialized() (0x5d2202e2) first.
+        const authRes = await fetch(cfg.sapphireRpcUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             jsonrpc: "2.0",
             id: 1,
             method: "eth_call",
-            params: [{ to: cfg.sapphireJobQueueAddress, data: "0xea70b4af" }, "latest"],
+            params: [{ to: cfg.sapphireJobQueueAddress, data: "0x5d2202e2" }, "latest"],
           }),
           cache: "no-store",
           credentials: "omit",
           signal: AbortSignal.timeout(8_000),
         });
-        if (rpcRes.ok) {
-          const j = (await rpcRes.json()) as { result?: string };
-          if (typeof j.result === "string" && j.result.startsWith("0x")) {
-            pendingText = `${BigInt(j.result).toString()} pending`;
-            pendingOk = true;
+        if (authRes.ok) {
+          const j = (await authRes.json()) as { result?: string };
+          if (typeof j.result === "string" && j.result.startsWith("0x") && j.result.length >= 66) {
+            const armed = BigInt(j.result) === 1n;
+            pendingText = armed ? "Zero-Leak (Auth-Gated)" : "Initializing";
+            pendingOk = armed;
+          }
+        }
+        if (!pendingOk) {
+          // Legacy v2.4 fallback: 0-arg pendingCount()
+          const rpcRes = await fetch(cfg.sapphireRpcUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "eth_call",
+              params: [{ to: cfg.sapphireJobQueueAddress, data: "0xea70b4af" }, "latest"],
+            }),
+            cache: "no-store",
+            credentials: "omit",
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (rpcRes.ok) {
+            const j = (await rpcRes.json()) as { result?: string };
+            if (typeof j.result === "string" && j.result.startsWith("0x") && j.result.length >= 66) {
+              pendingText = `${BigInt(j.result).toString()} pending`;
+              pendingOk = true;
+            }
           }
         }
       } catch {

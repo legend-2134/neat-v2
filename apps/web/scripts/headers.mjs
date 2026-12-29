@@ -50,6 +50,9 @@ const defaultZkRail = [
   "https://testnet.sapphire.oasis.io",
   "https://nexus.oasis.io",
   "https://testnet.nexus.oasis.io",
+  // Verified Neat v2.5.1 burned-admin Intel TDX ROFL enclave replicas
+  "https://p8080.m369.opf-mainnet-rofl-55.rofl.app",
+  "https://p8080.m370.opf-mainnet-rofl-55.rofl.app",
 ].join(",");
 const zkRail = list("CSP_ZK_RAIL", defaultZkRail).map(origin);
 const services = list("CSP_SERVICES", "").map(origin);
