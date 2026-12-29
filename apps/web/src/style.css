@@ -2387,3 +2387,21 @@ dialog.v2-modal-wide {
   color: #79ebff;
   text-decoration: underline;
 }
+
+.v2-how-tech {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(12, 18, 30, 0.55);
+  border: 1px solid rgba(157, 197, 248, 0.12);
+}
+
+.v2-how-tech summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #9dc5f8;
+}
+
+.v2-how-tech[open] summary {
+  margin-bottom: 8px;
+}
