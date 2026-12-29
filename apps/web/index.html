@@ -72,7 +72,7 @@
         <button data-panel="journal-card" id="activity" aria-label="Activity">
           <i data-icon="activity"></i><span>Activity</span><b id="count" hidden></b>
         </button>
-        <button data-panel="settings-card" id="settings" aria-label="Settings" hidden>
+        <button data-panel="settings-card" id="settings" aria-label="Settings" title="Settings &amp; Hidden XMR Address">
           <i data-icon="settings"></i>
         </button>
       </nav>
@@ -855,8 +855,9 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
           <span class="pill" id="xmr-atomic-depth">Loading depth…</span>
         </div>
         <div class="choices" role="group" aria-label="Atomic swap direction" id="xmr-atomic-dir">
-          <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → Native XMR</button>
-          <button id="xmr-dir-sell" type="button" aria-pressed="false">Native XMR → SOL</button>
+          <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → XMR</button>
+          <button id="xmr-dir-sell" type="button" aria-pressed="false">XMR → SOL</button>
+          <button id="xmr-dir-route" type="button" aria-pressed="false">SOL → XMR → SOL</button>
         </div>
         <label>
           <span id="xmr-atomic-amt-label">Amount (SOL)</span>
@@ -864,8 +865,13 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
         </label>
         <div class="row"><span>Estimated Output</span><strong class="mono" id="xmr-atomic-out">Fetching live P2P book…</strong></div>
         <div class="row"><span>Optimal Trustless Route</span><span class="mono" id="xmr-atomic-route">—</span></div>
-        <div class="row"><span>Protocol &amp; Fee</span><span id="xmr-atomic-meta">0% BasicSwap DEX fee · Non-custodial</span></div>
-        <p class="fine" id="xmr-atomic-status">Live auto-accepting maker quotes from BasicSwap DEX (LTC/ETH/BTC ⇄ Native XMR). Create or unlock your local WASM XMR Vault below to hold, receive, and spend native XMR.</p>
+        <div class="row"><span>Fees</span><span id="xmr-atomic-meta">0.30% Neat (50% $Neat burn) · 0% BasicSwap DEX</span></div>
+        <div class="row">
+          <span>Hidden Settings XMR Address</span>
+          <span class="mono" id="xmr-vault-saved-addr">Not set</span>
+        </div>
+        <button id="xmr-open-settings-btn" type="button">Configure Hidden XMR Address in Settings</button>
+        <p class="fine" id="xmr-atomic-status">Live auto-accepting maker quotes from BasicSwap DEX (LTC/ETH/BTC ⇄ Native XMR). Your XMR address stays encrypted client-side and is never sent in plaintext to Neat servers.</p>
       </div>
       <label
         >Vault PIN<input
@@ -1085,6 +1091,32 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
       <div class="row">
         <h2 id="settings-card-title">Settings</h2>
         <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-quote-card" id="settings-xmr-hidden-card">
+        <div class="row">
+          <strong>Private Monero (XMR) Destination</strong>
+          <span class="pill" id="s-xmr-hidden-badge">Hidden from Neat</span>
+        </div>
+        <p class="fine">Save a mainnet Monero address (<code>4…</code> primary or <code>8…</code> subaddress) for XMR Bridge payouts &amp; privacy residuals. Stored strictly in your browser (Session RAM by default, or AES-256-GCM encrypted with a 12+ char passphrase — never sent in plaintext to Neat).</p>
+        <label>
+          Monero Address (Mainnet 4… or 8…)
+          <input id="s-xmr-addr-input" type="password" autocomplete="off" spellcheck="false" placeholder="4… or 8… (95 characters)" />
+        </label>
+        <div class="choices" role="group" aria-label="Hidden XMR storage mode">
+          <button id="s-xmr-mode-session" type="button" aria-pressed="true">Session RAM only</button>
+          <button id="s-xmr-mode-encrypted" type="button" aria-pressed="false">Encrypted in browser</button>
+        </div>
+        <label id="s-xmr-pass-wrap" hidden>
+          Encryption Passphrase (12+ chars, no numeric PINs)
+          <input id="s-xmr-passphrase" type="password" autocomplete="new-password" placeholder="At least 12 characters with letters/words" />
+        </label>
+        <div class="row">
+          <button id="s-xmr-save-btn" class="primary" type="button">Save Hidden Address</button>
+          <button id="s-xmr-unlock-btn" type="button" hidden>Unlock Saved</button>
+          <button id="s-xmr-reveal-btn" type="button" hidden>Reveal</button>
+          <button id="s-xmr-clear-btn" type="button" hidden>Clear</button>
+        </div>
+        <p class="fine mono" id="s-xmr-status" role="status">No private XMR address set.</p>
       </div>
       <p>Changes save automatically. Use separate hosts for Solana and Monero.</p>
       <button id="net">THORChain mainnet</button>

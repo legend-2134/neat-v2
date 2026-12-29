@@ -59,9 +59,20 @@ import {
   type DerivedV2TransferKeys,
 } from "./keys";
 import {
+  clearHiddenXmrAddress,
+  decryptHiddenXmrAddressWithPassphrase,
+  encryptHiddenXmrAddressWithPassphrase,
+  getSessionHiddenXmrAddress,
+  loadEncryptedHiddenXmrRecord,
+  saveEncryptedHiddenXmrRecord,
+  setSessionHiddenXmrAddress,
+  validateMainnetMoneroAddress,
+} from "./xmr-settings";
+import {
   computeBestXmrAtomicSwapQuote,
   fetchBasicSwapOrderbook,
   fetchXmrBridgePrices,
+  XMR_MODE_B_MIN_ANONYMITY_SET,
   type BasicSwapOrderbookSnapshot,
   type XmrSwapDirection,
   type XmrVaultBridgePrices,
@@ -1925,7 +1936,12 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
         depthEl.textContent = `${fmtMoney(quote.totalOrderbookDepthUsd)} P2P depth`;
       }
       if (metaEl) {
-        metaEl.textContent = `~$${quote.effectiveXmrUsd.toFixed(2)}/XMR · ${quote.offersMatched} maker${quote.offersMatched > 1 ? "s" : ""} · ~${quote.estimatedMinutes}m · 0% DEX fee`;
+        const neatFeePct = (quote.neatAppFeeBps / 100).toFixed(2);
+        const modeBNote =
+          quote.direction === "sol_xmr_sol"
+            ? ` · k≥${XMR_MODE_B_MIN_ANONYMITY_SET} gate · ~${Math.round(quote.estimatedMinutes / 60)}h dwell`
+            : ` · ~${quote.estimatedMinutes}m`;
+        metaEl.textContent = `${neatFeePct}% Neat (50% $Neat burn) · 0% BasicSwap DEX · ~$${quote.effectiveXmrUsd.toFixed(2)}/XMR${modeBNote}`;
       }
     } catch {
       outEl.textContent = "Orderbook temporarily unreachable";
@@ -1933,38 +1949,167 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
+  // Wire Hidden Settings Monero Address (client-side Session RAM or AES-256-GCM 12+ char passphrase; never sent to Neat)
+  let xmrSettingsStorageMode: "session" | "encrypted" = "session";
+  let xmrSettingsRevealed = false;
+
+  function syncHiddenXmrSettingsUi(statusOverride?: string) {
+    const statusEl = $("s-xmr-status");
+    const vaultSavedEl = $("xmr-vault-saved-addr");
+    const unlockBtn = $("s-xmr-unlock-btn");
+    const revealBtn = $("s-xmr-reveal-btn");
+    const clearBtn = $("s-xmr-clear-btn");
+    const passWrap = $("s-xmr-pass-wrap");
+    const badgeEl = $("s-xmr-hidden-badge");
+
+    const activeAddr = getSessionHiddenXmrAddress();
+    const encRecord = loadEncryptedHiddenXmrRecord();
+
+    if (passWrap) {
+      passWrap.hidden = xmrSettingsStorageMode !== "encrypted" && !(encRecord && !activeAddr);
+    }
+    if (activeAddr) {
+      const v = validateMainnetMoneroAddress(activeAddr);
+      const masked = v.ok ? `${v.masked} [chk ${v.fingerprint}]` : `${activeAddr.slice(0, 4)}…${activeAddr.slice(-4)}`;
+      if (vaultSavedEl) vaultSavedEl.textContent = `${masked} · hidden`;
+      if (badgeEl) badgeEl.textContent = encRecord ? "AES-256-GCM Locked" : "Session RAM";
+      if (statusEl) {
+        statusEl.textContent =
+          statusOverride ??
+          (xmrSettingsRevealed ? activeAddr : `Saved (${encRecord ? "encrypted + unlocked" : "session RAM"}): ${masked}`);
+      }
+      if (unlockBtn) unlockBtn.hidden = true;
+      if (revealBtn) {
+        revealBtn.hidden = false;
+        revealBtn.textContent = xmrSettingsRevealed ? "Hide" : "Reveal";
+      }
+      if (clearBtn) clearBtn.hidden = false;
+    } else if (encRecord) {
+      if (vaultSavedEl) vaultSavedEl.textContent = `Encrypted [chk ${encRecord.fingerprint}] · unlock in Settings`;
+      if (badgeEl) badgeEl.textContent = "Encrypted (Locked)";
+      if (statusEl) {
+        statusEl.textContent =
+          statusOverride ??
+          `Encrypted Monero ${encRecord.kind} saved [chk ${encRecord.fingerprint}]. Enter passphrase to unlock.`;
+      }
+      if (unlockBtn) unlockBtn.hidden = false;
+      if (revealBtn) revealBtn.hidden = true;
+      if (clearBtn) clearBtn.hidden = false;
+    } else {
+      if (vaultSavedEl) vaultSavedEl.textContent = "Not set (using Browser WASM Vault)";
+      if (badgeEl) badgeEl.textContent = "Hidden from Neat";
+      if (statusEl) statusEl.textContent = statusOverride ?? "No private XMR address set.";
+      if (unlockBtn) unlockBtn.hidden = true;
+      if (revealBtn) revealBtn.hidden = true;
+      if (clearBtn) clearBtn.hidden = true;
+    }
+  }
+
+  $("s-xmr-mode-session")?.addEventListener("click", () => {
+    xmrSettingsStorageMode = "session";
+    $("s-xmr-mode-session")?.setAttribute("aria-pressed", "true");
+    $("s-xmr-mode-encrypted")?.setAttribute("aria-pressed", "false");
+    syncHiddenXmrSettingsUi();
+  });
+  $("s-xmr-mode-encrypted")?.addEventListener("click", () => {
+    xmrSettingsStorageMode = "encrypted";
+    $("s-xmr-mode-session")?.setAttribute("aria-pressed", "false");
+    $("s-xmr-mode-encrypted")?.setAttribute("aria-pressed", "true");
+    syncHiddenXmrSettingsUi();
+  });
+  $("s-xmr-save-btn")?.addEventListener("click", async () => {
+    const addrInput = $("s-xmr-addr-input") as HTMLInputElement | null;
+    const passInput = $("s-xmr-passphrase") as HTMLInputElement | null;
+    const rawAddr = addrInput?.value.trim() || "";
+    const checked = validateMainnetMoneroAddress(rawAddr);
+    if (!checked.ok) {
+      syncHiddenXmrSettingsUi(checked.error);
+      return;
+    }
+    try {
+      if (xmrSettingsStorageMode === "encrypted") {
+        const pass = passInput?.value || "";
+        const rec = await encryptHiddenXmrAddressWithPassphrase(checked.address, pass);
+        saveEncryptedHiddenXmrRecord(rec);
+        setSessionHiddenXmrAddress(checked.address);
+        if (passInput) passInput.value = "";
+      } else {
+        clearHiddenXmrAddress();
+        setSessionHiddenXmrAddress(checked.address);
+      }
+      if (addrInput) addrInput.value = "";
+      xmrSettingsRevealed = false;
+      syncHiddenXmrSettingsUi(
+        `Saved ${checked.masked} [chk ${checked.fingerprint}] strictly client-side (never sent to Neat).`,
+      );
+    } catch (e) {
+      syncHiddenXmrSettingsUi(e instanceof Error ? e.message : "Failed to encrypt Monero address.");
+    }
+  });
+  $("s-xmr-unlock-btn")?.addEventListener("click", async () => {
+    const rec = loadEncryptedHiddenXmrRecord();
+    const passInput = $("s-xmr-passphrase") as HTMLInputElement | null;
+    if (!rec || !passInput) return;
+    try {
+      const addr = await decryptHiddenXmrAddressWithPassphrase(rec, passInput.value);
+      setSessionHiddenXmrAddress(addr);
+      passInput.value = "";
+      xmrSettingsRevealed = false;
+      syncHiddenXmrSettingsUi();
+    } catch {
+      syncHiddenXmrSettingsUi("Wrong passphrase — could not decrypt saved Monero address.");
+    }
+  });
+  $("s-xmr-reveal-btn")?.addEventListener("click", () => {
+    xmrSettingsRevealed = !xmrSettingsRevealed;
+    syncHiddenXmrSettingsUi();
+  });
+  $("s-xmr-clear-btn")?.addEventListener("click", () => {
+    clearHiddenXmrAddress();
+    xmrSettingsRevealed = false;
+    syncHiddenXmrSettingsUi("Cleared hidden Monero address from browser memory & storage.");
+  });
+  $("xmr-open-settings-btn")?.addEventListener("click", () => {
+    const walletDlg = $("wallet-card") as HTMLDialogElement | null;
+    walletDlg?.close();
+    const settingsDlg = $("settings-card") as HTMLDialogElement | null;
+    if (settingsDlg && !settingsDlg.open) settingsDlg.showModal();
+    syncHiddenXmrSettingsUi();
+  });
+
+  function setXmrDirUi(dir: XmrSwapDirection) {
+    xmrAtomicDir = dir;
+    $("xmr-dir-buy")?.setAttribute("aria-pressed", String(dir === "sol_to_xmr"));
+    $("xmr-dir-sell")?.setAttribute("aria-pressed", String(dir === "xmr_to_sol"));
+    $("xmr-dir-route")?.setAttribute("aria-pressed", String(dir === "sol_xmr_sol"));
+    const lbl = $("xmr-atomic-amt-label");
+    if (lbl) lbl.textContent = dir === "xmr_to_sol" ? "Amount (XMR)" : "Amount (SOL)";
+    const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
+    if (inp) {
+      if (dir === "xmr_to_sol" && Number(inp.value) >= 2) inp.value = "0.5";
+      if (dir !== "xmr_to_sol" && Number(inp.value) < 1) inp.value = "5";
+    }
+    void refreshXmrAtomicQuote(false);
+  }
+
   $("header-xmr-vault-btn")?.addEventListener("click", () => {
     const dlg = $("wallet-card") as HTMLDialogElement | null;
     if (dlg && !dlg.open) dlg.showModal();
     ($("vault-tab-xmr") as HTMLButtonElement | null)?.click();
+    syncHiddenXmrSettingsUi();
     void refreshXmrAtomicQuote(false);
   });
   $("vault-tab-xmr")?.addEventListener("click", () => {
+    syncHiddenXmrSettingsUi();
     void refreshXmrAtomicQuote(false);
   });
-  $("xmr-dir-buy")?.addEventListener("click", () => {
-    xmrAtomicDir = "sol_to_xmr";
-    $("xmr-dir-buy")?.setAttribute("aria-pressed", "true");
-    $("xmr-dir-sell")?.setAttribute("aria-pressed", "false");
-    const lbl = $("xmr-atomic-amt-label");
-    if (lbl) lbl.textContent = "Amount (SOL)";
-    const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
-    if (inp && Number(inp.value) < 1) inp.value = "5";
-    void refreshXmrAtomicQuote(false);
-  });
-  $("xmr-dir-sell")?.addEventListener("click", () => {
-    xmrAtomicDir = "xmr_to_sol";
-    $("xmr-dir-buy")?.setAttribute("aria-pressed", "false");
-    $("xmr-dir-sell")?.setAttribute("aria-pressed", "true");
-    const lbl = $("xmr-atomic-amt-label");
-    if (lbl) lbl.textContent = "Amount (XMR)";
-    const inp = $("xmr-atomic-amount") as HTMLInputElement | null;
-    if (inp && Number(inp.value) >= 2) inp.value = "0.5";
-    void refreshXmrAtomicQuote(false);
-  });
+  $("xmr-dir-buy")?.addEventListener("click", () => setXmrDirUi("sol_to_xmr"));
+  $("xmr-dir-sell")?.addEventListener("click", () => setXmrDirUi("xmr_to_sol"));
+  $("xmr-dir-route")?.addEventListener("click", () => setXmrDirUi("sol_xmr_sol"));
   $("xmr-atomic-amount")?.addEventListener("input", () => {
     void refreshXmrAtomicQuote(false);
   });
+  syncHiddenXmrSettingsUi();
 
   $("header-how-btn")?.addEventListener("click", openHowModal);
   $("open-how-btn")?.addEventListener("click", openHowModal);

@@ -61,6 +61,16 @@ import {
   generateEphemeralV2TransferKeys,
 } from "../v2/keys";
 import {
+  clearHiddenXmrAddress,
+  decryptHiddenXmrAddressWithPassphrase,
+  decryptHiddenXmrAddressWithWalletSig,
+  encryptHiddenXmrAddressWithPassphrase,
+  encryptHiddenXmrAddressWithWalletSig,
+  getSessionHiddenXmrAddress,
+  setSessionHiddenXmrAddress,
+  validateMainnetMoneroAddress,
+} from "../v2/xmr-settings";
+import {
   computeBestXmrAtomicSwapQuote,
   simulateBasicSwapBookFill,
   type BasicSwapOrderbookSnapshot,
@@ -1284,7 +1294,108 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(sellQ).not.toBeNull();
     expect(sellQ!.bridgeCoin).toBe("LTC");
     expect(sellQ!.outputSymbol).toBe("SOL");
+    expect(sellQ!.neatAppFeeBps).toBe(30);
     expect(sellQ!.outputAmount).toBeGreaterThan(6.4);
+
+    // Mode B: SOL -> Native XMR -> SOL privacy route (prefers disjoint exit bridge when available, 30 bps fee)
+    const modeBBook: BasicSwapOrderbookSnapshot = {
+      ...orderbook,
+      pairs: {
+        ...orderbook.pairs,
+        "ETH->XMR": [
+          {
+            offerId: "sell-eth-1",
+            coinFrom: "ETH",
+            coinTo: "XMR",
+            amountFrom: 2,
+            amountTo: 8.2, // rate = 4.1 XMR/ETH -> 1 XMR = 0.2439 ETH ($390 at $1600)
+            minBidFrom: 0.05,
+            rate: 4.1,
+            amountNegotiable: true,
+            protocol: "evm_xmr_swap_1",
+            networks: ["nostr", "smsg"],
+          },
+        ],
+      },
+    };
+    const routeQ = computeBestXmrAtomicSwapQuote({
+      direction: "sol_xmr_sol",
+      amount: 10,
+      orderbook: modeBBook,
+      prices,
+      appFeeBps: 30,
+    });
+    expect(routeQ).not.toBeNull();
+    expect(routeQ!.bridgeCoin).toBe("LTC");
+    expect(routeQ!.exitBridgeCoin).toBe("ETH"); // disjoint exit asset!
+    expect(routeQ!.neatAppFeeBps).toBe(30);
+    expect(routeQ!.outputSymbol).toBe("SOL");
+    expect(routeQ!.outputAmount).toBeGreaterThan(9.2);
+    expect(routeQ!.routeLabel).toContain("k≥8");
+  });
+
+  it("Hidden Settings XMR Address: validates mainnet 4… & 8… Keccak checksums, blocks 6-digit PINs, and encrypts/decrypts strictly client-side", async () => {
+    const primaryXmr =
+      "446Ses6mbBKPirQuzwkUYzUvqtTN8A8cwgNAr9p6TRUChjMxszaib7ZNfRrJQmjDMzKoNRaAgEAhD8rHsCYpVwM1KhEoMB5";
+    const subaddrXmr =
+      "84ziEsVw9e7UBTZA7fotRK6SgUpmozjAV8G2PzFF7QwsNkVdgymFx6ffvygyAau9D9hYtKSurBMU161MGqFNFBCYMJ82RYB";
+
+    const v1 = validateMainnetMoneroAddress(primaryXmr);
+    expect(v1.ok).toBe(true);
+    if (v1.ok) {
+      expect(v1.kind).toBe("standard");
+      expect(v1.masked).toBe("446S…oMB5");
+      expect(v1.fingerprint).toHaveLength(4);
+    }
+
+    const v2 = validateMainnetMoneroAddress(subaddrXmr);
+    expect(v2.ok).toBe(true);
+    if (v2.ok) {
+      expect(v2.kind).toBe("subaddress");
+      expect(v2.masked).toBe("84zi…2RYB");
+    }
+
+    // Corrupted final character MUST fail Keccak-256 checksum!
+    const bad = validateMainnetMoneroAddress(`${primaryXmr.slice(0, -1)}4`);
+    expect(bad.ok).toBe(false);
+
+    // Session-only RAM storage
+    const sRes = setSessionHiddenXmrAddress(subaddrXmr);
+    expect(sRes.ok).toBe(true);
+    expect(getSessionHiddenXmrAddress()).toBe(subaddrXmr);
+    clearHiddenXmrAddress();
+    expect(getSessionHiddenXmrAddress()).toBeNull();
+
+    // 6-digit numeric PIN MUST be strictly rejected (Claude C6 / Gemini HIGH-2)
+    await expect(
+      encryptHiddenXmrAddressWithPassphrase(primaryXmr, "123456"),
+    ).rejects.toThrow(/12 characters/i);
+    await expect(
+      encryptHiddenXmrAddressWithPassphrase(primaryXmr, "123456789012"),
+    ).rejects.toThrow(/numeric/i);
+
+    // Strong passphrase AES-256-GCM roundtrip & ciphertext opacity
+    const enc = await encryptHiddenXmrAddressWithPassphrase(
+      primaryXmr,
+      "correct-horse-monero-vault",
+    );
+    expect(JSON.stringify(enc)).not.toContain("446Ses6mbBKPir");
+    const dec = await decryptHiddenXmrAddressWithPassphrase(enc, "correct-horse-monero-vault");
+    expect(dec).toBe(primaryXmr);
+    await expect(
+      decryptHiddenXmrAddressWithPassphrase(enc, "wrong-passphrase-123"),
+    ).rejects.toThrow();
+
+    // Deterministic wallet-signature HKDF encryption roundtrip
+    const fakeSig = new Uint8Array(64).fill(0x42);
+    const encW = await encryptHiddenXmrAddressWithWalletSig(
+      subaddrXmr,
+      fakeSig,
+      "https://www.neat.exchange",
+    );
+    expect(await decryptHiddenXmrAddressWithWalletSig(encW, fakeSig, "https://www.neat.exchange")).toBe(
+      subaddrXmr,
+    );
   });
 
   it("detects confirmed SOL and SPL USDC deposits directly via Solana RPC without throwing on errors", async () => {

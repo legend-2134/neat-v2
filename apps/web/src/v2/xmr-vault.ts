@@ -3,7 +3,12 @@
 // Zero wrapped tokens (never wXMR), zero CEX APIs, zero server custody of XMR keys.
 
 export type XmrBridgeCoin = "LTC" | "ETH" | "BTC";
-export type XmrSwapDirection = "sol_to_xmr" | "xmr_to_sol";
+export type XmrSwapDirection = "sol_to_xmr" | "xmr_to_sol" | "sol_xmr_sol";
+
+/** Minimum concurrent anonymity-set gate for Mode B (`SOL -> XMR -> SOL`, Claude C4 / Gemini CRITICAL-3). */
+export const XMR_MODE_B_MIN_ANONYMITY_SET = 8;
+/** Default Neat interface fee (`30 bps` = `0.30%`, split 50/50 treasury + automated `$Neat` SPL burn). */
+export const XMR_DEFAULT_APP_FEE_BPS = 30;
 
 export interface BasicSwapOfferSummary {
   offerId: string;
@@ -35,6 +40,8 @@ export interface XmrVaultBridgePrices {
 export interface XmrAtomicSwapQuote {
   direction: XmrSwapDirection;
   bridgeCoin: XmrBridgeCoin;
+  /** Optional disjoint exit bridge coin for Mode B (`SOL -> XMR -> SOL`). */
+  exitBridgeCoin?: XmrBridgeCoin;
   protocol: "xmr_swap_1" | "evm_xmr_swap_1";
   inputAmount: number;
   inputSymbol: "SOL" | "XMR";
@@ -43,6 +50,10 @@ export interface XmrAtomicSwapQuote {
   inputUsd: number;
   outputUsd: number;
   effectiveXmrUsd: number;
+  /** Intermediate native XMR routed through Monero (for Mode B privacy route). */
+  intermediateXmr?: number;
+  /** Neat protocol fee in bps (`30 bps` = `0.30%`, 50% automated `$Neat` SPL buy & burn). */
+  neatAppFeeBps: number;
   leg1SpreadBps: number;
   atomicSwapProtocolFeeBps: 0;
   offersMatched: number;
@@ -130,9 +141,74 @@ export function computeBestXmrAtomicSwapQuote(params: {
   appFeeBps?: number;
 }): XmrAtomicSwapQuote | null {
   const { direction, amount, orderbook, prices } = params;
-  const appFeeBps = params.appFeeBps ?? 30;
+  const appFeeBps = params.appFeeBps ?? XMR_DEFAULT_APP_FEE_BPS;
   if (!Number.isFinite(amount) || amount <= 0 || prices.solUsd <= 0) {
     return null;
+  }
+
+  // Mode B: Full Monero Privacy Route (`SOL -> Bridge A -> Native XMR [2-3 churn hops + Epoch Dwell] -> Bridge B -> SOL`)
+  // Prefers a disjoint exit bridge asset (`Bridge B !== Bridge A`) when depth allows, charges 30 bps once on entry.
+  if (direction === "sol_xmr_sol") {
+    const entry = computeBestXmrAtomicSwapQuote({
+      direction: "sol_to_xmr",
+      amount,
+      orderbook,
+      prices,
+      appFeeBps,
+    });
+    if (!entry || entry.outputAmount <= 0) return null;
+
+    // Quantize Mode B exit XMR to 0.01 XMR steps (residual kept privately, kills micro-piconero conservation)
+    const quantizedXmr = Math.floor(entry.outputAmount * 100) / 100;
+    const xmrForExit = quantizedXmr >= 0.02 ? quantizedXmr : entry.outputAmount;
+
+    // Prefer disjoint exit bridge asset (`exitCoin !== entry.bridgeCoin`) if available; otherwise best available
+    const allBridges: XmrBridgeCoin[] = ["LTC", "ETH", "BTC"];
+    let bestExit: XmrAtomicSwapQuote | null = null;
+    for (const preferDisjoint of [true, false]) {
+      for (const coin of allBridges) {
+        if (preferDisjoint && coin === entry.bridgeCoin) continue;
+        const subBook: BasicSwapOrderbookSnapshot = {
+          ...orderbook,
+          pairs: { [`${coin}->XMR`]: orderbook.pairs[`${coin}->XMR`] || [] },
+        };
+        const ex = computeBestXmrAtomicSwapQuote({
+          direction: "xmr_to_sol",
+          amount: xmrForExit,
+          orderbook: subBook,
+          prices,
+          appFeeBps: 0, // Neat 30 bps charged ONCE on entry leg
+        });
+        if (ex && (!bestExit || ex.outputAmount > bestExit.outputAmount)) {
+          bestExit = ex;
+        }
+      }
+      if (bestExit) break;
+    }
+    if (!bestExit) return null;
+
+    return {
+      direction: "sol_xmr_sol",
+      bridgeCoin: entry.bridgeCoin,
+      exitBridgeCoin: bestExit.bridgeCoin,
+      protocol: entry.protocol,
+      inputAmount: amount,
+      inputSymbol: "SOL",
+      outputAmount: bestExit.outputAmount,
+      outputSymbol: "SOL",
+      inputUsd: entry.inputUsd,
+      outputUsd: bestExit.outputUsd,
+      effectiveXmrUsd: entry.effectiveXmrUsd,
+      intermediateXmr: xmrForExit,
+      neatAppFeeBps: appFeeBps,
+      leg1SpreadBps: entry.leg1SpreadBps + bestExit.leg1SpreadBps,
+      atomicSwapProtocolFeeBps: 0,
+      offersMatched: entry.offersMatched + bestExit.offersMatched,
+      totalPairDepthUsd: Math.min(entry.totalPairDepthUsd, bestExit.totalPairDepthUsd),
+      totalOrderbookDepthUsd: entry.totalOrderbookDepthUsd,
+      routeLabel: `SOL → ${entry.bridgeCoin} → Native XMR (2–3 churns · k≥${XMR_MODE_B_MIN_ANONYMITY_SET}) → ${bestExit.bridgeCoin} → SOL`,
+      estimatedMinutes: entry.estimatedMinutes + bestExit.estimatedMinutes + 240, // >= 4h anti-EAE dwell
+    };
   }
 
   const bridges: XmrBridgeCoin[] = ["LTC", "ETH", "BTC"];
@@ -176,6 +252,7 @@ export function computeBestXmrAtomicSwapQuote(params: {
         inputUsd,
         outputUsd: bridgeAfterLeg1Usd,
         effectiveXmrUsd,
+        neatAppFeeBps: appFeeBps,
         leg1SpreadBps: bridgeSpreadBps + appFeeBps,
         atomicSwapProtocolFeeBps: 0,
         offersMatched: fill.matchedOffers,
@@ -212,6 +289,7 @@ export function computeBestXmrAtomicSwapQuote(params: {
         inputUsd: bridgeUsd,
         outputUsd: netUsdAfterSolBridge,
         effectiveXmrUsd,
+        neatAppFeeBps: appFeeBps,
         leg1SpreadBps: bridgeSpreadBps + appFeeBps,
         atomicSwapProtocolFeeBps: 0,
         offersMatched: fill.matchedOffers,
