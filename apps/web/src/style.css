@@ -2307,3 +2307,83 @@ dialog {
   outline: 2px solid var(--nt-cyan);
   outline-offset: 2px;
 }
+
+/* How It Works modal */
+dialog.v2-modal-wide {
+  width: min(640px, calc(100vw - 24px));
+}
+
+.v2-how-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v2-how-step {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 12px;
+  align-items: start;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(12, 18, 30, 0.72);
+  border: 1px solid rgba(157, 197, 248, 0.14);
+}
+
+.v2-step-num {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #06131f;
+  background: linear-gradient(135deg, #62e8ff, #38b2ff);
+  box-shadow: 0 0 14px rgba(98, 232, 255, 0.35);
+  margin-top: 1px;
+}
+
+.v2-how-step strong {
+  display: block;
+  font-size: 13.5px;
+  color: #f3f7fd;
+  margin-bottom: 4px;
+}
+
+.v2-how-step .small,
+.v2-how-copy {
+  margin: 0;
+  line-height: 1.5;
+  color: #b7c8de;
+}
+
+.v2-how-compare .ok {
+  color: #5eead4;
+}
+
+.v2-how-actions {
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.v2-how-actions .primary {
+  padding: 9px 16px;
+  font-size: 13px;
+  width: auto;
+}
+
+.v2-how-gh-link {
+  color: #9dc5f8;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.v2-how-gh-link:hover {
+  color: #79ebff;
+  text-decoration: underline;
+}

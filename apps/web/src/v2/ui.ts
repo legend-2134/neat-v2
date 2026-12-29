@@ -1686,7 +1686,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("v2-rec-rederive")?.addEventListener("click", () => void handleSelfSweepRecovery());
   $("v2-rec-open-v1")?.addEventListener("click", () => deps.openV1VaultRecovery());
 
-  // Live Status & Verification + Terms of Use modals (zero innerHTML — pure DOM textContent)
+  // How It Works + Live Status & Verification + Terms of Use modals (zero innerHTML — pure DOM textContent)
+  const howDialog = document.getElementById("how-dialog") as HTMLDialogElement | null;
   const verifyDialog = document.getElementById("verify-dialog") as HTMLDialogElement | null;
   const termsDialog = document.getElementById("terms-dialog") as HTMLDialogElement | null;
 
@@ -1828,6 +1829,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     }
   }
 
+  function openHowModal() {
+    if (!howDialog) return;
+    if (!howDialog.open) howDialog.showModal();
+  }
+
   function openVerifyModal() {
     if (!verifyDialog) return;
     if (!verifyDialog.open) verifyDialog.showModal();
@@ -1839,6 +1845,12 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     if (!termsDialog.open) termsDialog.showModal();
   }
 
+  $("header-how-btn")?.addEventListener("click", openHowModal);
+  $("open-how-btn")?.addEventListener("click", openHowModal);
+  $("how-to-verify-btn")?.addEventListener("click", () => {
+    howDialog?.close();
+    openVerifyModal();
+  });
   $("v2-header-status")?.addEventListener("click", openVerifyModal);
   $("open-verify-btn")?.addEventListener("click", openVerifyModal);
   $("open-terms-btn")?.addEventListener("click", openTermsModal);
@@ -1848,7 +1860,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     void copyTextWithFeedback($<HTMLButtonElement>("verify-copy-cmd"), cmd);
   });
 
-  for (const dlg of [verifyDialog, termsDialog]) {
+  for (const dlg of [howDialog, verifyDialog, termsDialog]) {
     if (!dlg) continue;
     dlg.querySelectorAll("[data-close-v2]").forEach((el) => {
       el.addEventListener("click", () => dlg.close());
@@ -1856,6 +1868,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     dlg.addEventListener("click", (ev) => {
       if (ev.target === dlg) dlg.close();
     });
+  }
+
+  if (window.location.hash === "#how-it-works") {
+    openHowModal();
   }
 
   // Reactive Solana wallet subscription (single source of truth)

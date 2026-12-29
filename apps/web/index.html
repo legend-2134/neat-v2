@@ -51,6 +51,7 @@
         <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
       </div>
       <nav aria-label="Accounts and preferences">
+        <button id="header-how-btn" type="button">How it works</button>
         <button data-panel="wallet-card" id="wallet-open" hidden>
           <i data-icon="vault"></i><span id="private-label">Private Vault</span><span hidden id="vault-label">Create XMR Vault</span>
         </button>
@@ -647,6 +648,8 @@
       <footer>
         <span class="footer-meta"><i data-icon="shield"></i>Zero custody · Dual-Gate Screening · 22 Lean 4 model proofs</span>
         <span class="footer-links">
+          <button id="open-how-btn" class="link" type="button">How it works</button>
+          <span aria-hidden="true">·</span>
           <button id="open-verify-btn" class="link" type="button">Status &amp; Verify</button>
           <span aria-hidden="true">·</span>
           <button id="open-terms-btn" class="link" type="button">Terms of Use</button>
@@ -655,6 +658,78 @@
         </span>
       </footer>
     </main>
+    <dialog id="how-dialog" aria-labelledby="how-dialog-title" class="v2-modal v2-modal-wide">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="how-dialog-title">How Neat Works</h2>
+          <p class="small">Zero-custody Railgun privacy from any Solana wallet — close your tab, admin key burned.</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body">
+        <div class="v2-how-steps">
+          <div class="v2-how-step">
+            <span class="v2-step-num">1</span>
+            <div>
+              <strong>Send SOL or USDC to a One-Time Address (0 TVL)</strong>
+              <p class="small">Enter any amount and 1 to 100 fresh destination Solana wallets. Neat generates a one-time deposit address (valid 60 min) or lets you pay via Wallet Connect. Save your private recovery backup, send your funds, and close your browser — Neat never holds a pooled hot wallet.</p>
+            </div>
+          </div>
+          <div class="v2-how-step">
+            <span class="v2-step-num">2</span>
+            <div>
+              <strong>Deterministic <code>CREATE2</code> Shield into Railgun (<code>0zk</code>)</strong>
+              <p class="small">Your deposit bridges into Native USDC at a fresh deterministic <code>ShieldForwarder</code> contract on <strong>Arbitrum One</strong> (<code>&lt; $500</code>) or <strong>Ethereum Mainnet</strong> (<code>&ge; $500</code>) to blend into each chain's natural crowd. That contract can only shield into Railgun's <code>0zk</code> pool — or refund to your own recovery key after 24 hours.</p>
+            </div>
+          </div>
+          <div class="v2-how-step">
+            <span class="v2-step-num">3</span>
+            <div>
+              <strong>Burned-Admin Intel TDX Enclaves Handle Proving &amp; Dwell</strong>
+              <p class="small">Your browser encrypts routing instructions directly to two active-active <strong>Intel TDX confidential enclaves</strong> on Oasis Sapphire. The app admin key is <strong>permanently burned to <code>0x0000…0000</code></strong> (Round 17234979), so not even Neat can push code changes, inspect RAM, or see where your funds go. Funds dwell in Railgun for 1–2h (Standard) or 8–24h (Deep) while clearing PPOI.</p>
+            </div>
+          </div>
+          <div class="v2-how-step">
+            <span class="v2-step-num">4</span>
+            <div>
+              <strong>Split Submitters &amp; Auto-Staggered Exits Back to Solana</strong>
+              <p class="small">After dwell, a completely separate, unlinked enclave egress key generates Groth16 proofs in TDX RAM and unshields in <strong>2–3 randomized, time-staggered legs</strong> (even on 1 → 1 sends) or across up to 100 destination wallets. Exits route through <code>NeatExitRouter</code> and untagged Mayan SWIFT (<code>referrer = 0x0</code>) straight to your destination Solana wallet(s).</p>
+            </div>
+          </div>
+        </div>
+
+        <section class="v2-verify-section">
+          <strong>Neat vs. Centralized Mixers &amp; Manual ZK</strong>
+          <div class="zk-quote-rows v2-how-compare">
+            <div class="row"><span>Custody</span><strong class="ok">0 TVL · 24h self-sweep escape hatch</strong></div>
+            <div class="row"><span>Server Visibility</span><strong class="ok">Intel TDX encrypted RAM · burned admin key</strong></div>
+            <div class="row"><span>On-Chain Unlinkability</span><strong class="ok">Split ingress/egress EOAs · staggered multi-leg exits</strong></div>
+            <div class="row"><span>Browser Requirements</span><strong class="ok">0 MB .zkey downloads · close Chrome right after sending</strong></div>
+          </div>
+        </section>
+
+        <section class="v2-verify-section">
+          <strong>Dual-Gate Automated Screening (No Frozen Funds)</strong>
+          <p class="small v2-how-copy">
+            Before funds ever enter Railgun, the immutable TDX enclave screens the originating Solana wallet (0-hop + 1-hop) against U.S. OFAC SDN and malicious-address feeds, followed by Railgun's on-chain PPOI check. Flagged transfers are <strong>never frozen or mixed</strong> — they automatically refund straight back to the sender's Solana wallet.
+          </p>
+        </section>
+
+        <section class="v2-verify-section">
+          <strong>Transparent Fees &amp; 50% Auto <code>$Neat</code> Buy-and-Burn</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>Neat Interface Fee (Leg 1)</span><strong class="mono">0.30% (0.15% Treasury · 0.15% Auto SPL Burn)</strong></div>
+            <div class="row"><span>Neat Exit Fee (Leg 2)</span><strong class="mono ok">0.00% (Mayan referrer = 0x0)</strong></div>
+            <div class="row"><span>Third-Party Protocol &amp; Gas</span><span class="mono">Railgun 0.50% · bridge ~0.20–0.30% · keeper tips</span></div>
+          </div>
+        </section>
+
+        <div class="row v2-how-actions">
+          <button id="how-to-verify-btn" class="primary" type="button">Live Status &amp; Verify</button>
+          <a class="v2-how-gh-link" href="https://github.com/legend-2134/neat-v2" target="_blank" rel="noopener noreferrer">View Source &amp; 22 Lean 4 Proofs ↗</a>
+        </div>
+      </div>
+    </dialog>
     <dialog id="verify-dialog" aria-labelledby="verify-dialog-title" class="v2-modal">
       <div class="row v2-modal-head">
         <div>
