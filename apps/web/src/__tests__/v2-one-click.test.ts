@@ -1,6 +1,14 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { Wallet, getBytes, hexlify, toUtf8Bytes, toUtf8String, verifyMessage } from "ethers";
+import {
+  MLKEM768_CIPHERTEXT_BYTES,
+  MLKEM768_PUBLIC_KEY_BYTES,
+  PQ_HYBRID_ENVELOPE_VERSION,
+  generateHybridPqKeypair,
+  openHybridPqBytes,
+  sealHybridPqBytes,
+} from "../v2/pq-seal";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ARB_EXIT_ROUTER,
@@ -1494,5 +1502,55 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
       }) as typeof fetch,
     });
     expect(captured[0]?.appFees).toEqual(single);
+  });
+
+  it("v3.2 Post-Quantum HNDL Defense: hybrid ML-KEM-768 + X25519 + AES-256-GCM seals/opens with constant-size padding and strict tamper rejection", () => {
+    const kp = generateHybridPqKeypair();
+    expect(kp.publicKey.x25519PublicKey.length).toBe(32);
+    expect(kp.publicKey.mlKem768PublicKey.length).toBe(MLKEM768_PUBLIC_KEY_BYTES);
+
+    const jobId = new Uint8Array(32).fill(0x42);
+    const shortMsg = new TextEncoder().encode(
+      JSON.stringify({ dest: "888tNkZrPN6JsEgekjMnABU4TBzc2Dt29EPAvkRxbANsAnjyPbb3iQ1YBRk1UXcdRsiKc9dhwMVgN5S9cQUiyoogDavup3H" }),
+    );
+    const longerMsg = new TextEncoder().encode(
+      JSON.stringify({
+        dest: "888tNkZrPN6JsEgekjMnABU4TBzc2Dt29EPAvkRxbANsAnjyPbb3iQ1YBRk1UXcdRsiKc9dhwMVgN5S9cQUiyoogDavup3H",
+        route: "sol_xmr_sol",
+        wallet_b: "4kYBnc3tHiKQBF41r6zbe9muV6mVm92Q3wqB8RD6HV48",
+        churn_hops: 3,
+      }),
+    );
+
+    // Constant-size 4096-byte body padding hides destination count & metadata length
+    const ct1 = sealHybridPqBytes(kp.publicKey, jobId, shortMsg, 4096);
+    const ct2 = sealHybridPqBytes(kp.publicKey, jobId, longerMsg, 4096);
+    expect(ct1[0]).toBe(PQ_HYBRID_ENVELOPE_VERSION);
+    expect(ct1.length).toBe(ct2.length);
+    expect(ct1.length).toBeLessThanOrEqual(16384);
+    expect(ct1.length).toBe(1 + 32 + MLKEM768_CIPHERTEXT_BYTES + 12 + 4096 + 16);
+
+    const opened1 = openHybridPqBytes(kp.secretKey, kp.publicKey, jobId, ct1);
+    const opened2 = openHybridPqBytes(kp.secretKey, kp.publicKey, jobId, ct2);
+    expect(new TextDecoder().decode(opened1)).toBe(new TextDecoder().decode(shortMsg));
+    expect(new TextDecoder().decode(opened2)).toBe(new TextDecoder().decode(longerMsg));
+
+    // Flipping 1 bit in ML-KEM-768 ciphertext MUST fail decryption
+    const badKem = new Uint8Array(ct1);
+    badKem[40] ^= 0x01;
+    expect(() => openHybridPqBytes(kp.secretKey, kp.publicKey, jobId, badKem)).toThrow();
+
+    // Flipping 1 bit in ephemeral X25519 pubkey MUST fail decryption
+    const badX = new Uint8Array(ct1);
+    badX[5] ^= 0x80;
+    expect(() => openHybridPqBytes(kp.secretKey, kp.publicKey, jobId, badX)).toThrow();
+
+    // Wrong jobId AAD MUST fail decryption
+    const wrongJobId = new Uint8Array(32).fill(0x99);
+    expect(() => openHybridPqBytes(kp.secretKey, kp.publicKey, wrongJobId, ct1)).toThrow();
+
+    // Wrong keypair MUST fail decryption
+    const otherKp = generateHybridPqKeypair();
+    expect(() => openHybridPqBytes(otherKp.secretKey, otherKp.publicKey, jobId, ct1)).toThrow();
   });
 });

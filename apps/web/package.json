@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@mayanfinance/swap-sdk": "^16.2.0",
+    "@noble/post-quantum": "^0.8.1",
     "@railgun-community/shared-models": "^8.2.3",
     "@railgun-community/waku-broadcaster-client-web": "^10.0.1",
     "@railgun-community/wallet": "^11.3.5",

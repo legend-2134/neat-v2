@@ -1,9 +1,10 @@
-# Neat Native Monero (XMR) Vault & Dual-Mode Privacy Rail — Locked Technical Specification (`v3.1 FINAL`)
+# Neat Native Monero (XMR) Vault & Dual-Mode Privacy Rail — Locked Technical Specification (`v3.2 Post-Quantum HNDL-Resistant`)
 
-> **Status:** **LOCKED** — Red-Teamed by Claude Code (`C1–C9`, `H1–H7`, `M1–M4`) + Gemini Neon (`High`) + `v2.5.1` Oasis Sapphire Zero-Leak Audit.
+> **Status:** **LOCKED** — Red-Teamed by Claude Code (`C1–C9`, `H1–H7`, `M1–M4`) + Gemini Neon (`High`) + `v2.5.1` Oasis Sapphire Zero-Leak Audit + **NIST FIPS 203 (`ML-KEM-768 + X25519`) Hybrid Post-Quantum HNDL Defense**.
 > **Hard Constraints:**
 > - Zero wrapped tokens (`wXMR` forbidden) — **100% Native Monero (`XMR`)** via trustless BasicSwap DEX atomic swaps (`xmr_swap_1` / `evm_xmr_swap_1`, `0%` DEX fee).
 > - Zero CEX custody/APIs; zero plaintext XMR/SOL destination visibility to Neat servers.
+> - **Post-Quantum Harvest-Now-Decrypt-Later (HNDL) Resistance:** All Browser → Enclave job payloads AND Sapphire WAL recovery transcripts use **Hybrid Post-Quantum `ML-KEM-768 + X25519 + AES-256-GCM` (Envelope `v2`, `apps/web/src/v2/pq-seal.ts`)** with full-transcript HKDF-SHA256 key binding and constant-size padding (`<= 16 KiB`), plus single-use fresh Monero subaddresses (`8…`) per swap so archived Sapphire blocks can NEVER be retroactively decrypted by a future quantum computer to trace a final destination wallet.
 > - **`0.30%` (`30 bps`)** protocol fee taken **directly off the SOL deposit inside the TDX enclave** (zero Partner JWT dependency): **`0.15%` SOL → Treasury (`2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg`)** + **`0.15%` SOL → Auto Buy-and-Burn Collector (`4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k`)** triggering automated `$Neat` (`62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX`) SPL buybacks & burns in native SOL.
 > - Zero modifications to live Railgun Track B EVM contracts (`contracts/evm/src/*`).
 
