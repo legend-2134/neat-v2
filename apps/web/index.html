@@ -1154,18 +1154,26 @@ oasis rofl build --deployment mainnet-v24 --verify</pre>
         </div>
         <p class="xmr-status mono" id="s-xmr-status" role="status">No private XMR address set.</p>
       </section>
-      <p>Changes save automatically. Use separate hosts for Solana and Monero.</p>
-      <button id="net">THORChain mainnet</button>
-      <label>Solana RPC URL<input id="s-rpc" type="url" spellcheck="false" placeholder="https://" /></label>
-      <label>Monero LWS URL<input id="s-lws" type="url" spellcheck="false" placeholder="https://" /></label>
-      <label>Monero node URL<input id="s-node" type="url" spellcheck="false" placeholder="https://" /></label
-      ><button id="s-node-stagenet">Use Monero Stagenet public node</button>
-      <label
-        >Memoless relay URL<input id="s-relay" type="url" spellcheck="false" placeholder="https://"
-      /></label>
-      <label>OTC board URL<input id="s-otc" type="url" spellcheck="false" placeholder="https://" /></label>
-      <div class="row">Affiliate<span id="s-aff"></span></div>
-      <div id="settings-error" role="alert"></div>
+      <details class="xmr-local-wallet" id="settings-advanced-rpc">
+        <summary>
+          <span class="xmr-lw-title">Advanced · Custom RPC</span>
+          <span class="xmr-pill">Optional</span>
+        </summary>
+        <div class="xmr-lw-body">
+          <p class="xmr-sub">Optional self-hosted endpoint overrides. Leave blank to use Neat defaults.</p>
+          <label>Solana RPC URL<input id="s-rpc" type="url" spellcheck="false" placeholder="https://" /></label>
+          <div hidden>
+            <button id="net">THORChain mainnet</button>
+            <label>Monero LWS URL<input id="s-lws" type="url" spellcheck="false" placeholder="https://" /></label>
+            <label>Monero node URL<input id="s-node" type="url" spellcheck="false" placeholder="https://" /></label>
+            <button id="s-node-stagenet">Use Monero Stagenet public node</button>
+            <label>Memoless relay URL<input id="s-relay" type="url" spellcheck="false" placeholder="https://" /></label>
+            <label>OTC board URL<input id="s-otc" type="url" spellcheck="false" placeholder="https://" /></label>
+            <div class="row">Affiliate<span id="s-aff"></span></div>
+          </div>
+          <div id="settings-error" role="alert"></div>
+        </div>
+      </details>
     </dialog>
     <dialog id="tokens" aria-labelledby="tokens-title" class="">
       <div class="row">
