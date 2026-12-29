@@ -28,8 +28,8 @@ export const RAILGUN_PROXY_V2 = "0xFA7093CDD9EE6932B4eb2c9e1cde7CE00B1FA4b9";
 export const ZERO_MAYAN_REFERRER = "0x0000000000000000000000000000000000000000";
 
 export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
-/** Verified live Oasis Sapphire Mainnet `NeatJobQueue` (16 KiB, up to 100 wallets, `rofl.IsAuthorizedOrigin`). */
-export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0x0571Bb4F988412E3d574df5f98E171a155ef84dd";
+/** Verified live Oasis Sapphire Mainnet silent zero-leak `NeatJobQueue` (`v2.5.1`, 0 events, auth-gated reads). */
+export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3";
 export const DEFAULT_LEG1_APP_FEE_BPS = 30;
 /** Public `$Neat` SPL token mint (Tokenkeg, 6 decimals, mint/freeze authority revoked). */
 export const NEAT_TOKEN_MINT = "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";

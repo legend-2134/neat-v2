@@ -1805,7 +1805,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       for (const rc of replicaChecks) {
         appendVerifyRow(
           rowsEl,
-          `TDX Replica ${rc.idx === 0 ? "0 (m360)" : "2 (m361)"}`,
+          `TDX Replica ${rc.idx === 0 ? "0 (m369)" : "1 (m370)"}`,
           rc.ok ? `ONLINE · ${rc.ms} ms` : "OFFLINE",
           rc.ok ? "ok" : "bad",
         );
