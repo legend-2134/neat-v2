@@ -95,7 +95,13 @@ function deriveHybridPqAeadKey(
  */
 function frameAndPadPlaintext(plaintext: Uint8Array, padToBodyBytes?: number): Uint8Array {
   const minBody = 4 + plaintext.length;
-  const targetBody = padToBodyBytes && padToBodyBytes > minBody ? padToBodyBytes : minBody;
+  let targetBody = minBody;
+  if (padToBodyBytes !== undefined) {
+    if (minBody > padToBodyBytes) {
+      throw new Error(`Plaintext (${minBody}B) exceeds fixed constant pad bucket (${padToBodyBytes}B)`);
+    }
+    targetBody = padToBodyBytes;
+  }
   const buf = new Uint8Array(targetBody);
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   dv.setUint32(0, plaintext.length, false);

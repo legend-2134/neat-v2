@@ -104,11 +104,28 @@ export function simulateBasicSwapBookFill(
 
   for (const o of sorted) {
     if (remainingPay <= 1e-12) break;
-    if (o.rate <= 0 || o.amountFrom <= 0 || o.amountTo <= 0) continue;
+    if (
+      !Number.isFinite(o.rate) ||
+      !Number.isFinite(o.amountFrom) ||
+      !Number.isFinite(o.amountTo) ||
+      !Number.isFinite(o.minBidFrom) ||
+      o.rate <= 0 ||
+      o.amountFrom <= 0 ||
+      o.amountTo <= 0 ||
+      o.minBidFrom < 0 ||
+      o.minBidFrom > o.amountFrom
+    ) {
+      continue;
+    }
+    // Anti-poisoning guard (Neon H8 / Claude M8): recompute rate from amountTo/amountFrom
+    const derivedRate = o.amountTo / o.amountFrom;
+    if (Math.abs(o.rate - derivedRate) / derivedRate > 1e-3) {
+      continue;
+    }
 
-    // Maker sells `amountFrom` and expects `amountTo` (`rate = amountTo / amountFrom`)
+    // Maker sells `amountFrom` and expects `amountTo` (`derivedRate = amountTo / amountFrom`)
     const maxPayThisOffer = o.amountTo;
-    const minPayThisOffer = o.amountNegotiable ? o.minBidFrom * o.rate : o.amountTo;
+    const minPayThisOffer = o.amountNegotiable ? o.minBidFrom * derivedRate : o.amountTo;
     if (remainingPay + 1e-12 < minPayThisOffer) continue;
 
     const payHere = o.amountNegotiable ? Math.min(remainingPay, maxPayThisOffer) : maxPayThisOffer;
@@ -116,7 +133,7 @@ export function simulateBasicSwapBookFill(
       continue;
     }
 
-    const recvHere = payHere / o.rate;
+    const recvHere = payHere / derivedRate;
     totalReceived += recvHere;
     remainingPay -= payHere;
     matched += 1;
@@ -158,9 +175,14 @@ export function computeBestXmrAtomicSwapQuote(params: {
     });
     if (!entry || entry.outputAmount <= 0) return null;
 
-    // Quantize Mode B exit XMR to 0.01 XMR steps (residual kept privately, kills micro-piconero conservation)
-    const quantizedXmr = Math.floor(entry.outputAmount * 100) / 100;
-    const xmrForExit = quantizedXmr >= 0.02 ? quantizedXmr : entry.outputAmount;
+    // Align strictly with enclave `MODE_B_XMR_QUANT_STEP_PICONERO = 0.05 XMR` (Neon H7 / Claude M7):
+    // subtract conservative 3-hop churn network fee (~0.0003 XMR) and quantize to 0.05 XMR steps;
+    // fail closed below 0.05 XMR (NEVER fall back to unquantized!).
+    const churnFeeReserveXmr = 0.0003;
+    const spendableXmr = entry.outputAmount - churnFeeReserveXmr;
+    const steps005 = Math.floor(Math.round(spendableXmr * 1_000_000) / 50_000);
+    if (steps005 < 1) return null;
+    const xmrForExit = (steps005 * 50_000) / 1_000_000;
 
     // Prefer disjoint exit bridge asset (`exitCoin !== entry.bridgeCoin`) if available; otherwise best available
     const allBridges: XmrBridgeCoin[] = ["LTC", "ETH", "BTC"];

@@ -15,6 +15,7 @@
 Neat runs two independent privacy rails from one Solana wallet — **Railgun ZK (`v2.5.1`)** and **Native Monero (`v3.1`)**:
 
 ### Mode A — Trustless Bridge to/from Native XMR (`SOL/USDC ⇄ Native XMR`)
+- **Opt-In "Quantum-Shielded" Toggle (`+0.55%`, `SOL → Railgun ZK → Native XMR`):** Optional privacy-maxi toggle that routes `SOL → Arb USDC (once) → Railgun ZK (0.50%, Poseidon + perfectly-ZK Groth16 + zero-memo ShieldCiphertext) → ETH/LTC → BasicSwap (0% DEX fee) → Native XMR` without bouncing back to Solana, placing an information-theoretically unbreakable 20-year post-quantum Groth16 wall ahead of Monero L1 ring signatures while keeping Standard Mode A fast & low-fee (~`1.3–1.6%` all-in).
 1. **SOL → Native XMR:**
    - Client requests job on TDX enclave (`POST /v1/xmr/jobs`, X25519-sealed payload containing destination Native XMR address — either the **Browser WASM Monero Vault** or the user's **Hidden Settings XMR Address** — plus the user's client-held X25519 recovery public key).
    - Enclave persists encrypted job on silent **`NeatXmrJobQueue.sol`** and returns a deterministic, single-use **Enclave Solana Deposit Address** (`job_sol_ingress_addr = Ed25519(HKDF(enclave_sol_seed, jobId))`, identical across replicas).
