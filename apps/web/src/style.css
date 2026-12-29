@@ -1610,13 +1610,22 @@ html {
   background: #0b1018;
 }
 
+/* Backdrop lives on a viewport-fixed layer: iOS Safari ignores background-attachment: fixed,
+   which made the body gradient stop at 100vh and leave a hard seam while scrolling. */
 body {
+  background: transparent;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background:
     radial-gradient(960px 720px at 10% 0%, rgba(175, 200, 230, 0.28) 0%, rgba(105, 134, 168, 0.11) 36%, transparent 66%),
     radial-gradient(640px 540px at 58% 76%, rgba(91, 228, 255, 0.14) 0%, transparent 62%),
     radial-gradient(760px 620px at 92% 94%, rgba(70, 123, 246, 0.15) 0%, transparent 62%),
     linear-gradient(135deg, #1d2736 0%, #121822 48%, #090d14 100%);
-  background-attachment: fixed;
 }
 
 header {
@@ -3448,5 +3457,336 @@ header h1:focus-visible {
   .nav-switch button,
   #xmr-page #xmr-vault-panel .xmr-box {
     transition: none;
+  }
+}
+
+/* ============================================================================
+   Mobile (<= 680px) native-app polish
+   Header: 3 compact rows (brand + actions · page switcher · trust micro-strip),
+   iOS no-zoom inputs, tighter cards, bottom-sheet dialogs. Desktop untouched.
+   ============================================================================ */
+@media (max-width: 680px) {
+  /* ---- Header ---- */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 6px;
+    padding: max(6px, env(safe-area-inset-top)) 12px 6px;
+  }
+  header nav {
+    display: contents;
+  }
+  header h1 {
+    order: 0;
+    flex: 1 1 auto;
+    margin-right: auto;
+    font-size: 18px;
+    letter-spacing: -0.8px;
+    gap: 7px;
+  }
+  header h1 svg {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+  }
+  header #connect,
+  header #activity,
+  header #settings,
+  header #wallet-open,
+  header #header-xmr-vault-btn {
+    order: 1;
+    flex: none;
+    height: 40px;
+    min-height: 40px;
+    margin: 0;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    transform: none;
+  }
+  header #connect,
+  header #wallet-open,
+  header #header-xmr-vault-btn {
+    padding: 0 14px;
+    font-size: 13px;
+    gap: 6px;
+    border-radius: 999px;
+  }
+  header #connect i,
+  header #wallet-open i {
+    display: none;
+  }
+  header #sol-label {
+    max-width: 128px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  header #activity,
+  header #settings {
+    position: relative;
+    width: 40px;
+    padding: 0;
+    border-radius: 12px;
+  }
+  header #activity > span {
+    display: none;
+  }
+  header #activity #count {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 16px;
+    padding: 0 4px;
+    font-size: 10px;
+    line-height: 16px;
+    text-align: center;
+  }
+  /* Row 2: page switcher */
+  header .nav-switch {
+    order: 2;
+    flex: 1 1 100%;
+    width: 100%;
+    padding: 2px;
+  }
+  header .nav-switch button {
+    flex: 1;
+    min-height: 32px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+  /* Row 3: trust micro-strip (centered, one line) */
+  header #v2-header-status,
+  header #header-ca-copy,
+  header #header-how-btn,
+  header #rails {
+    order: 3;
+    flex: none;
+    height: 22px;
+    min-height: 22px;
+    margin: 0;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 11px;
+    line-height: 20px;
+    font-weight: 600;
+    white-space: nowrap;
+    border-radius: 999px;
+    box-shadow: none;
+    transform: none;
+  }
+  header #v2-header-status,
+  header #rails {
+    margin-left: auto;
+  }
+  header #header-how-btn {
+    margin-right: auto;
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--nt-muted);
+  }
+  header #v2-header-status {
+    font-size: 0;
+  }
+  header #v2-header-status::before {
+    display: inline-block;
+    flex: none;
+    width: 6px;
+    height: 6px;
+  }
+  header #v2-header-status::after {
+    content: "TDX Immutable";
+    font-size: 11px;
+  }
+  header #header-ca-copy .header-ca-tag,
+  header #header-ca-copy .mono {
+    display: none;
+  }
+  header #header-ca-copy .header-ca-action {
+    padding-left: 0;
+    border-left: 0;
+    font-size: 11px;
+  }
+  header #rails {
+    max-width: none;
+    font-size: 10.5px;
+  }
+
+  /* ---- iOS Safari: >= 16px inputs never trigger auto-zoom ---- */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
+  #v2-route-panel #v2-amount,
+  #xmr-vault-panel #xmr-atomic-amount {
+    font-size: 26px !important;
+  }
+
+  /* ---- Private Send card ---- */
+  main {
+    width: 100%;
+    margin-top: 10px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  main > article {
+    padding: 14px;
+    border-radius: 22px;
+  }
+  #v2-route-panel {
+    gap: 10px;
+  }
+  #v2-route-panel .asset,
+  #v2-route-panel .v2-card-amount {
+    padding: 12px;
+  }
+  #v2-route-panel .v2-tier-chips {
+    gap: 4px;
+    padding: 3px;
+  }
+  #v2-route-panel .v2-tier-chips button {
+    min-height: 36px;
+    padding: 0 2px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  #v2-route-panel .v2-cta-stack {
+    gap: 8px;
+  }
+  #v2-route-panel #v2-deposit-btn,
+  #v2-route-panel .v2-wallet-secondary {
+    min-height: 48px;
+    height: auto;
+    font-size: 15px;
+    border-radius: 999px;
+  }
+
+  /* ---- Monero page ---- */
+  #xmr-page {
+    gap: 10px;
+    padding-bottom: 20px;
+  }
+  #xmr-page .xmr-page-head {
+    padding: 0;
+    gap: 3px;
+  }
+  #xmr-page .xmr-page-kicker {
+    font-size: 10px;
+  }
+  #xmr-page #xmr-page-title {
+    font-size: 19px;
+  }
+  #xmr-page .xmr-page-strip {
+    flex-wrap: nowrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  #xmr-page .xmr-page-strip .xmr-pill {
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  #xmr-page #xmr-vault-panel {
+    gap: 12px;
+  }
+  #xmr-page #xmr-atomic-card {
+    padding: 12px;
+    gap: 10px;
+    border-radius: 22px;
+  }
+  #xmr-vault-panel #xmr-atomic-dir.xmr-seg-3 {
+    grid-template-columns: 1fr 1fr 1.45fr;
+  }
+  #xmr-vault-panel #xmr-atomic-dir button {
+    min-height: 36px;
+    padding: 4px 6px;
+    font-size: 12px;
+    letter-spacing: -0.2px;
+    white-space: nowrap;
+  }
+  #xmr-vault-panel .xmr-drow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+    padding: 9px 0;
+  }
+  #xmr-vault-panel .xmr-drow dt {
+    font-size: 11px;
+    letter-spacing: 0.02em;
+  }
+  #xmr-vault-panel .xmr-drow dd {
+    text-align: left;
+    font-size: 12.5px;
+  }
+  #xmr-vault-panel .xmr-drow-dest dd {
+    justify-content: space-between;
+  }
+  #xmr-vault-panel .xmr-mini-btn {
+    min-height: 32px;
+    padding: 4px 14px;
+  }
+
+  /* ---- Dialogs: edge-margin bottom sheets ---- */
+  dialog,
+  dialog.v2-modal,
+  dialog.v2-modal-wide,
+  dialog.drawer {
+    width: min(calc(100vw - 20px), 460px);
+    max-width: calc(100vw - 20px);
+    height: fit-content;
+    max-height: 88dvh;
+    margin: auto auto max(10px, env(safe-area-inset-bottom)) auto;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+    border-radius: 22px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  #settings-xmr-hidden-card .xmr-head {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  #settings-xmr-hidden-card .xmr-title-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #settings-xmr-hidden-card .xmr-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #settings-xmr-hidden-card .xmr-title-wrap {
+    gap: 7px;
+  }
+  #settings-xmr-hidden-card .xmr-title-wrap .xmr-ico {
+    width: 16px;
+    height: 16px;
+  }
+  #settings-xmr-hidden-card #s-xmr-hidden-badge {
+    flex: none;
+    margin: 0;
+    height: 22px;
+    padding: 0 8px;
+    font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    white-space: nowrap;
+  }
+  #settings-advanced-rpc > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  #settings-advanced-rpc > summary .xmr-lw-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  #settings-advanced-rpc > summary .xmr-pill {
+    flex: none;
+    margin-left: auto;
+  }
+  #settings-advanced-rpc > summary::after {
+    margin-left: 4px;
+  }
+}
+@media (max-width: 400px) {
+  #settings-xmr-hidden-card .xmr-title-wrap .xmr-ico {
+    display: none;
   }
 }
