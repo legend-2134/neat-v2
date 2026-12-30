@@ -78,7 +78,7 @@ export const csp = [
   "style-src 'self'",
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self' wss: ${connectOrigins.join(" ")}`.trim(),
+  `connect-src 'self' ${connectOrigins.join(" ")}`.trim(),
   "frame-ancestors 'none'",
   "base-uri 'none'",
   "form-action 'none'",

@@ -1244,6 +1244,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deoxysii"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aaee50170659556fdf8824e5600af44610060bb6f7b9c56504ae37ecfa7a05d"
+dependencies = [
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2738,6 +2749,7 @@ dependencies = [
  "bs58",
  "clap",
  "curve25519-dalek",
+ "deoxysii",
  "ed25519-dalek",
  "hex",
  "hkdf",

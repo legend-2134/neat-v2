@@ -22,7 +22,7 @@ use neat_xmr_rofl::http::{
 };
 use neat_xmr_rofl::pq_crypto::{open_hybrid_pq_bytes, HybridPqKeypair, PqEnvelopeContext};
 use neat_xmr_rofl::sapphire_queue::{
-    XMR_FINALIZE_EPOCH_SECS, XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED, XMR_STATUS_NONE,
+    XMR_FINALIZE_EPOCH_SECS, XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED,
     XMR_UNFUNDED_TTL_SECS,
 };
 use neat_xmr_rofl::sol_splitter::{SOLANA_BASE_TX_FEE_LAMPORTS, SOLANA_RENT_EXEMPT_MIN_LAMPORTS};
@@ -31,20 +31,53 @@ use neat_xmr_rofl::worker::{
     advance_xmr_job_step, CoarseFinalizeBatcher, JobStepCursor, JobStepOutcome,
     SapphireQueueDriver, SolanaExecutionDriver, WorkerExecContext,
 };
+use rand_core::{OsRng, RngCore};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 const KEY_ID_XMR_PQ_SEED: &str = "neat-xmr-pq-v3";
 const KEY_ID_XMR_SOL_SEED: &str = "neat-xmr-sol-v3";
-const KEY_ID_XMR_READ_AUTH: &str = "neat-xmr-read-auth-v3";
+/// Rotated from v3 -> v4 after enabling Oasis Sapphire Deoxys-II confidential `eth_call` (fixes P0-7!).
+const KEY_ID_XMR_READ_AUTH: &str = "neat-xmr-read-auth-v4";
 const KEY_ID_XMR_CURSOR_KEY: &str = "neat-xmr-cursor-v3";
 const KEY_ID_XMR_LEDGER_KEY: &str = "neat-xmr-ledger-v3";
+/// Grace period past 2h unfunded TTL before expiring so late-landing SOL is never stranded (P0-5).
+const UNFUNDED_EXPIRY_GRACE_SECS: u64 = 1_800;
+const MAX_UNFUNDED_EXPIRIES_PER_TICK: usize = 5;
+
+fn load_or_create_replica_id(state_dir: &Path) -> Result<[u8; 32], &'static str> {
+    fs::create_dir_all(state_dir).map_err(|_| "replica_dir_err")?;
+    let path = state_dir.join("replica_id.bin");
+    if path.exists() {
+        let raw = fs::read(&path).map_err(|_| "replica_read_err")?;
+        if raw.len() == 32 && raw.iter().any(|&b| b != 0) {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&raw);
+            return Ok(id);
+        }
+    }
+    let mut id = [0u8; 32];
+    OsRng.fill_bytes(&mut id);
+    if id == [0u8; 32] {
+        id[0] = 1;
+    }
+    let tmp = state_dir.join("replica_id.bin.tmp");
+    {
+        let mut f = File::create(&tmp).map_err(|_| "replica_create_err")?;
+        f.write_all(&id).map_err(|_| "replica_write_err")?;
+        f.sync_all().map_err(|_| "replica_sync_err")?;
+    }
+    fs::rename(&tmp, &path).map_err(|_| "replica_rename_err")?;
+    Ok(id)
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -88,7 +121,7 @@ struct Cli {
     #[arg(
         long,
         env = "MONERO_RPC_URLS",
-        default_value = "https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node2.monerodevs.org:18089,https://node.monerodevs.org:18089,https://node.sethforprivacy.com:443"
+        default_value = "https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node.sethforprivacy.com:443,https://node.monerodevs.org:18089,https://mainnet.xmr.kernal.eu:18089"
     )]
     monero_rpc_urls: String,
 
@@ -231,12 +264,21 @@ async fn main() -> ExitCode {
     let monero_rpcs = split_csv(&cli.monero_rpc_urls);
     let sanctioned_addrs: HashSet<String> = split_csv(&cli.sanctioned_sol_addrs).into_iter().collect();
 
+    let Ok(replica_id) = load_or_create_replica_id(&cli.state_dir) else {
+        eprintln!("neat-xmr-rofl: failed to load/create persistent replica_id");
+        read_auth_token.zeroize();
+        cursor_key.zeroize();
+        ledger_key.zeroize();
+        return ExitCode::FAILURE;
+    };
+
     let sapphire_driver = if !cli.sapphire_job_queue.trim().is_empty() {
         match LiveSapphireQueueDriver::new(
             appd.clone(),
             sapphire_rpcs,
             cli.sapphire_job_queue.trim(),
             read_auth_token,
+            replica_id,
         ) {
             Ok(drv) => Some(Arc::new(drv)),
             Err(e) => {
@@ -321,6 +363,12 @@ async fn main() -> ExitCode {
 
     let job_cursors = Arc::new(Mutex::new(initial_cursors));
     let basicswap_ready = Arc::new(AtomicBool::new(false));
+    let worker_last_heartbeat_unix = Arc::new(AtomicU64::new(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
     let basicswap_diag = Arc::new(Mutex::new("starting".to_string()));
     let last_worker_code = Arc::new(Mutex::new("idle".to_string()));
 
@@ -333,6 +381,7 @@ async fn main() -> ExitCode {
         let ledger_for_bg = bridge_ledger.clone();
         let sapphire_for_bg = sapphire_driver.clone();
         let bs_ready_for_bg = Arc::clone(&basicswap_ready);
+        let hb_for_bg = Arc::clone(&worker_last_heartbeat_unix);
         let bs_diag_for_bg = Arc::clone(&basicswap_diag);
         let worker_code_for_bg = Arc::clone(&last_worker_code);
         let bs_url_for_bg = cli.basicswap_url.clone();
@@ -347,7 +396,7 @@ async fn main() -> ExitCode {
                     MultiGatewayBroadcastRotator::new(vec![
                         "https://xmr-node.cakewallet.com:18081".to_string(),
                         "https://monero.stackwallet.com:18081".to_string(),
-                        "https://node2.monerodevs.org:18089".to_string(),
+                        "https://node.sethforprivacy.com:443".to_string(),
                         "https://node.monerodevs.org:18089".to_string(),
                     ])
                     .expect("static gateway list")
@@ -357,6 +406,13 @@ async fn main() -> ExitCode {
             let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
 
             loop {
+                hb_for_bg.store(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    Ordering::Relaxed,
+                );
                 let probe_bs = LiveBasicSwapDriver::new(
                     bs_url_for_bg.clone(),
                     bs_db_for_bg.clone(),
@@ -383,10 +439,10 @@ async fn main() -> ExitCode {
                     let mut sapphire_mut = (**sapphire_arc).clone();
 
                     match sapphire_arc.fetch_all_pending_headers() {
-                        Ok(headers) => {
+                        Ok(mut headers) => {
                             let active_ids: HashSet<[u8; 32]> =
                                 headers.iter().map(|h| h.job_id).collect();
-                            // Prune ONLY jobs confirmed terminal on Sapphire (prevents swap-and-pop pagination wipe — HIGH-4 / H3!)
+                            // Prune ONLY jobs confirmed COMPLETED or ABORTED_TO_ORIGIN (NEVER wipe on STATUS_NONE — P1-9!)
                             payload_cache.retain(|id, _| active_ids.contains(id));
                             let candidate_prune: Vec<[u8; 32]> = cursors_for_bg
                                 .lock()
@@ -399,15 +455,21 @@ async fn main() -> ExitCode {
                                 .unwrap_or_default();
                             if !candidate_prune.is_empty() {
                                 let mut confirmed_terminal = Vec::new();
+                                let mut pruned_chain = 0usize;
                                 for id in candidate_prune {
                                     if let Ok(info) = sapphire_arc.get_job_status_info(&id) {
                                         if matches!(
                                             info.status,
-                                            XMR_STATUS_NONE
-                                                | XMR_STATUS_COMPLETED
-                                                | XMR_STATUS_ABORTED_TO_ORIGIN
+                                            XMR_STATUS_COMPLETED | XMR_STATUS_ABORTED_TO_ORIGIN
                                         ) {
                                             confirmed_terminal.push(id);
+                                            if info.status == XMR_STATUS_ABORTED_TO_ORIGIN
+                                                && info.latest_transcript_epoch == 0
+                                                && pruned_chain < 2
+                                            {
+                                                let _ = sapphire_arc.prune_completed_transcript(&id, 0);
+                                                pruned_chain += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -425,24 +487,38 @@ async fn main() -> ExitCode {
                                 }
                             }
 
+                            // Prioritize active leased swaps BEFORE unfunded AwaitingDeposit jobs so
+                            // unfunded floods can NEVER starve active lease renewals (fixes P0-9!).
+                            headers.sort_by_key(|h| if h.lease_epoch > 0 { 0u8 } else { 1u8 });
+
                             let min_refund_lamports = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
                                 .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
 
                             let mut tick_codes: Vec<String> = Vec::new();
+                            let mut expired_this_tick: usize = 0;
 
                             for hdr in headers {
+                                let sapphire_now = if hdr.lease_epoch > 0 {
+                                    sapphire_arc.latest_sapphire_timestamp()
+                                } else {
+                                    sapphire_now
+                                };
                                 let mut cur = cursors_for_bg
                                     .lock()
                                     .ok()
                                     .and_then(|m| m.get(&hdr.job_id).cloned())
                                     .unwrap_or(JobStepCursor::AwaitingDeposit);
 
-                                // Expire abandoned unfunded OR unrefundable-dust (< min_refund) jobs after 2h TTL
-                                // (kills CRITICAL-7 / Claude H6 $60 permanent 500-slot queue bricking!)
+                                // Expire abandoned unfunded jobs after 2h TTL + 30m grace (capped at 5/tick — P0-5 & P0-9!)
                                 if hdr.lease_epoch == 0
                                     && matches!(cur, JobStepCursor::AwaitingDeposit)
                                     && hdr.created_at > 0
-                                    && sapphire_now >= hdr.created_at.saturating_add(XMR_UNFUNDED_TTL_SECS)
+                                    && expired_this_tick < MAX_UNFUNDED_EXPIRIES_PER_TICK
+                                    && sapphire_now
+                                        >= hdr
+                                            .created_at
+                                            .saturating_add(XMR_UNFUNDED_TTL_SECS)
+                                            .saturating_add(UNFUNDED_EXPIRY_GRACE_SECS)
                                 {
                                     if let Ok(ik) = sol_seed_for_bg.derive_job_key(&hdr.job_id) {
                                         let mut chk_sol = LiveSolanaExecutionDriver::new(
@@ -451,6 +527,7 @@ async fn main() -> ExitCode {
                                             hdr.job_id,
                                             String::new(),
                                             String::new(),
+                                            0,
                                             sapphire_now,
                                             ledger_for_bg.clone(),
                                             sanctioned_addrs.clone(),
@@ -459,22 +536,33 @@ async fn main() -> ExitCode {
                                             chk_sol.observed_balance(&ik.address_base58()),
                                             Ok(b) if b < min_refund_lamports
                                         ) {
-                                            let _ = sapphire_arc.expire_unfunded_job(&hdr.job_id);
-                                            let _ = ledger_for_bg.remove(&hdr.job_id);
-                                            continue;
+                                            if sapphire_arc.expire_unfunded_job(&hdr.job_id).is_ok() {
+                                                let _ = sapphire_arc.prune_completed_transcript(&hdr.job_id, 0);
+                                                let _ = ledger_for_bg.remove(&hdr.job_id);
+                                                expired_this_tick += 1;
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
 
-                                // Lease management for ALL active AND PendingFinalize cursors (fixes CRITICAL-6 #3 / H2 / M5!):
-                                // 1) Proactively renew unexpired leases within 600s of expiry (including PendingFinalize!)
-                                // 2) If a locally-tracked in-flight job's lease lapsed (>30m downtime), recover via claimLease!
-                                if hdr.lease_epoch > 0 {
+                                // Strict replica-owned lease management (fixes P0-6 standby dead-lease renewal & epoch desync!):
+                                // 1) ONLY renew if WE own the job (`!AwaitingDeposit` AND `cur.lease_epoch() == Some(hdr.lease_epoch)`).
+                                // 2) If our owned job's lease expired (or epoch lagged behind), recover strictly via `claim_lease` after expiry.
+                                if hdr.lease_epoch > 0 && !matches!(cur, JobStepCursor::AwaitingDeposit) {
+                                    let owned_epoch_matches = cur.lease_epoch() == Some(hdr.lease_epoch);
                                     if hdr.lease_expires_at > sapphire_now {
-                                        if sapphire_now.saturating_add(600) >= hdr.lease_expires_at {
+                                        if owned_epoch_matches
+                                            && sapphire_now.saturating_add(600) >= hdr.lease_expires_at
+                                        {
                                             let _ = sapphire_mut.renew_lease(&hdr.job_id, hdr.lease_epoch, 1800);
                                         }
-                                    } else if !matches!(cur, JobStepCursor::AwaitingDeposit) {
+                                        // If another epoch owns an unexpired lease, do NOT mutate external state
+                                        if !owned_epoch_matches {
+                                            tick_codes.push("lease_epoch_wait".to_string());
+                                            continue;
+                                        }
+                                    } else {
                                         if let Ok(new_epoch) =
                                             sapphire_mut.claim_lease(&hdr.job_id, hdr.lease_epoch, 1800)
                                         {
@@ -499,6 +587,8 @@ async fn main() -> ExitCode {
                                                     completed_epoch,
                                                 );
                                             }
+                                        } else {
+                                            continue;
                                         }
                                     }
                                 }
@@ -522,8 +612,8 @@ async fn main() -> ExitCode {
                                     }
                                 };
 
-                                // Extract user's hidden destination XMR addr in RAM for Mode A direct redeem
-                                let dest_xmr_addr = open_hybrid_pq_bytes(
+                                // Extract user's hidden destination XMR addr & min_xmr_out in RAM
+                                let (dest_xmr_addr, min_xmr_out) = open_hybrid_pq_bytes(
                                     &pq_for_bg,
                                     &hdr.job_id,
                                     &payload,
@@ -531,7 +621,7 @@ async fn main() -> ExitCode {
                                 )
                                 .ok()
                                 .and_then(|pt| serde_json::from_slice::<XmrJobPayload>(&pt).ok())
-                                .and_then(|j| j.dest_xmr_address.clone())
+                                .map(|j| (j.dest_xmr_address.clone().unwrap_or_default(), j.min_xmr_out_piconero))
                                 .unwrap_or_default();
 
                                 let refund_addr = sol_seed_for_bg
@@ -545,6 +635,7 @@ async fn main() -> ExitCode {
                                     hdr.job_id,
                                     refund_addr,
                                     dest_xmr_addr,
+                                    min_xmr_out,
                                     sapphire_now,
                                     ledger_for_bg.clone(),
                                     sanctioned_addrs.clone(),
@@ -654,10 +745,12 @@ async fn main() -> ExitCode {
         // Generous post-PoW aggregate bucket so single-IP Oasis TLS proxy never DoS's valid users (HIGH-2)
         rate_limiter: Arc::new(Mutex::new(HashedIpRateLimiter::new(60, 1))),
         inflight_submits: Arc::new(Mutex::new(HashMap::new())),
+        seen_job_ids: Arc::new(Mutex::new(HashMap::new())),
         job_cursors,
         sapphire: sapphire_driver,
         status_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
         basicswap_ready,
+        worker_last_heartbeat_unix,
         basicswap_diag,
         last_worker_code,
         require_basicswap_ready: !cli.local_dev_mock,

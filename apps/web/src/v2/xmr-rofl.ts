@@ -284,6 +284,7 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
   }
 
   // Verify commitment directly against Oasis Sapphire NeatXmrJobQueue.pqPubkeyCommitment()
+  // across >= 2 independent Sapphire RPCs in parallel (closes P1-6 single-RPC MITM!).
   let onChainCommitmentVerified = false;
   if (!params.sapphireXmrJobQueue || !/^0x[0-9a-fA-F]{40}$/.test(params.sapphireXmrJobQueue)) {
     throw new Error("Missing pinned Oasis Sapphire NeatXmrJobQueue contract address");
@@ -292,43 +293,46 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
     const rpcUrls = Array.from(
       new Set([params.sapphireRpcUrl, "https://sapphire.oasis.io", "https://1rpc.io/oasis/sapphire"].filter(Boolean)),
     );
-    let verifiedCount = 0;
-    for (const rpcUrl of rpcUrls) {
-      try {
-        const rpcRes = await fetcher(rpcUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "eth_call",
-            params: [
-              { to: params.sapphireXmrJobQueue, data: SEL_PQ_PUBKEY_COMMITMENT },
-              "latest",
-            ],
-          }),
-          cache: "no-store",
-          credentials: "omit",
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!rpcRes.ok) continue;
-        const rpcJson = (await rpcRes.json()) as { result?: string };
-        const onChain = (rpcJson.result || "").toLowerCase();
-        if (!/^0x[0-9a-f]{64}$/.test(onChain) || onChain === `0x${"0".repeat(64)}`) {
-          throw new Error("Sapphire NeatXmrJobQueue PQ commitment is not yet initialized");
+    const requiredQuorum = Math.min(2, rpcUrls.length);
+    const results = await Promise.all(
+      rpcUrls.map(async (rpcUrl): Promise<"match" | "skip"> => {
+        try {
+          const rpcRes = await fetcher(rpcUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "eth_call",
+              params: [
+                { to: params.sapphireXmrJobQueue, data: SEL_PQ_PUBKEY_COMMITMENT },
+                "latest",
+              ],
+            }),
+            cache: "no-store",
+            credentials: "omit",
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!rpcRes.ok) return "skip";
+          const rpcJson = (await rpcRes.json()) as { result?: string };
+          const onChain = (rpcJson.result || "").toLowerCase();
+          if (!/^0x[0-9a-f]{64}$/.test(onChain) || onChain === `0x${"0".repeat(64)}`) {
+            throw new Error("Sapphire NeatXmrJobQueue PQ commitment is not yet initialized");
+          }
+          if (onChain !== derivedCommitment) {
+            throw new Error("SECURITY ALERT: Enclave PQ public key does not match Oasis Sapphire on-chain commitment!");
+          }
+          return "match";
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("SECURITY ALERT")) throw err;
+          if (err instanceof Error && err.message.includes("not yet initialized")) throw err;
+          return "skip";
         }
-        if (onChain !== derivedCommitment) {
-          throw new Error("SECURITY ALERT: Enclave PQ public key does not match Oasis Sapphire on-chain commitment!");
-        }
-        verifiedCount += 1;
-        if (verifiedCount >= 2) break;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith("SECURITY ALERT")) throw err;
-        if (err instanceof Error && err.message.includes("not yet initialized")) throw err;
-      }
-    }
-    if (verifiedCount < 1) {
-      throw new Error("Unable to verify PQ enclave key against Oasis Sapphire");
+      }),
+    );
+    const verifiedCount = results.filter((r) => r === "match").length;
+    if (verifiedCount < requiredQuorum) {
+      throw new Error("Unable to reach Oasis Sapphire RPC quorum for PQ enclave key verification");
     }
     onChainCommitmentVerified = true;
   }
@@ -363,6 +367,10 @@ export async function submitSealedXmrSwapJob(params: {
   destXmrAddress: string;
   destSolanaWallet?: string;
   quantumShielded?: boolean;
+  /** Optional user-bound minimum net Monero output in piconero (fixes P1-4!). */
+  minXmrOutPiconero?: bigint;
+  /** Optional user-bound quote expiry unix timestamp (fixes P1-4!). */
+  quoteExpiresUnix?: number;
   fetchImpl?: typeof fetch;
 }): Promise<SubmittedXmrSwapJob> {
   const fetcher = params.fetchImpl ?? fetch;
@@ -396,6 +404,8 @@ export async function submitSealedXmrSwapJob(params: {
     user_recovery_mlkem768_pub_hex: bytesToHex(recoveryKp.publicKey.mlKem768PublicKey),
     preferred_bridge_coin: params.preferredBridgeCoin,
     target_dwell_unix: Math.floor(Date.now() / 1000),
+    min_xmr_out_piconero: params.minXmrOutPiconero ? Number(params.minXmrOutPiconero) : 0,
+    quote_expires_unix: params.quoteExpiresUnix ?? 0,
   };
 
   const enclavePub: HybridPqPublicKey = {
@@ -629,6 +639,19 @@ export async function fetchAndOpenXmrWalRecovery(params: {
     throw new Error("SECURITY ALERT: Decrypted Sapphire WAL transcript hash mismatch!");
   }
   const transcript = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;
+  // Semantic schema validation (closes Codex P3 / P0-1!)
+  if (
+    !transcript ||
+    typeof transcript !== "object" ||
+    typeof transcript.job_id !== "string" ||
+    transcript.job_id.toLowerCase() !== params.recovery.jobId.toLowerCase() ||
+    typeof transcript.lock_a_txid_hex !== "string" ||
+    transcript.lock_a_txid_hex.length < 64 ||
+    typeof transcript.cosigned_lock_a_refund_tx_hex !== "string" ||
+    transcript.cosigned_lock_a_refund_tx_hex.length < 120
+  ) {
+    throw new Error("Decrypted Sapphire WAL transcript is missing required recovery fields");
+  }
   return { status, resolvedEpoch, transcript };
 }
 

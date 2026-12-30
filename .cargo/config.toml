@@ -1,3 +1,7 @@
 # Resolve dependencies compatible with the workspace rust-version (host rustc 1.96).
 [resolver]
 incompatible-rust-versions = "fallback"
+
+# Enable hardware AES-NI + SSSE3 on x86_64 Linux (required by Oasis `deoxysii` MRAE confidential eth_call; always present on Intel TDX)
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+aes,+ssse3"]

@@ -116,8 +116,8 @@ export function validateMainnetMoneroAddress(raw: string): XmrAddressValidationR
     if (spendPt.equals(ed25519.Point.ZERO) || viewPt.equals(ed25519.Point.ZERO)) {
       return { ok: false, error: "Monero address contains an invalid identity curve point." };
     }
-    if (spendPt.isSmallOrder() || viewPt.isSmallOrder()) {
-      return { ok: false, error: "Monero address contains a weak low-order torsion point." };
+    if (spendPt.isSmallOrder() || viewPt.isSmallOrder() || !spendPt.isTorsionFree() || !viewPt.isTorsionFree()) {
+      return { ok: false, error: "Monero address contains a weak low-order or non-prime torsion point." };
     }
   } catch {
     return { ok: false, error: "Monero address contains an off-curve Ed25519 public key." };
@@ -298,13 +298,20 @@ export async function encryptHiddenXmrAddressWithWalletSig(
   address: string,
   walletSignature: Uint8Array,
   origin: string,
+  providedSaltB64?: string,
 ): Promise<EncryptedHiddenXmrRecord> {
   const check = validateMainnetMoneroAddress(address);
   if (!check.ok) throw new Error(check.error);
 
   const salt = new Uint8Array(16);
+  if (providedSaltB64) {
+    const decodedSalt = b64ToBytes(providedSaltB64);
+    if (decodedSalt.length !== 16) throw new Error("Invalid KDF salt length (expected 16 bytes).");
+    salt.set(decodedSalt);
+  } else {
+    crypto.getRandomValues(salt);
+  }
   const iv = new Uint8Array(12);
-  crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
 
   const key = await deriveAesKeyFromWalletSig(walletSignature, salt, origin);

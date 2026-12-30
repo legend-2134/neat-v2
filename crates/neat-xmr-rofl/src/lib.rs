@@ -5,6 +5,7 @@ pub mod churn_policy;
 pub mod drivers;
 pub mod http;
 pub mod pq_crypto;
+pub mod sapphire_crypto;
 pub mod sapphire_queue;
 pub mod sol_splitter;
 pub mod wal;
@@ -237,6 +238,8 @@ mod tests {
             user_recovery_mlkem768_pub_hex: format!("0x{}", hex::encode(&user_kp.public_key.ml_kem768_public_key)),
             preferred_bridge_coin: "LTC".to_string(),
             target_dwell_unix: 1_800_003_600,
+            min_xmr_out_piconero: 0,
+            quote_expires_unix: 0,
         };
         let parsed_pk = validate_xmr_job_payload(&job_id, &job).unwrap();
         assert_eq!(parsed_pk, user_kp.public_key);
@@ -267,18 +270,32 @@ mod tests {
             lock_a_refund_value_atomic: 95_000_000,
             counterparty_chain_a_pub_hex: "02".to_string() + &"77".repeat(32),
             shared_xmr_view_privkey_hex: "44".repeat(32),
+            lock_spend_adaptor_sig_hex: "bc".repeat(196),
+            lock_a_timelock_2_secs: 4 * 3_600,
+            b_lock_tx_id_hex: "bb".repeat(32),
+            xmr_restore_height: 3_838_980,
+            lock_a_value_atomic: 95_000_000,
+            expected_xmr_piconero: 50_000_000_000,
+            taker_xmr_spend_privkey_le_hex: "22".repeat(32),
+            shared_xmr_view_privkey_le_hex: "44".repeat(32),
+            scalar_format: "ed25519_monero_le_v1".to_string(),
         };
         assert_eq!(
             build_verified_pre_lock_wal_checkpoint(&job_id, 1, "LTC", &parsed_pk, &wal).unwrap_err(),
-            "wal_timelock_below_24h"
+            "wal_timelock_below_4h"
         );
         wal.lock_a_timelock_secs = 80 * 3_600;
         assert_eq!(
             build_verified_pre_lock_wal_checkpoint(&job_id, 1, "LTC", &parsed_pk, &wal).unwrap_err(),
             "wal_timelock_exceeds_72h"
         );
-
         wal.lock_a_timelock_secs = 86_400;
+        wal.lock_a_timelock_2_secs = 13 * 3_600;
+        assert_eq!(
+            build_verified_pre_lock_wal_checkpoint(&job_id, 1, "LTC", &parsed_pk, &wal).unwrap_err(),
+            "wal_timelock_2_exceeds_12h"
+        );
+        wal.lock_a_timelock_2_secs = 4 * 3_600;
         let (state_hash, pq_ct) =
             build_verified_pre_lock_wal_checkpoint(&job_id, 1, "LTC", &parsed_pk, &wal).unwrap();
         let opened = open_hybrid_pq_bytes(&user_kp, &job_id, &pq_ct, PqEnvelopeContext::Wal).unwrap();
@@ -314,11 +331,12 @@ mod tests {
         assert!(!check_mode_b_anonymity_gate(7));
         assert!(check_mode_b_anonymity_gate(8));
 
+        let replica_id = [0x99u8; 32];
         assert_eq!(encode_set_enclave_config(&[1u8; 32], &[2u8; 32]).len(), 68);
-        assert_eq!(encode_claim_lease(&job_id, 0, 600).len(), 100);
+        assert_eq!(encode_claim_lease(&job_id, 0, 600, &replica_id).len(), 132);
         assert_eq!(encode_get_pending_jobs(&[2u8; 32], 0, 50).len(), 100);
         assert!(encode_submit_job(&job_id, &pq_ct).len() > pq_ct.len());
-        assert!(encode_checkpoint_transcript(&job_id, 1, &state_hash, &pq_ct).len() > pq_ct.len());
+        assert!(encode_checkpoint_transcript(&job_id, 1, &state_hash, &pq_ct, &replica_id).len() > pq_ct.len());
         assert_eq!(encode_batch_finalize(&[(job_id, 1, 2)]).len(), 4 + 96 + 64 * 3);
     }
 
@@ -544,6 +562,15 @@ mod tests {
                         lock_a_refund_value_atomic: 0,
                         counterparty_chain_a_pub_hex: String::new(),
                         shared_xmr_view_privkey_hex: "44".repeat(32),
+                        lock_spend_adaptor_sig_hex: String::new(),
+                        lock_a_timelock_2_secs: 0,
+                        b_lock_tx_id_hex: String::new(),
+                        xmr_restore_height: 0,
+                        lock_a_value_atomic: 0,
+                        expected_xmr_piconero: 50_000_000_000,
+                        taker_xmr_spend_privkey_le_hex: String::new(),
+                        shared_xmr_view_privkey_le_hex: String::new(),
+                        scalar_format: String::new(),
                     },
                     script,
                     50_000_000_000,
@@ -618,6 +645,15 @@ mod tests {
                     lock_a_refund_value_atomic: 0,
                     counterparty_chain_a_pub_hex: String::new(),
                     shared_xmr_view_privkey_hex: "44".repeat(32),
+                    lock_spend_adaptor_sig_hex: String::new(),
+                    lock_a_timelock_2_secs: 0,
+                    b_lock_tx_id_hex: String::new(),
+                    xmr_restore_height: 0,
+                    lock_a_value_atomic: 0,
+                    expected_xmr_piconero: 0,
+                    taker_xmr_spend_privkey_le_hex: String::new(),
+                    shared_xmr_view_privkey_le_hex: String::new(),
+                    scalar_format: String::new(),
                 };
                 let res_out = TrackedMoneroOutput {
                     global_rct_idx: 9999,
@@ -655,6 +691,8 @@ mod tests {
             user_recovery_mlkem768_pub_hex: format!("0x{}", hex::encode(&user_kp.public_key.ml_kem768_public_key)),
             preferred_bridge_coin: "LTC".into(),
             target_dwell_unix: 1, // Ignored by enclave CSPRNG dwell (Claude C4)!
+            min_xmr_out_piconero: 0,
+            quote_expires_unix: 0,
         };
         let sealed = seal_hybrid_pq_bytes(
             &enc_kp.public_key,
@@ -922,15 +960,53 @@ mod tests {
             maker_addr_from: "maker1".to_string(),
             failed_makers: Vec::new(),
             bid_attempts: 1,
+            origin_solana_addr: "HxfYsyhicKD2tsRa9CwjiXz5MqjNfGLNNSg1fez7LnDG".to_string(),
+            split_tx_sig: "5sig".to_string(),
+            refund_tx_sig: String::new(),
+            credited_bridge_atomic: 100_000_000,
+            bid_pending_offer_id: String::new(),
+            needs_reverse_refund: false,
+            split_broadcast_unix: 1_800_000_000,
+            min_xmr_out_piconero: 0,
         };
         ledger.upsert([0x44u8; 32], rec.clone()).unwrap();
         assert!(ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));
         assert!(!ledger.has_unlocked_bid_on_coin("LTC", &[0x44u8; 32]));
+        assert_eq!(ledger.total_reserved_for_other_jobs("LTC", &[0x99u8; 32]), 100_000_000);
+        // Terminal `needs_reverse_refund` releases global coin lock (fixes P0-3!)
+        let mut term = rec.clone();
+        term.needs_reverse_refund = true;
+        ledger.upsert([0x44u8; 32], term).unwrap();
+        assert!(!ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));
+        ledger.upsert([0x44u8; 32], rec.clone()).unwrap();
         ledger.mark_lock_a_confirmed(&[0x44u8; 32]).unwrap();
         assert!(!ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));
+        assert_eq!(ledger.total_reserved_for_other_jobs("LTC", &[0x99u8; 32]), 0);
         let ledger2 = SealedBridgeLedger::open(&dir, [0x55u8; 32]).unwrap();
         assert!(ledger2.get(&[0x44u8; 32]).unwrap().lock_a_confirmed);
         assert!(SealedBridgeLedger::open(&dir, [0x66u8; 32]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+
+        // CoarseFinalizeBatcher head-of-line fix + in-place epoch update (fixes P0-6 & P1-3!)
+        let mut batcher = CoarseFinalizeBatcher::default();
+        batcher.push_with_epoch([0xAAu8; 32], 1, XMR_STATUS_COMPLETED, 100); // newer epoch FIRST
+        batcher.push_with_epoch([0xBBu8; 32], 1, XMR_STATUS_COMPLETED, 99);  // older epoch SECOND
+        batcher.push_with_epoch([0xBBu8; 32], 2, XMR_STATUS_COMPLETED, 99);  // in-place epoch bump to 2!
+        struct RecSap(Vec<([u8; 32], u64, u8)>);
+        impl SapphireQueueDriver for RecSap {
+            fn claim_lease(&mut self, _: &[u8; 32], e: u64, _: u64) -> Result<u64, &'static str> { Ok(e + 1) }
+            fn renew_lease(&mut self, _: &[u8; 32], _: u64, _: u64) -> Result<(), &'static str> { Ok(()) }
+            fn checkpoint_transcript(&mut self, _: &[u8; 32], _: u64, _: &[u8; 32], _: &[u8]) -> Result<(), &'static str> { Ok(()) }
+            fn batch_finalize(&mut self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str> {
+                self.0.extend_from_slice(items);
+                Ok(())
+            }
+            fn get_job_status(&mut self, _: &[u8; 32]) -> Result<u8, &'static str> { Ok(1) }
+        }
+        let mut rs = RecSap(Vec::new());
+        // At epoch 100 (90_000s), 0xBB (epoch 99) MUST flush even though 0xAA (epoch 100) is ahead of it!
+        assert_eq!(batcher.maybe_flush(&mut rs, 100 * 900).unwrap(), 1);
+        assert_eq!(rs.0, vec![([0xBBu8; 32], 2, XMR_STATUS_COMPLETED)]);
+        assert_eq!(batcher.pending_len(), 1);
     }
 }

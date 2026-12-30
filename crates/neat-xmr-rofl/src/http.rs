@@ -35,17 +35,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const XMR_POW_HEADER_NAME: &str = "x-neat-pow";
 pub const XMR_POW_DOMAIN_PREFIX: &[u8] = b"neat-xmr-rofl-pow-v3:";
-pub const DEFAULT_XMR_POW_BITS: u32 = 20;
+pub const DEFAULT_XMR_POW_BITS: u32 = 22;
 pub const MIN_PROD_XMR_POW_BITS: u32 = 16;
 pub const MAX_PENDING_QUEUE_CAPACITY: u64 = 500;
+/// Tight envelope size cap for 4096B fixed-pad job payloads (closes 16 KiB spam bloat — P0-9).
+pub const MAX_JOB_ENVELOPE_BYTES: usize = 5_350;
+/// Maximum allowed supervisor heartbeat staleness before failing readiness (closes P1-11).
+pub const WORKER_HEARTBEAT_STALE_SECS: u64 = 120;
+const SEEN_JOB_ID_TTL_SECS: u64 = 900;
+const SEEN_JOB_ID_MAX_ENTRIES: usize = 4_096;
 
 /// ZeroizeOnDrop wrapper for the enclave's Solana ingress KMS seed (never `Clone` raw seed bytes).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -155,17 +161,54 @@ pub struct XmrRelayState {
     pub enclave_sol_seed: Arc<EnclaveSolSeed>,
     pub pow_difficulty_bits: u32,
     pub rate_limiter: Arc<Mutex<HashedIpRateLimiter>>,
-    /// In-flight submission dedup guard (entries are removed once Sapphire confirms persistence!).
+    /// In-flight submission dedup guard (released via RAII drop guard on return/cancel/panic).
     pub inflight_submits: Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>,
+    /// Recently accepted `job_id`s (15-min TTL) blocking zero-cost stateless PoW replay (fixes P0-9!).
+    pub seen_job_ids: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     pub job_cursors: Arc<Mutex<HashMap<[u8; 32], JobStepCursor>>>,
     pub sapphire: Option<Arc<LiveSapphireQueueDriver>>,
     pub status_semaphore: Arc<Semaphore>,
     pub basicswap_ready: Arc<AtomicBool>,
+    pub worker_last_heartbeat_unix: Arc<AtomicU64>,
     pub basicswap_diag: Arc<Mutex<String>>,
     pub last_worker_code: Arc<Mutex<String>>,
     pub require_basicswap_ready: bool,
     pub mode_b_enabled: bool,
     pub quantum_shield_enabled: bool,
+}
+
+struct InflightGuard {
+    map: Arc<Mutex<HashMap<[u8; 32], Vec<u8>>>>,
+    job_id: [u8; 32],
+    armed: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut q) = self.map.lock() {
+                q.remove(&self.job_id);
+            }
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_worker_healthy(st: &XmrRelayState) -> bool {
+    if !st.require_basicswap_ready {
+        return true;
+    }
+    let hb = st.worker_last_heartbeat_unix.load(Ordering::Relaxed);
+    if hb == 0 {
+        return false;
+    }
+    current_unix_secs().saturating_sub(hb) <= WORKER_HEARTBEAT_STALE_SECS
 }
 
 #[derive(Serialize)]
@@ -181,8 +224,7 @@ struct XmrHealthResp {
     pq_pubkey_commitment: String,
     sapphire_job_queue: Option<String>,
     basicswap_ready: bool,
-    basicswap_diag: String,
-    last_worker_code: String,
+    worker_healthy: bool,
     supported_modes: Vec<&'static str>,
     quantum_shield_enabled: bool,
     neat_treasury_sol: &'static str,
@@ -250,10 +292,13 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     if st.mode_b_enabled {
         modes.push("sol_xmr_sol");
     }
+    let worker_ok = is_worker_healthy(&st);
+    let bs_ready = st.basicswap_ready.load(Ordering::Relaxed) && worker_ok;
+    // Zero per-job FSM telemetry (`last_worker_code` / `basicswap_diag` stripped — fixes P0-8!)
     with_cors(
         Json(XmrHealthResp {
-            status: "ok",
-            version: "v3.5",
+            status: if worker_ok { "ok" } else { "degraded" },
+            version: "v3.6",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -274,9 +319,8 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
                 hex::encode(st.pq_keypair.pq_pubkey_commitment())
             ),
             sapphire_job_queue: st.sapphire.as_ref().map(|s| s.contract_hex().to_string()),
-            basicswap_ready: st.basicswap_ready.load(Ordering::Relaxed),
-            basicswap_diag: st.basicswap_diag.lock().map(|g| g.clone()).unwrap_or_default(),
-            last_worker_code: st.last_worker_code.lock().map(|g| g.clone()).unwrap_or_default(),
+            basicswap_ready: bs_ready,
+            worker_healthy: worker_ok,
             supported_modes: modes,
             quantum_shield_enabled: st.quantum_shield_enabled,
             neat_treasury_sol: NEAT_TREASURY_SOL_ADDR,
@@ -389,7 +433,16 @@ async fn submit_job_inner(
     headers: HeaderMap,
     req: SubmitXmrJobReq,
 ) -> Response {
-    // Fail closed if BasicSwap atomic swap engine is not synced & ready (fixes C-4 / C3!)
+    // Fail closed if supervisor worker thread stalled OR BasicSwap is not synced & ready (P1-11)
+    if st.require_basicswap_ready && !is_worker_healthy(&st) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrResp {
+                error: "worker_stalled",
+            }),
+        )
+            .into_response();
+    }
     if st.require_basicswap_ready && !st.basicswap_ready.load(Ordering::Relaxed) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -433,7 +486,7 @@ async fn submit_job_inner(
     ) {
         Ok(b)
             if b.len() >= PQ_HYBRID_OVERHEAD_BYTES + 4
-                && b.len() <= MAX_SEALED_PAYLOAD_BYTES
+                && b.len() <= MAX_JOB_ENVELOPE_BYTES.min(MAX_SEALED_PAYLOAD_BYTES)
                 && b[0] == PQ_HYBRID_ENVELOPE_VERSION =>
         {
             b
@@ -556,11 +609,38 @@ async fn submit_job_inner(
     };
     let sol_addr = sol_key.address_base58();
 
-    // Check Sapphire live queue capacity (instead of ever-growing RAM map — fixes C-7/C8!)
+    // Block zero-cost stateless PoW replay BEFORE touching Sapphire gas (fixes P0-9!)
+    {
+        let mut seen = match st.seen_job_ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        if let Some(&ts) = seen.get(&id_raw) {
+            if now.duration_since(ts).as_secs() < SEEN_JOB_ID_TTL_SECS {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrResp {
+                        error: "duplicate_job_id",
+                    }),
+                )
+                    .into_response();
+            }
+        }
+        if seen.len() >= SEEN_JOB_ID_MAX_ENTRIES {
+            let ttl = Duration::from_secs(SEEN_JOB_ID_TTL_SECS);
+            seen.retain(|_, ts| now.duration_since(*ts) < ttl);
+            if seen.len() >= SEEN_JOB_ID_MAX_ENTRIES {
+                seen.clear();
+            }
+        }
+    }
+
+    // Fail-closed Sapphire live queue capacity check (fixes P0-9 / Codex DoS finding!)
     if let Some(sapphire_cap) = st.sapphire.clone() {
         let cap_check = tokio::task::spawn_blocking(move || sapphire_cap.pending_count()).await;
-        if let Ok(Ok(cnt)) = cap_check {
-            if cnt >= MAX_PENDING_QUEUE_CAPACITY {
+        match cap_check {
+            Ok(Ok(cnt)) if cnt >= MAX_PENDING_QUEUE_CAPACITY => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrResp {
@@ -569,10 +649,20 @@ async fn submit_job_inner(
                 )
                     .into_response();
             }
+            Ok(Ok(_)) => {}
+            _ => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrResp {
+                        error: "queue_capacity_unknown",
+                    }),
+                )
+                    .into_response();
+            }
         }
     }
 
-    {
+    let mut inflight_guard = {
         let mut q = match st.inflight_submits.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -596,17 +686,38 @@ async fn submit_job_inner(
                 .into_response();
         }
         q.insert(id_raw, ct.clone());
-    }
+        InflightGuard {
+            map: Arc::clone(&st.inflight_submits),
+            job_id: id_raw,
+            armed: true,
+        }
+    };
 
     let mut sapphire_persisted = false;
     if let Some(sapphire) = st.sapphire.clone() {
+        // Pre-check on-chain status so replayed old jobIds don't burn ROSE on DuplicateJob reverts!
+        let sapphire_chk = Arc::clone(&sapphire);
+        let status_chk =
+            tokio::task::spawn_blocking(move || sapphire_chk.get_job_status_info(&id_raw)).await;
+        if let Ok(Ok(info)) = status_chk {
+            if info.status != XMR_STATUS_NONE {
+                if let Ok(mut seen) = st.seen_job_ids.lock() {
+                    seen.insert(id_raw, Instant::now());
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrResp {
+                        error: "duplicate_job_id",
+                    }),
+                )
+                    .into_response();
+            }
+        }
         let ct_for_chain = ct.clone();
         let chain_res =
             tokio::task::spawn_blocking(move || sapphire.submit_job(&id_raw, &ct_for_chain)).await;
-        // Always release in-flight lock once Sapphire call completes (prevents 500-job permanent lockout!)
-        if let Ok(mut q) = st.inflight_submits.lock() {
-            q.remove(&id_raw);
-        }
+        // Drop RAII guard immediately once Sapphire call completes
+        drop(inflight_guard);
         match chain_res {
             Ok(Ok(_)) => {
                 sapphire_persisted = true;
@@ -621,6 +732,13 @@ async fn submit_job_inner(
                     .into_response();
             }
         }
+    } else {
+        // Local dev mock mode without Sapphire keeps entry in inflight_submits for status lookup
+        inflight_guard.armed = false;
+    }
+
+    if let Ok(mut seen) = st.seen_job_ids.lock() {
+        seen.insert(id_raw, Instant::now());
     }
 
     if let Ok(mut cursors) = st.job_cursors.lock() {

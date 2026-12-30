@@ -106,45 +106,13 @@ if not os.path.exists(cfg_path):
     if res.returncode != 0:
         raise RuntimeError(f"basicswap-prepare exited with code {res.returncode}")
 
-# Patch basicswap.json atomically (fixes CRITICAL-2 TLS URL & CRITICAL-5 pre-lock WAL delay!)
+# Patch basicswap.json atomically on initial setup
 with open(cfg_path, "r") as f:
     cfg = json.load(f)
 
-# Ensure >= 90s event delay so neat-xmr-rofl checkpoints the PQ WAL on Sapphire BEFORE Lock Tx A broadcasts!
 cfg["min_delay_event"] = 90
 cfg["max_delay_event"] = 120
-
 cc = cfg.setdefault("chainclients", {})
-if "monero" in cc:
-    cc["monero"]["manage_daemon"] = False
-    # Probe live HTTPS Monero remote nodes (BasicSwap 0.19.7 rpc_xmr.py parses scheme from rpchost!)
-    import urllib.request
-    xmr_candidates = [
-        ("https://xmr-node.cakewallet.com", 18081),
-        ("https://monero.stackwallet.com", 18081),
-        ("https://node2.monerodevs.org", 18089),
-        ("https://node.monerodevs.org", 18089),
-        ("https://node.sethforprivacy.com", 443),
-    ]
-    chosen_host, chosen_port = xmr_candidates[0]
-    for cand_host, cand_port in xmr_candidates:
-        try:
-            req = urllib.request.Request(
-                f"{cand_host}:{cand_port}/get_height",
-                headers={"User-Agent": "neat-xmr-rofl/3.5"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8", "ignore"))
-                    if data.get("status") == "OK" and int(data.get("height", 0)) > 3500000:
-                        chosen_host, chosen_port = cand_host, cand_port
-                        break
-        except Exception:
-            continue
-    cc["monero"]["rpchost"] = chosen_host
-    cc["monero"]["rpcport"] = chosen_port
-    cc["monero"].pop("rpcssl", None)
-    cc["monero"]["trusted_daemon"] = False
 if "ethereum" in cc:
     cc["ethereum"]["manage_daemon"] = False
     cc["ethereum"]["rpc_url"] = "https://ethereum-rpc.publicnode.com"
@@ -158,22 +126,77 @@ os.replace(tmp_cfg, cfg_path)
 PY
   chown -R swap_user:swap_user "$DATADIR"
   touch "$INIT_MARKER"
-  echo "[neat-xmr-tdx] BasicSwap v3.5 config + KMS wallet initialized cleanly."
+  echo "[neat-xmr-tdx] BasicSwap v3.6 config + KMS wallet initialized cleanly."
 fi
 
-# Supervised dual-process lifecycle (fixes HIGH-5 / Claude H8 / L6):
-# - Forwards SIGTERM/SIGINT cleanly to BOTH basicswap-run & neat-xmr-rofl (preventing SQLite/BDB corruption).
-# - If EITHER basicswap-run OR neat-xmr-rofl dies, terminates the other cleanly and exits non-zero so
-#   Podman `restart: always` restarts both together.
+# Run Monero RPC health probe & failover on EVERY boot (OUTSIDE $INIT_MARKER — fixes P0-11 & P1-10!)
+# Prefer a distinct Monero daemon for BasicSwap wallet sweeps vs neat-xmr-rofl's primary lock observer.
+/opt/venv/bin/python - "$DATADIR" <<'PY'
+import json, os, sys, urllib.request
+cfg_path = os.path.join(sys.argv[1], "basicswap.json")
+if not os.path.exists(cfg_path):
+    sys.exit(0)
+with open(cfg_path, "r") as f:
+    cfg = json.load(f)
+cfg["min_delay_event"] = 90
+cfg["max_delay_event"] = 120
+cc = cfg.setdefault("chainclients", {})
+if "monero" in cc:
+    cc["monero"]["manage_daemon"] = False
+    # Distinct-operator Monero HTTPS nodes ordered to avoid sharing CakeWallet with primary lock observer
+    xmr_candidates = [
+        ("https://node.sethforprivacy.com", 443),
+        ("https://monero.stackwallet.com", 18081),
+        ("https://node.monerodevs.org", 18089),
+        ("https://mainnet.xmr.kernal.eu", 18089),
+        ("https://xmr-node.cakewallet.com", 18081),
+    ]
+    chosen_host, chosen_port = xmr_candidates[0]
+    for cand_host, cand_port in xmr_candidates:
+        try:
+            req = urllib.request.Request(
+                f"{cand_host}:{cand_port}/get_height",
+                headers={"User-Agent": "neat-xmr-rofl/3.6"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", "ignore"))
+                    if data.get("status") == "OK" and int(data.get("height", 0)) > 3500000:
+                        chosen_host, chosen_port = cand_host, cand_port
+                        break
+        except Exception:
+            continue
+    cc["monero"]["rpchost"] = chosen_host
+    cc["monero"]["rpcport"] = chosen_port
+    cc["monero"].pop("rpcssl", None)
+    cc["monero"]["trusted_daemon"] = False
+tmp_cfg = cfg_path + ".tmp"
+with open(tmp_cfg, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp_cfg, cfg_path)
+PY
+chown swap_user:swap_user "$DATADIR/basicswap.json" 2>/dev/null || true
+
+# Supervised dual-process lifecycle (fixes P2-8 swallowed exit code & ordered drain):
 BS_PID=""
 ROFL_PID=""
 
 shutdown_gracefully() {
-  echo "[neat-xmr-tdx] Received shutdown signal; stopping neat-xmr-rofl and basicswap-run gracefully..."
-  [ -n "$ROFL_PID" ] && kill -TERM "$ROFL_PID" 2>/dev/null || true
-  [ -n "$BS_PID" ] && kill -TERM "$BS_PID" 2>/dev/null || true
-  [ -n "$ROFL_PID" ] && wait "$ROFL_PID" 2>/dev/null || true
-  [ -n "$BS_PID" ] && wait "$BS_PID" 2>/dev/null || true
+  echo "[neat-xmr-tdx] Received shutdown signal; draining neat-xmr-rofl before stopping basicswap-run..."
+  if [ -n "$ROFL_PID" ]; then
+    kill -TERM "$ROFL_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$ROFL_PID" 2>/dev/null || break
+      sleep 1
+    done
+    wait "$ROFL_PID" 2>/dev/null || true
+  fi
+  if [ -n "$BS_PID" ]; then
+    kill -TERM "$BS_PID" 2>/dev/null || true
+    wait "$BS_PID" 2>/dev/null || true
+  fi
   exit 0
 }
 trap shutdown_gracefully SIGTERM SIGINT
@@ -184,11 +207,14 @@ BS_PID=$!
 /app/neat-xmr-rofl "$@" &
 ROFL_PID=$!
 
-# Exit non-zero immediately if EITHER supervised process dies so Podman restarts the container cleanly
-wait -n "$BS_PID" "$ROFL_PID" || true
-EXIT_CODE=$?
+# Preserve REAL child exit code (fixes P2-8 / Codex M4!)
+if wait -n "$BS_PID" "$ROFL_PID"; then
+  EXIT_CODE=0
+else
+  EXIT_CODE=$?
+fi
 echo "[neat-xmr-tdx] Supervised child exited (code=$EXIT_CODE); stopping sibling cleanly before restart..." >&2
 kill -TERM "$ROFL_PID" "$BS_PID" 2>/dev/null || true
 wait "$ROFL_PID" 2>/dev/null || true
 wait "$BS_PID" 2>/dev/null || true
-exit 1
+exit "${EXIT_CODE:-1}"

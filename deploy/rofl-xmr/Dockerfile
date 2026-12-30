@@ -19,6 +19,7 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
 COPY crates crates
 COPY apps apps
 COPY programs/xmr-ptlc programs/xmr-ptlc

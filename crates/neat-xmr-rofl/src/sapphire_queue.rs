@@ -139,23 +139,35 @@ pub fn encode_expire_unfunded_job(job_id: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-pub fn encode_claim_lease(job_id: &[u8; 32], expected_epoch: u64, duration_secs: u64) -> Vec<u8> {
-    let sel = &keccak256(b"claimLease(bytes32,uint64,uint64)")[..4];
-    let mut out = Vec::with_capacity(4 + 96);
+pub fn encode_claim_lease(
+    job_id: &[u8; 32],
+    expected_epoch: u64,
+    duration_secs: u64,
+    replica_id: &[u8; 32],
+) -> Vec<u8> {
+    let sel = &keccak256(b"claimLease(bytes32,uint64,uint64,bytes32)")[..4];
+    let mut out = Vec::with_capacity(4 + 128);
     out.extend_from_slice(sel);
     out.extend_from_slice(job_id);
     push_u256_u64(&mut out, expected_epoch);
     push_u256_u64(&mut out, duration_secs);
+    out.extend_from_slice(replica_id);
     out
 }
 
-pub fn encode_renew_lease(job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Vec<u8> {
-    let sel = &keccak256(b"renewLease(bytes32,uint64,uint64)")[..4];
-    let mut out = Vec::with_capacity(4 + 96);
+pub fn encode_renew_lease(
+    job_id: &[u8; 32],
+    active_epoch: u64,
+    duration_secs: u64,
+    replica_id: &[u8; 32],
+) -> Vec<u8> {
+    let sel = &keccak256(b"renewLease(bytes32,uint64,uint64,bytes32)")[..4];
+    let mut out = Vec::with_capacity(4 + 128);
     out.extend_from_slice(sel);
     out.extend_from_slice(job_id);
     push_u256_u64(&mut out, active_epoch);
     push_u256_u64(&mut out, duration_secs);
+    out.extend_from_slice(replica_id);
     out
 }
 
@@ -164,18 +176,29 @@ pub fn encode_checkpoint_transcript(
     lease_epoch: u64,
     state_hash: &[u8; 32],
     encrypted_transcript: &[u8],
+    replica_id: &[u8; 32],
 ) -> Vec<u8> {
-    let sel = &keccak256(b"checkpointTranscript(bytes32,uint64,bytes32,bytes)")[..4];
+    let sel = &keccak256(b"checkpointTranscript(bytes32,uint64,bytes32,bytes,bytes32)")[..4];
     let padded = encrypted_transcript.len().div_ceil(32) * 32;
-    let mut out = Vec::with_capacity(4 + 128 + 32 + padded);
+    let mut out = Vec::with_capacity(4 + 160 + 32 + padded);
     out.extend_from_slice(sel);
     out.extend_from_slice(job_id);
     push_u256_u64(&mut out, lease_epoch);
     out.extend_from_slice(state_hash);
-    push_u256_u64(&mut out, 128);
+    push_u256_u64(&mut out, 160);
+    out.extend_from_slice(replica_id);
     push_u256_u64(&mut out, encrypted_transcript.len() as u64);
     out.extend_from_slice(encrypted_transcript);
-    out.resize(4 + 128 + 32 + padded, 0u8);
+    out.resize(4 + 160 + 32 + padded, 0u8);
+    out
+}
+
+pub fn encode_prune_completed_transcript(job_id: &[u8; 32], epoch: u64) -> Vec<u8> {
+    let sel = &keccak256(b"pruneCompletedTranscript(bytes32,uint64)")[..4];
+    let mut out = Vec::with_capacity(4 + 64);
+    out.extend_from_slice(sel);
+    out.extend_from_slice(job_id);
+    push_u256_u64(&mut out, epoch);
     out
 }
 

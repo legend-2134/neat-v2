@@ -88,6 +88,59 @@ function coinPriceUsd(coin: XmrBridgeCoin, prices: XmrVaultBridgePrices): number
   return prices.btcUsd;
 }
 
+const BRIDGE_MINER_FEE_RESERVE: Record<XmrBridgeCoin, number> = {
+  LTC: 0.001, // matches `bridge_miner_fee_reserve_atomic("LTC") = 100_000`
+  ETH: 0.002,
+  BTC: 0.00025, // matches `bridge_miner_fee_reserve_atomic("BTC") = 25_000`
+};
+
+/**
+ * Single-offer exact match matching `drivers.rs::find_safe_basicswap_offer` (fixes P1-7 quote/execution mismatch):
+ * selects the single best-rate auto-accepting offer that covers the entire `takerPayAmount` (after miner fee reserve)
+ * without splitting across multiple offers or allowing ±5% non-negotiable drift.
+ */
+export function simulateSingleOfferBasicSwapFill(
+  offers: readonly BasicSwapOfferSummary[],
+  takerPayAmount: number,
+  minerFeeReserve = 0,
+): { receivedFrom: number; matchedOffers: number; totalDepthTo: number } | null {
+  if (!Number.isFinite(takerPayAmount) || takerPayAmount <= minerFeeReserve * 4 || !offers.length) {
+    return null;
+  }
+  const usablePay = takerPayAmount - minerFeeReserve;
+  const sorted = [...offers].sort((a, b) => a.rate - b.rate);
+  const totalDepthTo = sorted.reduce((acc, o) => acc + o.amountTo, 0);
+
+  for (const o of sorted) {
+    if (
+      !Number.isFinite(o.rate) ||
+      !Number.isFinite(o.amountFrom) ||
+      !Number.isFinite(o.amountTo) ||
+      !Number.isFinite(o.minBidFrom) ||
+      o.rate <= 0 ||
+      o.amountFrom <= 0 ||
+      o.amountTo <= 0 ||
+      o.minBidFrom < 0 ||
+      o.minBidFrom > o.amountFrom
+    ) {
+      continue;
+    }
+    const derivedRate = o.amountTo / o.amountFrom;
+    if (Math.abs(o.rate - derivedRate) / derivedRate > 1e-3) {
+      continue;
+    }
+    const expectedXmr = usablePay / derivedRate;
+    if (expectedXmr < o.minBidFrom || expectedXmr > o.amountFrom) {
+      continue;
+    }
+    if (!o.amountNegotiable && Math.abs(expectedXmr - o.amountFrom) / o.amountFrom > 1e-6) {
+      continue;
+    }
+    return { receivedFrom: expectedXmr, matchedOffers: 1, totalDepthTo };
+  }
+  return null;
+}
+
 /**
  * Walks sorted auto-accepting maker offers for `coinFrom -> coinTo` where taker provides `takerPayAmount`
  * of `coinTo` and receives `coinFrom` (since on BasicSwap, maker's `coinFrom` is what maker sells and
@@ -274,7 +327,8 @@ export function computeBestXmrAtomicSwapQuote(params: {
       const bridgeAfterLeg1Usd =
         inputUsd * (1 - (bridgeSpreadBps + appFeeBps + quantumShieldFeeBps) / 10_000);
       const bridgeAmt = bridgeAfterLeg1Usd / bUsd;
-      const fill = simulateBasicSwapBookFill(offers, bridgeAmt);
+      // Match enclave `drivers.rs` single-offer exact policy + Chain-A miner fee reserve (fixes P1-7!)
+      const fill = simulateSingleOfferBasicSwapFill(offers, bridgeAmt, BRIDGE_MINER_FEE_RESERVE[coin]);
       if (!fill || fill.receivedFrom <= 0) continue;
 
       const xmrOut = fill.receivedFrom;

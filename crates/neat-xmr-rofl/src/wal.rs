@@ -17,6 +17,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const MIN_LOCK_A_TIMELOCK_SECS: u64 = 4 * 3_600;
 /// Maximum permitted Chain A lock timelock (`72 hours`) blocking malicious multi-year maker locks (Neon M3).
 pub const MAX_LOCK_A_TIMELOCK_SECS: u64 = 72 * 3_600;
+/// Maximum permitted secondary refund spend timelock (`lock_time_2 <= 12 hours` — P0-10).
+pub const MAX_LOCK_A_TIMELOCK_2_SECS: u64 = 12 * 3_600;
 /// Minimum concurrent Mode B anonymity-set gate (`k >= 8`, Claude C4 / Gemini CRITICAL-3).
 pub const MODE_B_MIN_ANONYMITY_SET: usize = 8;
 /// Mode B Monero churn hop bounds (`2..=3` randomized hops with non-uniform delays).
@@ -56,6 +58,12 @@ pub struct XmrJobPayload {
     pub preferred_bridge_coin: String,
     /// Enclave-internal private scheduled dwell timestamp (NEVER emitted on Sapphire).
     pub target_dwell_unix: u64,
+    /// Optional user-bound minimum net Monero output in piconero (enforced in pre-flight & bid placement — P1-4).
+    #[serde(default)]
+    pub min_xmr_out_piconero: u128,
+    /// Optional user-bound quote expiration unix timestamp (`0` = no expiry for legacy clients).
+    #[serde(default)]
+    pub quote_expires_unix: u64,
 }
 
 /// Self-custodial BasicSwap atomic-swap recovery transcript sealed with Hybrid PQ (`ML-KEM-768 + X25519`)
@@ -90,6 +98,34 @@ pub struct PreLockWalTranscript {
     pub counterparty_chain_a_pub_hex: String,
     #[serde(default)]
     pub shared_xmr_view_privkey_hex: String,
+    /// Dedicated Chain-A lock spend adaptor signature (`al_lock_spend_tx_esig`, row[9]) needed to
+    /// extract Maker's XMR spend key `kbsf` if enclave dies after Maker redeems LTC (fixes P0-1!).
+    #[serde(default)]
+    pub lock_spend_adaptor_sig_hex: String,
+    /// Secondary refund spend timelock (`lock_time_2` decoded seconds).
+    #[serde(default)]
+    pub lock_a_timelock_2_secs: u64,
+    /// Counterparty Monero lock txid (`b_lock_tx_id`) once known.
+    #[serde(default)]
+    pub b_lock_tx_id_hex: String,
+    /// Monero blockchain restore height at swap start for instant self-custodial wallet rescan.
+    #[serde(default)]
+    pub xmr_restore_height: u64,
+    /// Exact Chain-A lock output value in atomic units (litoshis / satoshis).
+    #[serde(default)]
+    pub lock_a_value_atomic: u64,
+    /// Expected Monero swap output in piconero.
+    #[serde(default)]
+    pub expected_xmr_piconero: u128,
+    /// Canonical Monero little-endian scalar `((BE & MASK255) % L)` for `kbsl` (fixes P0-1 endianness!).
+    #[serde(default)]
+    pub taker_xmr_spend_privkey_le_hex: String,
+    /// Canonical Monero little-endian scalar `((BE & MASK255) % L)` for shared view key `vkbv`.
+    #[serde(default)]
+    pub shared_xmr_view_privkey_le_hex: String,
+    /// Explicit scalar encoding tag (`"ed25519_monero_le_v1"`).
+    #[serde(default)]
+    pub scalar_format: String,
 }
 
 fn require_hex_exact_nonzero(
@@ -145,10 +181,13 @@ pub fn build_verified_pre_lock_wal_checkpoint(
         return Err("wal_missing_bid_id");
     }
     if transcript.lock_a_timelock_secs < MIN_LOCK_A_TIMELOCK_SECS {
-        return Err("wal_timelock_below_24h");
+        return Err("wal_timelock_below_4h");
     }
     if transcript.lock_a_timelock_secs > MAX_LOCK_A_TIMELOCK_SECS {
         return Err("wal_timelock_exceeds_72h");
+    }
+    if transcript.lock_a_timelock_2_secs > MAX_LOCK_A_TIMELOCK_2_SECS {
+        return Err("wal_timelock_2_exceeds_12h");
     }
     require_hex_exact_nonzero(&transcript.lock_a_txid_hex, 32, "wal_bad_lock_a_txid")?;
     require_hex_range_nonzero(&transcript.lock_a_script_hex, 20, 1024, "wal_bad_lock_a_script")?;
@@ -168,6 +207,9 @@ pub fn build_verified_pre_lock_wal_checkpoint(
     require_hex_range_nonzero(&transcript.dleq_proof_hex, 32, 512, "wal_bad_dleq_proof")?;
 
     let json = Zeroizing::new(serde_json::to_vec(transcript).map_err(|_| "wal_serialize_err")?);
+    if json.len() > WAL_FIXED_PAD_BODY_BYTES {
+        return Err("wal_plaintext_exceeds_fixed_pad_bucket");
+    }
     let state_hash = keccak256(&json);
     let sealed = seal_hybrid_pq_bytes(
         user_recovery_pk,

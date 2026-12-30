@@ -403,6 +403,28 @@ pub trait SolanaExecutionDriver {
     fn has_prior_split_ledger(&self) -> bool {
         false
     }
+
+    /// Returns persisted `origin_solana_addr` from the sealed bridge ledger (fixes P0-5 wiped origin!).
+    fn persisted_origin_solana_addr(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns true if the job's recorded `split_tx_sig` already confirmed on Solana (prevents post-split
+    /// dust on `ingress_addr` from aborting a live in-flight swap — fixes P0-5!).
+    fn has_confirmed_split_tx(&mut self) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+
+    /// Persists the confirmed/submitted `split_tx_sig` and verified `origin_solana_addr` into ledger.
+    fn record_split_broadcast(&mut self, _sig: &str, _origin_solana_addr: &str) {}
+
+    /// Persists the submitted origin refund tx signature into ledger.
+    fn record_refund_broadcast(&mut self, _sig: &str) {}
+
+    /// Returns true if a previously submitted origin refund tx already confirmed on Solana (fixes P0-5 30s loop!).
+    fn has_confirmed_refund_tx(&mut self) -> Result<bool, &'static str> {
+        Ok(false)
+    }
 }
 
 /// BasicSwap `0.19.7 --light` + `xmr-phantom` Monero execution driver.
@@ -452,6 +474,23 @@ pub trait BasicSwapExecutionDriver {
     /// Marks `Lock Tx A` as confirmed on-chain in the per-job bridge ledger, releasing the
     /// per-coin unlocked-bid concurrency slot (fixes CRITICAL-4 / H7).
     fn mark_lock_a_confirmed(&mut self, _job_id: &[u8; 32]) {}
+
+    /// Returns true when `Chain A Lock` has `>= 1` on-chain confirmation (fixes P1-8 0-conf lock release).
+    fn is_lock_a_confirmed_on_chain(&mut self, _bid_id: &str) -> bool {
+        true
+    }
+
+    /// Optional post-Lock-B WAL extraction capturing `al_lock_spend_tx_esig` (`row[9]`) + `b_lock_tx_id`
+    /// for non-destructive append-only Sapphire checkpointing (fixes P0-1!).
+    fn extract_post_lock_b_wal_update(
+        &mut self,
+        _job_id: &[u8; 32],
+        _lease_epoch: u64,
+        _bridge_coin: &str,
+        _bid_id: &str,
+    ) -> Option<PreLockWalTranscript> {
+        None
+    }
 
     /// Redeems Native XMR to `dest_xmr_address` (user addr for Mode A; enclave subaddr for Mode B).
     fn complete_atomic_swap(
@@ -569,6 +608,16 @@ impl CoarseFinalizeBatcher {
         if self.seen.insert(job_id) {
             self.queue
                 .push_back((job_id, lease_epoch, final_status, completed_epoch));
+        } else {
+            // Update lease_epoch/status in-place on lease takeover so superseded epochs never stick (fixes P0-6!)
+            for entry in &mut self.queue {
+                if entry.0 == job_id {
+                    entry.1 = lease_epoch;
+                    entry.2 = final_status;
+                    entry.3 = entry.3.min(completed_epoch);
+                    break;
+                }
+            }
         }
     }
 
@@ -585,18 +634,18 @@ impl CoarseFinalizeBatcher {
         let mut total_flushed = 0usize;
 
         loop {
+            // Scan entire queue instead of breaking on `queue.front()` to eliminate HashMap HOL blocking (fixes P1-3!)
             let mut batch: Vec<([u8; 32], u64, u8, u64)> = Vec::new();
-            while batch.len() < XMR_BATCH_FINALIZE_MAX_ITEMS {
-                let Some(&front) = self.queue.front() else {
-                    break;
-                };
-                if front.3 >= current_epoch {
-                    break;
+            let mut remaining = VecDeque::with_capacity(self.queue.len());
+            while let Some(item) = self.queue.pop_front() {
+                if item.3 < current_epoch && batch.len() < XMR_BATCH_FINALIZE_MAX_ITEMS {
+                    self.seen.remove(&item.0);
+                    batch.push(item);
+                } else {
+                    remaining.push_back(item);
                 }
-                let popped = self.queue.pop_front().unwrap();
-                self.seen.remove(&popped.0);
-                batch.push(popped);
             }
+            self.queue = remaining;
             if batch.is_empty() {
                 break;
             }
@@ -613,8 +662,6 @@ impl CoarseFinalizeBatcher {
                         if sapphire.batch_finalize(&[(item.0, item.1, item.2)]).is_ok() {
                             total_flushed += 1;
                         }
-                        // If single-item finalize still fails with StaleLeaseEpoch, drop superseded
-                        // lease item so the winning replica's epoch finalizes cleanly.
                     }
                 }
             }
@@ -678,17 +725,24 @@ pub fn advance_xmr_job_step<
 
     match cursor.clone() {
         JobStepCursor::AwaitingDeposit => {
-            // Crash / 30s-Solana-confirmation-timeout recovery (fixes CRITICAL-6 #1 / Claude H1):
-            // if a split ledger entry already exists and ingress is empty, resume in SplitBroadcast!
+            // Crash / 30s-Solana-confirmation-timeout recovery (fixes P0-5):
+            // if a split tx confirmed on Solana (or prior split ledger exists and ingress is empty), resume cleanly!
             let maybe_deposit = solana.inspect_deposit(&ingress_addr)?;
-            if maybe_deposit.is_none() && solana.has_prior_split_ledger() && expected_initial_epoch > 0 {
+            let split_confirmed = solana.has_confirmed_split_tx().unwrap_or(false);
+            if (split_confirmed || (maybe_deposit.is_none() && solana.has_prior_split_ledger()))
+                && expected_initial_epoch > 0
+            {
+                let recovered_origin = solana
+                    .persisted_origin_solana_addr()
+                    .or_else(|| maybe_deposit.as_ref().map(|d| d.origin_solana_addr.clone()))
+                    .unwrap_or_default();
                 return Ok(JobStepOutcome::Progressed {
                     next_cursor: JobStepCursor::SplitBroadcast {
                         lease_epoch: expected_initial_epoch,
                         deposit_lamports: 0,
                         deposit_sapphire_unix: ctx.sapphire_now_unix,
                         split_sig: "recovered".to_string(),
-                        origin_solana_addr: String::new(),
+                        origin_solana_addr: recovered_origin,
                     },
                 });
             }
@@ -701,19 +755,10 @@ pub fn advance_xmr_job_step<
             if deposit.deposit_lamports < min_refund {
                 return Ok(JobStepOutcome::WaitingForDeposit);
             }
-            // Persist `LeaseClaimed` immediately after claimLease so ANY transient NEAR/BasicSwap/RPC
-            // error never hits the claimLease self-lockout + infinite ROSE drain loop (CRITICAL-3 / C1)!
-            // If a prior claimLease landed on Sapphire before cursor save (RPC lag / restart), recover
-            // the active lease via renew_lease instead of waiting 30m for lease expiry.
-            let lease_epoch = if expected_initial_epoch > 0
-                && sapphire
-                    .renew_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)
-                    .is_ok()
-            {
-                expected_initial_epoch
-            } else {
-                sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?
-            };
+            // Strict exclusive lease acquisition ONLY via `claim_lease` (NEVER `renew_lease` from
+            // AwaitingDeposit — kills P0-6 multi-replica active lease hijack!).
+            let lease_epoch =
+                sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?;
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::LeaseClaimed {
                     lease_epoch,
@@ -728,10 +773,34 @@ pub fn advance_xmr_job_step<
             lease_epoch,
             deposit_lamports,
             deposit_sapphire_unix,
-            origin_solana_addr,
+            mut origin_solana_addr,
         } => {
-            // Re-check live ingress balance: if a prior split broadcast timed out at 30s but actually
-            // landed on Solana, resume straight into SplitBroadcast instead of double-splitting!
+            // 1. Check recorded split tx / refund tx confirmation BEFORE touching ingress balance!
+            //    Prevents post-split dust on `ingress_addr` from aborting a live in-flight swap (fixes P0-5!).
+            if solana.has_confirmed_split_tx().unwrap_or(false) {
+                return Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::SplitBroadcast {
+                        lease_epoch,
+                        deposit_lamports,
+                        deposit_sapphire_unix,
+                        split_sig: "confirmed_prior_split".to_string(),
+                        origin_solana_addr,
+                    },
+                });
+            }
+            if solana.has_confirmed_refund_tx().unwrap_or(false) {
+                finalizer.push(
+                    job_id,
+                    lease_epoch,
+                    XMR_STATUS_ABORTED_TO_ORIGIN,
+                    ctx.sapphire_now_unix,
+                );
+                return Ok(JobStepOutcome::ReadyToFinalize {
+                    lease_epoch,
+                    final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                    wal_state_hash: None,
+                });
+            }
             let current_bal = solana.observed_balance(&ingress_addr)?;
             if current_bal == 0 && solana.has_prior_split_ledger() {
                 return Ok(JobStepOutcome::Progressed {
@@ -743,6 +812,14 @@ pub fn advance_xmr_job_step<
                         origin_solana_addr,
                     },
                 });
+            }
+            // Re-inspect deposit origin on top-up so a dust decoy cannot bypass screening or hijack refunds (P0-5!)
+            if current_bal > deposit_lamports {
+                if let Ok(Some(fresh_dep)) = solana.inspect_deposit(&ingress_addr) {
+                    if !fresh_dep.origin_solana_addr.is_empty() {
+                        origin_solana_addr = fresh_dep.origin_solana_addr;
+                    }
+                }
             }
             let active_lamports = if current_bal > deposit_lamports {
                 current_bal
@@ -770,7 +847,33 @@ pub fn advance_xmr_job_step<
                     active_lamports,
                     &origin_solana_addr,
                 )?;
-                solana.broadcast_signed_tx(&refund_tx)?;
+                let refund_sig = solana.broadcast_signed_tx(&refund_tx)?;
+                solana.record_refund_broadcast(&refund_sig);
+                finalizer.push(
+                    job_id,
+                    lease_epoch,
+                    XMR_STATUS_ABORTED_TO_ORIGIN,
+                    ctx.sapphire_now_unix,
+                );
+                return Ok(JobStepOutcome::ReadyToFinalize {
+                    lease_epoch,
+                    final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                    wal_state_hash: None,
+                });
+            }
+
+            // Enforce user-bound quote expiration when set inside sealed payload (fixes P1-4!)
+            if job.quote_expires_unix > 0 && ctx.sapphire_now_unix > job.quote_expires_unix {
+                sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                let bh = solana.latest_blockhash()?;
+                let (refund_tx, _) = build_signed_sol_origin_refund_tx(
+                    &ingress_key,
+                    &bh,
+                    active_lamports,
+                    &origin_solana_addr,
+                )?;
+                let refund_sig = solana.broadcast_signed_tx(&refund_tx)?;
+                solana.record_refund_broadcast(&refund_sig);
                 finalizer.push(
                     job_id,
                     lease_epoch,
@@ -800,6 +903,7 @@ pub fn advance_xmr_job_step<
                 &leg1_addr,
             )?;
             let split_sig = solana.broadcast_signed_tx(&split_tx)?;
+            solana.record_split_broadcast(&split_sig, &origin_solana_addr);
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::SplitBroadcast {
                     lease_epoch,
@@ -822,23 +926,65 @@ pub fn advance_xmr_job_step<
                 match basicswap.prepare_pre_lock_a(&job_id, lease_epoch, &job.preferred_bridge_coin)
                 {
                     Ok(v) => v,
+                    Err("basicswap_reverse_refund_completed") => {
+                        // Reverse LTC/BTC -> SOL refund succeeded after maker/slippage exhaustion (fixes P1-2!)
+                        finalizer.push(
+                            job_id,
+                            lease_epoch,
+                            XMR_STATUS_ABORTED_TO_ORIGIN,
+                            ctx.sapphire_now_unix,
+                        );
+                        return Ok(JobStepOutcome::ReadyToFinalize {
+                            lease_epoch,
+                            final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                            wal_state_hash: None,
+                        });
+                    }
                     Err("near_intents_leg1_refunded") => {
+                        // If a prior refund broadcast timed out at 30s but confirmed on Solana, finalize cleanly (fixes P0-5!)
+                        if solana.has_confirmed_refund_tx().unwrap_or(false) {
+                            finalizer.push(
+                                job_id,
+                                lease_epoch,
+                                XMR_STATUS_ABORTED_TO_ORIGIN,
+                                ctx.sapphire_now_unix,
+                            );
+                            return Ok(JobStepOutcome::ReadyToFinalize {
+                                lease_epoch,
+                                final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                                wal_state_hash: None,
+                            });
+                        }
+                        // Recover origin_solana_addr from cursor, sealed ledger, OR historical ingress inspection (fixes P0-5!)
+                        let effective_origin = if !origin_solana_addr.is_empty() {
+                            origin_solana_addr.clone()
+                        } else if let Some(persisted) = solana.persisted_origin_solana_addr() {
+                            persisted
+                        } else {
+                            solana
+                                .inspect_deposit(&ingress_addr)
+                                .ok()
+                                .flatten()
+                                .map(|d| d.origin_solana_addr)
+                                .unwrap_or_default()
+                        };
                         // Auto-recover SOL refunded by NEAR Intents to this job's isolated leg1_refund key!
                         let refund_key =
                             JobSolIngressKey::derive_leg1_refund(ctx.enclave_sol_seed, &job_id)?;
                         let refund_bal = solana.observed_balance(&refund_key.address_base58())?;
                         let min_refund = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
                             .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
-                        if refund_bal >= min_refund && !origin_solana_addr.is_empty() {
+                        if refund_bal >= min_refund && !effective_origin.is_empty() {
                             sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
                             let bh = solana.latest_blockhash()?;
                             let (refund_tx, _) = build_signed_sol_origin_refund_tx(
                                 &refund_key,
                                 &bh,
                                 refund_bal,
-                                &origin_solana_addr,
+                                &effective_origin,
                             )?;
-                            solana.broadcast_signed_tx(&refund_tx)?;
+                            let refund_sig = solana.broadcast_signed_tx(&refund_tx)?;
+                            solana.record_refund_broadcast(&refund_sig);
                             finalizer.push(
                                 job_id,
                                 lease_epoch,
@@ -886,15 +1032,16 @@ pub fn advance_xmr_job_step<
             expected_lock_script,
             expected_min_lock_amount,
         } => {
-            // If bid expired/failed before Lock Tx A broadcast, re-enter SplitBroadcast to re-bid cleanly
+            // If bid expired/failed before Lock Tx A broadcast, re-enter SplitBroadcast preserving origin_solana_addr!
             if basicswap.check_bid_rebid_needed(&job_id, &bid_id) {
+                let recovered_origin = solana.persisted_origin_solana_addr().unwrap_or_default();
                 return Ok(JobStepOutcome::Progressed {
                     next_cursor: JobStepCursor::SplitBroadcast {
                         lease_epoch,
                         deposit_lamports: 0,
                         deposit_sapphire_unix,
                         split_sig: "rebid".to_string(),
-                        origin_solana_addr: String::new(),
+                        origin_solana_addr: recovered_origin,
                     },
                 });
             }
@@ -905,7 +1052,10 @@ pub fn advance_xmr_job_step<
                 return Err("lock_a_txid_mismatch_with_wal");
             }
             sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
-            basicswap.mark_lock_a_confirmed(&job_id);
+            // Only release the per-coin concurrency lock once Chain A Lock has >= 1 confirmation (fixes P1-8!)
+            if basicswap.is_lock_a_confirmed_on_chain(&bid_id) {
+                basicswap.mark_lock_a_confirmed(&job_id);
+            }
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::LockABroadcast {
                     lease_epoch,
@@ -923,20 +1073,25 @@ pub fn advance_xmr_job_step<
             lease_epoch,
             deposit_sapphire_unix,
             bid_id,
-            wal_state_hash,
+            mut wal_state_hash,
             expected_lock_script,
             expected_min_lock_amount,
             ..
         } => {
-            // If counterparty vanished & BasicSwap refunded Lock Tx A back to enclave wallet, re-bid! (CRITICAL-6 / C2)
+            // Release per-coin concurrency lock as soon as Lock Tx A reaches >= 1 confirmation (P1-8)
+            if basicswap.is_lock_a_confirmed_on_chain(&bid_id) {
+                basicswap.mark_lock_a_confirmed(&job_id);
+            }
+            // If counterparty vanished & BasicSwap refunded Lock Tx A back to enclave wallet, re-bid!
             if basicswap.check_bid_rebid_needed(&job_id, &bid_id) {
+                let recovered_origin = solana.persisted_origin_solana_addr().unwrap_or_default();
                 return Ok(JobStepOutcome::Progressed {
                     next_cursor: JobStepCursor::SplitBroadcast {
                         lease_epoch,
                         deposit_lamports: 0,
                         deposit_sapphire_unix,
                         split_sig: "rebid_after_refund".to_string(),
-                        origin_solana_addr: String::new(),
+                        origin_solana_addr: recovered_origin,
                     },
                 });
             }
@@ -953,16 +1108,44 @@ pub fn advance_xmr_job_step<
                 return Ok(JobStepOutcome::WaitingForCounterpartyLock);
             }
 
-            // For Mode A, verify BasicSwap actually completed the 10-conf XMR sweep BEFORE
-            // paying for a Sapphire renewLease tx (kills ~80 wasted txs/swap — HIGH-6!)
+            // Append a non-destructive post-Lock-B WAL checkpoint once `al_lock_spend_tx_esig` (row[9])
+            // populates, so user can self-custodially extract Maker's `kbsf` if enclave dies mid-redeem (fixes P0-1!)
+            if let Some(updated_wal) = basicswap.extract_post_lock_b_wal_update(
+                &job_id,
+                lease_epoch,
+                &job.preferred_bridge_coin,
+                &bid_id,
+            ) {
+                if !updated_wal.lock_spend_adaptor_sig_hex.is_empty() {
+                    if let Ok((new_hash, new_ct)) = build_verified_pre_lock_wal_checkpoint(
+                        &job_id,
+                        lease_epoch,
+                        &job.preferred_bridge_coin,
+                        &user_recovery_pk,
+                        &updated_wal,
+                    ) {
+                        if new_hash != wal_state_hash {
+                            let _ = sapphire.checkpoint_transcript(
+                                &job_id,
+                                lease_epoch,
+                                &new_hash,
+                                &new_ct,
+                            );
+                            wal_state_hash = new_hash;
+                        }
+                    }
+                }
+            }
+
+            // For Mode A, verify BasicSwap actually completed the 10-conf XMR sweep BEFORE completing!
             if job.mode == XmrRouteMode::SolToXmr && !basicswap.is_swap_completed(&bid_id) {
                 return Ok(JobStepOutcome::WaitingForCounterpartyLock);
             }
 
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
-
             match job.mode {
                 XmrRouteMode::SolToXmr => {
+                    // Do NOT fire an unbatched `renew_lease` right at Mode A completion — proactive
+                    // renewal in main.rs keeps the lease alive across the 15-min UTC flush (fixes P0-8!).
                     let user_xmr = job
                         .dest_xmr_address
                         .as_deref()
@@ -976,6 +1159,7 @@ pub fn advance_xmr_job_step<
                     })
                 }
                 XmrRouteMode::SolXmrSol => {
+                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
                     // Mode B redeems STRICTLY to an enclave-held job subaddress (Claude C2)
                     let enclave_subaddr = basicswap.derive_enclave_job_subaddress(&job_id)?;
                     if validate_mainnet_monero_address(&enclave_subaddr)?

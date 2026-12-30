@@ -716,23 +716,48 @@
                 <span class="xmr-pill xmr-pill-live" id="xmr-job-stage-pill">Awaiting SOL deposit</span>
                 <button id="xmr-job-refresh-btn" type="button" class="xmr-mini-btn">Refresh</button>
               </div>
-              <p class="xmr-active-sub" id="xmr-job-amount-prompt">Send SOL to this one-time enclave deposit address:</p>
-              <div class="xmr-active-addr-row">
-                <code class="mono" id="xmr-job-deposit-addr"></code>
-                <button id="xmr-job-copy-addr" type="button" class="xmr-mini-btn">Copy</button>
-              </div>
-              <div class="xmr-active-qr-wrap">
-                <div id="xmr-job-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+              <div id="xmr-backup-gate">
+                <p class="xmr-active-sub">
+                  Step 1 of 2 — Save your Post-Quantum Recovery Key (.json) before sending SOL.
+                  If the enclave ever goes offline mid-swap, this key decrypts your Sapphire WAL so you can self-custodially refund LTC/BTC or sweep your XMR.
+                </p>
                 <div class="xmr-active-actions">
-                  <button id="xmr-job-wallet-pay-btn" type="button" class="xmr-btn-primary" hidden>Send from connected wallet</button>
-                  <button id="xmr-job-download-recovery" type="button" class="xmr-mini-btn">Download PQ Recovery Key (.json)</button>
-                  <button id="xmr-job-reset-btn" type="button" class="xmr-mini-btn">New swap</button>
+                  <button id="xmr-gate-download-btn" type="button" class="xmr-btn-primary">Download PQ Recovery Key (.json)</button>
+                  <button id="xmr-gate-confirm-btn" type="button" class="xmr-mini-btn" disabled>I saved my recovery key — reveal deposit address</button>
+                </div>
+              </div>
+              <div id="xmr-deposit-reveal" hidden>
+                <p class="xmr-active-sub" id="xmr-job-amount-prompt">Send SOL to this one-time enclave deposit address:</p>
+                <div class="xmr-active-addr-row">
+                  <code class="mono" id="xmr-job-deposit-addr"></code>
+                  <button id="xmr-job-copy-addr" type="button" class="xmr-mini-btn">Copy</button>
+                </div>
+                <div class="xmr-active-qr-wrap">
+                  <div id="xmr-job-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+                  <div class="xmr-active-actions">
+                    <button id="xmr-job-wallet-pay-btn" type="button" class="xmr-btn-primary" hidden>Send from connected wallet</button>
+                    <button id="xmr-job-download-recovery" type="button" class="xmr-mini-btn">Download PQ Recovery Key (.json)</button>
+                    <button id="xmr-job-reset-btn" type="button" class="xmr-mini-btn">New swap</button>
+                  </div>
                 </div>
               </div>
               <div class="xmr-drow"><dt>Opaque Job ID</dt><dd class="mono" id="xmr-job-id-val">—</dd></div>
               <div class="xmr-drow"><dt>PQ Enclave Proof</dt><dd class="mono" id="xmr-job-pq-proof">Verified on Oasis Sapphire</dd></div>
             </div>
             <p class="xmr-foot" id="xmr-atomic-status">Sealed in-browser with ML-KEM-768 + X25519 · never sent in plaintext.</p>
+            <details id="xmr-recovery-details" class="xmr-local-wallet">
+              <summary>Self-Custodial Sapphire WAL Recovery</summary>
+              <div class="xmr-lw-body">
+                <p class="xmr-lw-sub">Load your downloaded <code>neat-xmr-pq-recovery-*.json</code> file to decrypt your pre-Lock-A Sapphire WAL directly in browser RAM (zero server calls).</p>
+                <input id="xmr-recovery-file" type="file" accept="application/json,.json" />
+                <div class="xmr-active-actions">
+                  <button id="xmr-recovery-fetch-btn" type="button" class="xmr-mini-btn">Decrypt Sapphire WAL</button>
+                  <button id="xmr-recovery-copy-btn" type="button" class="xmr-mini-btn" hidden>Copy decrypted WAL JSON</button>
+                </div>
+                <p id="xmr-recovery-status" class="xmr-foot" role="status"></p>
+                <pre id="xmr-recovery-output" class="mono" hidden></pre>
+              </div>
+            </details>
           </section>
           <details class="xmr-local-wallet" id="xmr-local-wallet" hidden>
             <summary>

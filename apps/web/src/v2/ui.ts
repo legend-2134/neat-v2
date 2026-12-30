@@ -80,12 +80,14 @@ import {
   type XmrVaultBridgePrices,
 } from "./xmr-vault";
 import {
+  fetchAndOpenXmrWalRecovery,
   fetchAndVerifyXmrEnclaveHealth,
   formatXmrStageLabel,
   pollXmrJobStatus,
   submitSealedXmrSwapJob,
   type SubmittedXmrSwapJob,
   type XmrEnclaveHealth,
+  type XmrRecoveryKeyExport,
 } from "./xmr-rofl";
 import { solveHashcashPowAsync } from "./pow";
 import { initPageNav, PAGE_EVENT, showPage, type PageEventDetail } from "./page-nav";
@@ -2228,6 +2230,80 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  const XMR_ACTIVE_JOB_SESSION_KEY = "neat_xmr_active_job_v1";
+  let xmrBackupConfirmed = false;
+  let lastDecryptedXmrWalJson = "";
+
+  function persistActiveXmrJobSession(job: SubmittedXmrSwapJob | null, amt?: number) {
+    try {
+      if (!job) {
+        sessionStorage.removeItem(XMR_ACTIVE_JOB_SESSION_KEY);
+      } else {
+        sessionStorage.setItem(
+          XMR_ACTIVE_JOB_SESSION_KEY,
+          JSON.stringify({ job, amt: amt ?? 0, backupConfirmed: xmrBackupConfirmed }),
+        );
+      }
+    } catch {
+      // sessionStorage unavailable
+    }
+  }
+
+  function renderActiveXmrJobBox(submitted: SubmittedXmrSwapJob, amt: number, backupConfirmed: boolean) {
+    xmrBackupConfirmed = backupConfirmed;
+    const activeBox = $("xmr-active-swap");
+    if (activeBox) activeBox.hidden = false;
+    const gateEl = $("xmr-backup-gate");
+    const revealEl = $("xmr-deposit-reveal");
+    const confirmBtn = $<HTMLButtonElement>("xmr-gate-confirm-btn");
+    if (gateEl) gateEl.hidden = backupConfirmed;
+    if (revealEl) revealEl.hidden = !backupConfirmed;
+    if (confirmBtn) confirmBtn.disabled = !backupConfirmed;
+
+    const addrEl = $("xmr-job-deposit-addr");
+    if (addrEl) addrEl.textContent = submitted.jobSolIngressAddr;
+    const qrEl = $("xmr-job-deposit-qr");
+    if (qrEl) renderSafeQrSvg(qrEl, submitted.jobSolIngressAddr);
+    const promptEl = $("xmr-job-amount-prompt");
+    if (promptEl) {
+      const amtLabel = amt > 0 ? `${amt} SOL` : "SOL";
+      promptEl.textContent = `Send ${amtLabel} from a self-custody Solana wallet (Phantom, Solflare, Backpack, hardware — NOT an exchange hot wallet) to this one-time enclave address (${submitted.recovery.preferredBridgeCoin} → BasicSwap Native XMR):`;
+    }
+    const idEl = $("xmr-job-id-val");
+    if (idEl) idEl.textContent = `${submitted.jobId.slice(0, 14)}…${submitted.jobId.slice(-8)}`;
+    const proofEl = $("xmr-job-pq-proof");
+    if (proofEl) {
+      proofEl.textContent = `Sapphire ${cfg.sapphireXmrJobQueueAddress.slice(0, 8)}…${cfg.sapphireXmrJobQueueAddress.slice(-6)} · Verified`;
+    }
+    const pillEl = $("xmr-job-stage-pill");
+    if (pillEl) pillEl.textContent = "Awaiting SOL deposit";
+  }
+
+  $("xmr-gate-download-btn")?.addEventListener("click", () => {
+    if (!activeXmrJob) return;
+    downloadXmrRecoveryKey(activeXmrJob);
+    const confirmBtn = $<HTMLButtonElement>("xmr-gate-confirm-btn");
+    if (confirmBtn) confirmBtn.disabled = false;
+    const statusEl = $("xmr-atomic-status");
+    if (statusEl) {
+      statusEl.textContent = "Recovery key downloaded! Confirm backup to reveal your one-time SOL deposit address.";
+    }
+  });
+  $("xmr-gate-confirm-btn")?.addEventListener("click", () => {
+    if (!activeXmrJob) return;
+    xmrBackupConfirmed = true;
+    const gateEl = $("xmr-backup-gate");
+    const revealEl = $("xmr-deposit-reveal");
+    if (gateEl) gateEl.hidden = true;
+    if (revealEl) revealEl.hidden = false;
+    const amt = Number(($("xmr-atomic-amount") as HTMLInputElement | null)?.value.trim() || "0");
+    persistActiveXmrJobSession(activeXmrJob, amt);
+    const statusEl = $("xmr-atomic-status");
+    if (statusEl) {
+      statusEl.textContent = "Backup confirmed — send SOL to the one-time enclave deposit address above.";
+    }
+  });
+
   $("xmr-start-swap-btn")?.addEventListener("click", async () => {
     const btn = $<HTMLButtonElement>("xmr-start-swap-btn");
     const statusEl = $("xmr-atomic-status");
@@ -2244,7 +2320,11 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (statusEl) statusEl.textContent = "Minimum SOL → Native XMR swap is 0.25 SOL (~$15) to clear live BasicSwap P2P maker minimums.";
       return;
     }
-    if (!lastXmrQuote || lastXmrQuote.direction !== "sol_to_xmr") {
+    // Revalidate active quote matches exact current input amount (fixes P1-7 / Codex H9!)
+    if (!lastXmrQuote || lastXmrQuote.direction !== "sol_to_xmr" || Math.abs(lastXmrQuote.inputAmount - amt) > 1e-9) {
+      await refreshXmrAtomicQuote(false);
+    }
+    if (!lastXmrQuote || lastXmrQuote.direction !== "sol_to_xmr" || Math.abs(lastXmrQuote.inputAmount - amt) > 1e-9) {
       if (statusEl) statusEl.textContent = "No live auto-accepting BasicSwap offer matches this amount yet — adjust size to match live P2P depth.";
       return;
     }
@@ -2261,7 +2341,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const prevLabel = btn.textContent || "Start Native XMR Swap";
     try {
       btn.textContent = "Verifying Sapphire PQ enclave key…";
-      if (statusEl) statusEl.textContent = "Checking enclave ML-KEM-768 + X25519 commitment on Oasis Sapphire…";
+      if (statusEl) statusEl.textContent = "Checking enclave ML-KEM-768 + X25519 commitment on Oasis Sapphire (2-RPC quorum)…";
       cachedXmrEnclaveHealth = await fetchAndVerifyXmrEnclaveHealth({
         relayUrl: cfg.xmrRoflRelayUrl,
         sapphireRpcUrl: cfg.sapphireRpcUrl,
@@ -2275,43 +2355,29 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (statusEl) statusEl.textContent = "Encrypting XMR destination locally with ML-KEM-768 + X25519 (4096B pad)…";
 
       const bridgeCoin = lastXmrQuote.bridgeCoin;
+      // Bind minimum acceptable XMR output (-4% slippage floor) & 1h quote expiry inside sealed PQ payload (fixes P1-4!)
+      const minXmrOutPiconero = BigInt(Math.max(0, Math.floor(lastXmrQuote.outputAmount * 0.96 * 1e12)));
+      const quoteExpiresUnix = Math.floor(Date.now() / 1000) + 3_600;
       const submitted = await submitSealedXmrSwapJob({
         health: cachedXmrEnclaveHealth,
         mode: "sol_to_xmr",
         preferredBridgeCoin: bridgeCoin,
         destXmrAddress: checkedDest.address,
         quantumShielded: false,
+        minXmrOutPiconero,
+        quoteExpiresUnix,
       });
       if (!submitted.sapphirePersisted) {
         throw new Error("Enclave did not confirm Sapphire persistence — refusing to show deposit address.");
       }
 
       activeXmrJob = submitted;
-      // Auto-trigger recovery key download BEFORE revealing deposit address (prevents accidental loss on refresh)
-      downloadXmrRecoveryKey(submitted);
       if (inlineDest) inlineDest.value = "";
-      const activeBox = $("xmr-active-swap");
-      if (activeBox) activeBox.hidden = false;
-      const addrEl = $("xmr-job-deposit-addr");
-      if (addrEl) addrEl.textContent = submitted.jobSolIngressAddr;
-      const qrEl = $("xmr-job-deposit-qr");
-      if (qrEl) renderSafeQrSvg(qrEl, submitted.jobSolIngressAddr);
-      const promptEl = $("xmr-job-amount-prompt");
-      if (promptEl) {
-        promptEl.textContent = `Send ${amt} SOL from a self-custody Solana wallet (Phantom, Solflare, Backpack, hardware — NOT an exchange hot wallet) to this one-time enclave address (${bridgeCoin} → BasicSwap Native XMR):`;
-      }
-      const idEl = $("xmr-job-id-val");
-      if (idEl) idEl.textContent = `${submitted.jobId.slice(0, 14)}…${submitted.jobId.slice(-8)}`;
-      const proofEl = $("xmr-job-pq-proof");
-      if (proofEl) {
-        proofEl.textContent = `Sapphire ${cfg.sapphireXmrJobQueueAddress.slice(0, 8)}…${cfg.sapphireXmrJobQueueAddress.slice(-6)} · Verified`;
-      }
-      const pillEl = $("xmr-job-stage-pill");
-      if (pillEl) pillEl.textContent = "Awaiting SOL deposit";
+      // Gate revealing SOL deposit address behind explicit user-gesture backup download (works on iOS Safari & mobile!)
+      renderActiveXmrJobBox(submitted, amt, false);
+      persistActiveXmrJobSession(submitted, amt);
       if (statusEl) {
-        statusEl.textContent = submitted.sapphirePersisted
-          ? "Job persisted on Oasis Sapphire! Download your PQ recovery key and send SOL to begin."
-          : "Job queued on attested enclave! Download your PQ recovery key and send SOL to begin.";
+        statusEl.textContent = "Job persisted on Oasis Sapphire! Step 1: download your PQ recovery key to reveal your SOL deposit address.";
       }
 
       if (xmrJobPollTimer !== undefined) window.clearInterval(xmrJobPollTimer);
@@ -2337,6 +2403,8 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("xmr-job-refresh-btn")?.addEventListener("click", () => void refreshActiveXmrJobStatus());
   $("xmr-job-reset-btn")?.addEventListener("click", () => {
     activeXmrJob = null;
+    xmrBackupConfirmed = false;
+    persistActiveXmrJobSession(null);
     if (xmrJobPollTimer !== undefined) {
       window.clearInterval(xmrJobPollTimer);
       xmrJobPollTimer = undefined;
@@ -2346,6 +2414,81 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
     const statusEl = $("xmr-atomic-status");
     if (statusEl) statusEl.textContent = "Sealed in-browser with ML-KEM-768 + X25519 · never sent in plaintext.";
   });
+
+  // Self-Custodial Sapphire WAL Recovery UI (closes P0-1 zero UI callers for fetchAndOpenXmrWalRecovery!)
+  $("xmr-recovery-fetch-btn")?.addEventListener("click", async () => {
+    const fileInput = $("xmr-recovery-file") as HTMLInputElement | null;
+    const statusEl = $("xmr-recovery-status");
+    const outEl = $("xmr-recovery-output");
+    const copyBtn = $<HTMLButtonElement>("xmr-recovery-copy-btn");
+    if (!fileInput?.files?.length) {
+      if (statusEl) statusEl.textContent = "Select your downloaded neat-xmr-pq-recovery-*.json file first.";
+      return;
+    }
+    try {
+      if (statusEl) statusEl.textContent = "Reading recovery key & querying Oasis Sapphire…";
+      const text = await fileInput.files[0].text();
+      const recovery = JSON.parse(text) as XmrRecoveryKeyExport;
+      if (
+        !recovery?.jobId ||
+        !recovery?.sapphireJobQueue ||
+        !recovery?.userRecoveryX25519SecretHex ||
+        !recovery?.userRecoveryMlKem768SecretHex
+      ) {
+        throw new Error("Invalid recovery JSON — missing required PQ secret key fields.");
+      }
+      const res = await fetchAndOpenXmrWalRecovery({
+        sapphireRpcUrl: cfg.sapphireRpcUrl,
+        recovery,
+      });
+      if (!res.transcript) {
+        if (statusEl) {
+          statusEl.textContent = `Job status=${res.status}, WAL seq=${res.resolvedEpoch}: no pre-Lock-A WAL transcript checkpointed on Sapphire yet (if SOL was not yet bridged, automatic SOL refund applies).`;
+        }
+        if (outEl) outEl.hidden = true;
+        if (copyBtn) copyBtn.hidden = true;
+        return;
+      }
+      lastDecryptedXmrWalJson = JSON.stringify(res.transcript, null, 2);
+      if (outEl) {
+        outEl.textContent = lastDecryptedXmrWalJson;
+        outEl.hidden = false;
+      }
+      if (copyBtn) copyBtn.hidden = false;
+      if (statusEl) {
+        statusEl.textContent = `Decrypted & hash-verified Sapphire WAL (seq ${res.resolvedEpoch}) strictly in browser RAM!`;
+      }
+    } catch (e) {
+      if (statusEl) {
+        statusEl.textContent = e instanceof Error ? e.message : "Failed to decrypt Sapphire WAL.";
+      }
+      if (outEl) outEl.hidden = true;
+      if (copyBtn) copyBtn.hidden = true;
+    }
+  });
+  $("xmr-recovery-copy-btn")?.addEventListener("click", () => {
+    if (!lastDecryptedXmrWalJson) return;
+    void copyTextWithFeedback($<HTMLButtonElement>("xmr-recovery-copy-btn"), lastDecryptedXmrWalJson);
+  });
+
+  // Restore active XMR swap from sessionStorage across accidental page refreshes (fixes P0-1!)
+  try {
+    const savedRaw = sessionStorage.getItem(XMR_ACTIVE_JOB_SESSION_KEY);
+    if (savedRaw) {
+      const parsed = JSON.parse(savedRaw) as {
+        job?: SubmittedXmrSwapJob;
+        amt?: number;
+        backupConfirmed?: boolean;
+      };
+      if (parsed?.job?.jobId && parsed.job.jobSolIngressAddr) {
+        activeXmrJob = parsed.job;
+        renderActiveXmrJobBox(parsed.job, parsed.amt ?? 0, Boolean(parsed.backupConfirmed));
+        xmrJobPollTimer = window.setInterval(() => void refreshActiveXmrJobStatus(), 12_000);
+      }
+    }
+  } catch {
+    // ignore corrupt sessionStorage
+  }
 
   // Monero now lives on its own page (#xmr-page); header button + drawer tab both switch to it.
   $("header-xmr-vault-btn")?.addEventListener("click", () => showPage("xmr"));
@@ -2364,6 +2507,7 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   $("xmr-dir-sell")?.addEventListener("click", () => setXmrDirUi("xmr_to_sol"));
   $("xmr-dir-route")?.addEventListener("click", () => setXmrDirUi("sol_xmr_sol"));
   $("xmr-atomic-amount")?.addEventListener("input", () => {
+    lastXmrQuote = null;
     void refreshXmrAtomicQuote(false);
   });
   $("xmr-quantum-shield")?.addEventListener("change", () => {
@@ -2433,15 +2577,15 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
   depositPollTimer = window.setInterval(() => void pollActiveDepositStatus(), 3_000);
   pollTimer = window.setInterval(() => void pollActiveTransferStatus(), 30_000);
   countdownTimer = window.setInterval(() => updateDepositCountdown(), 1_000);
-  window.addEventListener(
-    "beforeunload",
-    () => {
-      window.clearInterval(depositPollTimer);
-      window.clearInterval(pollTimer);
-      window.clearInterval(countdownTimer);
-    },
-    { once: true },
-  );
+  window.addEventListener("beforeunload", (ev) => {
+    if (activeXmrJob && !xmrBackupConfirmed) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+    window.clearInterval(depositPollTimer);
+    window.clearInterval(pollTimer);
+    window.clearInterval(countdownTimer);
+  });
 
   // Initialize default view
   renderEnclaveDetails(null);
