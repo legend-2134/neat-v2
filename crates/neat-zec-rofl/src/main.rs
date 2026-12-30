@@ -283,6 +283,9 @@ async fn main() -> ExitCode {
                         headers.sort_by_key(|h| if h.lease_epoch > 0 { 0u8 } else { 1u8 });
 
                         for hdr in headers {
+                            // Refresh heartbeat per job so a 30-job burst never trips the 120s health timeout (fixes Claude P1-10!)
+                            let tick_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now_sys);
+                            hb_bg.store(tick_now, Ordering::Relaxed);
                             let jid = hdr.job_id;
                             let cur = cursors_bg
                                 .lock()

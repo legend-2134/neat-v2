@@ -656,16 +656,23 @@ impl LiveZecExecutionDriver {
             .ok_or("spl_bal_parse_err")
     }
 
-    fn has_confirmed_fee_router_tx(&self, ingress_addr: &str) -> bool {
+    /// Verifies that the immutable `neat-fee-router` SBF program (`FJnLdB...QewR`) ALREADY collected
+    /// the full `0.25%` Treasury + `0.25%` Burn fee for `deposit_lamports` on `ingress_addr`
+    /// (closes Claude P0-1 50k-lamport spoof bypass!).
+    fn has_confirmed_full_sbf_fee(&self, ingress_addr: &str, deposit_lamports: u64) -> bool {
+        let min_treasury = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
+        let min_burn = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
         let Ok(sigs) = json_rpc_post(
             &self.solana_rpc_urls,
             "getSignaturesForAddress",
-            json!([ingress_addr, {"limit": 12, "commitment": "confirmed"}]),
+            json!([ingress_addr, {"limit": 16, "commitment": "confirmed"}]),
             10,
         ) else {
             return false;
         };
         let Some(arr) = sigs.as_array() else { return false };
+        let mut total_treasury: i64 = 0;
+        let mut total_burn: i64 = 0;
         for item in arr {
             if !item.get("err").is_none_or(Value::is_null) {
                 continue;
@@ -677,16 +684,39 @@ impl LiveZecExecutionDriver {
                 json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]),
                 10,
             ) {
-                if let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) {
-                    if keys.iter().any(|k| {
-                        k.get("pubkey").and_then(|s| s.as_str()) == Some(NEAT_FEE_ROUTER_PROGRAM_ID)
-                    }) {
-                        return true;
+                let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let key_strs: Vec<&str> = keys
+                    .iter()
+                    .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
+                    .collect();
+                if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID) {
+                    continue;
+                }
+                let (Some(pre), Some(post)) = (
+                    tx.pointer("/meta/preBalances").and_then(|v| v.as_array()),
+                    tx.pointer("/meta/postBalances").and_then(|v| v.as_array()),
+                ) else {
+                    continue;
+                };
+                if let Some(ti) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_TREASURY_SOL_ADDR) {
+                    if let (Some(a), Some(b)) = (pre.get(ti).and_then(|v| v.as_i64()), post.get(ti).and_then(|v| v.as_i64())) {
+                        if b > a {
+                            total_treasury = total_treasury.saturating_add(b - a);
+                        }
+                    }
+                }
+                if let Some(bi) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_BURN_COLLECTOR_SOL_ADDR) {
+                    if let (Some(a), Some(b)) = (pre.get(bi).and_then(|v| v.as_i64()), post.get(bi).and_then(|v| v.as_i64())) {
+                        if b > a {
+                            total_burn = total_burn.saturating_add(b - a);
+                        }
                     }
                 }
             }
         }
-        false
+        total_treasury >= min_treasury && total_burn >= min_burn
     }
 
     fn get_sol_balance(&self, addr: &str) -> Result<u64, &'static str> {
@@ -744,6 +774,7 @@ impl LiveZecExecutionDriver {
         args: &[&str],
         stdin_data: Option<&str>,
         extra_env: Option<(&str, &str)>,
+        single_attempt_no_replay: bool,
     ) -> Result<String, &'static str> {
         fs::create_dir_all(wallet_dir).map_err(|_| "zingo_dir_err")?;
         // Randomize Zcash lightwalletd server order per invocation so we don't always pin index 0!
@@ -753,6 +784,10 @@ impl LiveZecExecutionDriver {
             OsRng.fill_bytes(&mut r);
             let j = (u64::from_le_bytes(r) as usize) % (i + 1);
             servers.swap(i, j);
+        }
+        if single_attempt_no_replay && servers.len() > 1 {
+            // NEVER replay a spend/quicksend stdin script across fallback servers (closes Claude P0-5 double-send!)
+            servers.truncate(1);
         }
         let mut last_err = "zingo_all_indexers_failed";
         for srv in &servers {
@@ -824,7 +859,11 @@ impl LiveZecExecutionDriver {
     }
 
     fn run_zingo_cmd(&self, wallet_dir: &Path, waitsync: bool, args: &[&str], stdin_data: Option<&str>) -> Result<String, &'static str> {
-        self.run_zingo_cmd_with_env(wallet_dir, waitsync, args, stdin_data, None)
+        self.run_zingo_cmd_with_env(wallet_dir, waitsync, args, stdin_data, None, false)
+    }
+
+    fn run_zingo_broadcast_once(&self, wallet_dir: &Path, stdin_data: &str) -> Result<String, &'static str> {
+        self.run_zingo_cmd_with_env(wallet_dir, false, &[], Some(stdin_data), None, true)
     }
 }
 
@@ -1013,6 +1052,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                 &["--birthday", &bday_s, "addresses"],
                 None,
                 Some(("ZINGO_SEED", det_mnemonic.as_str())),
+                false,
             )?
         } else {
             self.run_zingo_cmd(&wdir, false, &["addresses"], None)?
@@ -1086,10 +1126,10 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         std::thread::sleep(Duration::from_secs(jitter_secs));
 
         let fee_50bps = (deposit_lamports * NEAT_TOTAL_FEE_BPS) / 10_000;
-        let fee_already_paid = self.has_confirmed_fee_router_tx(&ingress_addr);
+        let fee_already_paid = self.has_confirmed_full_sbf_fee(&ingress_addr, deposit_lamports);
+        let cur_sol_bal = self.get_sol_balance(&ingress_addr).unwrap_or(deposit_lamports);
         let swap_budget = if fee_already_paid {
-            let cur_bal = self.get_sol_balance(&ingress_addr).unwrap_or(deposit_lamports);
-            cur_bal.saturating_sub(fee_split_reserve)
+            cur_sol_bal.saturating_sub(fee_split_reserve)
         } else {
             deposit_lamports
                 .saturating_sub(fee_50bps)
@@ -1158,10 +1198,11 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             }
             ZecIngressRail::HybridJupiterOmni => {
                 let mint_pk = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
-                // Crash-recovery idempotency: if ingress already holds Omni-ZEC SPL from a prior
-                // pre-crash attempt, skip fee-split + Jupiter and complete the 1Click 1:1 transfer!
+                // Crash-recovery idempotency (hardened against Claude P0-2 Omni-ZEC fee-bypass & $1 griefing!):
+                // ONLY skip fee-split + Jupiter if the FULL 0.50% SBF fee was already paid on-chain AND
+                // ingress SOL was already spent by our prior Jupiter swap (`cur_sol_bal < deposit_lamports / 2`)!
                 let existing_zats = self.get_spl_balance_zats(&ingress_pk, &mint_pk).unwrap_or(0);
-                let (fee_sig, exact_zats) = if existing_zats >= 100_000 {
+                let (fee_sig, exact_zats) = if fee_already_paid && existing_zats >= 100_000 && cur_sol_bal < deposit_lamports / 2 {
                     ("resumed_post_jupiter".to_string(), existing_zats)
                 } else {
                     // Enforce user's `min_zec_out_zats` slippage floor BEFORE executing fee-split or Jupiter swap (fixes P0-6!)
@@ -1334,12 +1375,15 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         is_final_drain: bool,
     ) -> Result<(String, String), &'static str> {
         let wdir = self.derive_job_wallet_dir(job_id);
+        // Sync separately first, then broadcast `--nosync` ONCE on a single server so timeout/retry
+        // can NEVER double-spend an exit leg across fallback servers (closes Claude P0-5!).
+        let _ = self.run_zingo_cmd(&wdir, true, &["balance"], None)?;
         let script = if is_final_drain {
             format!("send_all_shielded_funds {tex1_addr}\nconfirm\nquit\n")
         } else {
             format!("quicksend {tex1_addr} {amount_zats}\nquit\n")
         };
-        let out = self.run_zingo_cmd(&wdir, true, &[], Some(&script))?;
+        let out = self.run_zingo_broadcast_once(&wdir, &script)?;
         // Strictly parse JSON `{"txids": [...]}` rather than scraping arbitrary 64-hex lines (fixes P1-4!)
         let mut txids: Vec<String> = Vec::new();
         if let Some(v) = extract_json_block(&out) {

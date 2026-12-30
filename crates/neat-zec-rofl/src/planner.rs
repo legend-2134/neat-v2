@@ -124,11 +124,11 @@ pub fn quantization_grid_for_zats(distributable_zats: u64) -> (u64, u64) {
     } else if distributable_zats < 25_000_000 {
         // 0.02 .. 0.25 ZEC (~$19 .. $240): 0.001 ZEC leg step, 0.005 ZEC total bucket
         (QUANT_LEG_STEP_STANDARD_ZATS, 500_000)
-    } else if distributable_zats < 250_000_000 {
-        // 0.25 .. 2.5 ZEC (~$240 .. $2,400): 0.001 ZEC leg step, 0.01 ZEC total bucket
+    } else if distributable_zats < 1_000_000_000 {
+        // 0.25 .. 10.0 ZEC (~$240 .. $9,400): 0.001 ZEC leg step, 0.01 ZEC total bucket
         (QUANT_LEG_STEP_STANDARD_ZATS, 1_000_000)
     } else {
-        // >= 2.5 ZEC ($2,400+): 0.01 ZEC leg step, 0.05 ZEC total bucket
+        // >= 10.0 ZEC ($9,400+): 0.01 ZEC leg step, 0.05 ZEC total bucket
         (1_000_000, 5_000_000)
     }
 }
