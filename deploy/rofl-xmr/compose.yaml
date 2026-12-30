@@ -4,7 +4,7 @@
 
 services:
   neat-xmr-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:6be34d34778880988e5562a523f25d316e0645b3b246ced4b2de8efcad2837c1"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:adf5da3167ae389749df90f4ba72a4ecbe15f4f94d46a516498c3cfa20c694e3"
     platform: linux/amd64
     user: "0:0"
     restart: always
