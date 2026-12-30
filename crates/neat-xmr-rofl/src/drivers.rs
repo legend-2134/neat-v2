@@ -1726,8 +1726,13 @@ impl LiveBasicSwapDriver {
         let (ltc_ok, ltc_s) = parse_sync("/LTC/synced");
         let (btc_ok, btc_s) = parse_sync("/BTC/synced");
         let Ok(o_resp) = agent
-            .get(&format!("{}/json/offers", self.basicswap_url))
-            .call()
+            .post(&format!("{}/json/offers", self.basicswap_url))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "coin_from": "xmr",
+                "active": "active",
+                "limit": 200,
+            }))
         else {
             return (false, format!("xmr={xmr_s} ltc={ltc_s} btc={btc_s} offers=unreachable"));
         };
