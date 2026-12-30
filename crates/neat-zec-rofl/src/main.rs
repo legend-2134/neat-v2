@@ -197,7 +197,7 @@ async fn main() -> ExitCode {
         oneclick_api_base: cli.oneclick_api_base.clone(),
         jupiter_api_base: cli.jupiter_api_base.clone(),
     };
-    let exit_gas_sponsor_sol = exec_driver.exit_gas_sponsor_address();
+    let exit_gas_sponsor_sol = "none_direct_native_sol".to_string();
 
     let initial_cursors = cursor_store.load();
     let mut initial_finalizer = CoarseFinalizeBatcher::default();

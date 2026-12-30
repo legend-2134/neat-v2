@@ -645,7 +645,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     }
                     let (t1, tex1) = exec.request_oneclick_egress_leg(
                         leg.amount_zats,
-                        &leg.exit_eoa_sol_addr,
+                        dest_sol,
                         &leg.refund_u1_addr,
                     )?;
                     leg.oneclick_out_t1 = t1;

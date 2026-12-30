@@ -38,8 +38,10 @@ pub const QUANT_LEG_STEP_MICRO_ZATS: u64 = 50_000; // 0.0005 ZEC
 pub const DWELL_EPOCH_GRID_SECS: u64 = 1_800;
 
 /// Privacy dwell window bounds (uniform CSPRNG offset AFTER the shared 30-min UTC dwell epoch base).
+/// `MAX_DWELL_SECS = 2700` (45m) intentionally overlaps adjacent 30-min epoch windows by 15m so
+/// boundary-straddling transfers merge instead of partitioning cleanly!
 pub const MIN_DWELL_SECS: u64 = 0;
-pub const MAX_DWELL_SECS: u64 = 1_800; // uniform [0..30m] after shared epoch boundary
+pub const MAX_DWELL_SECS: u64 = 2_700; // uniform [0..45m] after shared 30m epoch boundary
 /// Inter-leg stagger bounds (seconds between consecutive multi-leg exits).
 pub const MIN_STAGGER_SECS: u64 = 180; // 3 min
 pub const MAX_STAGGER_SECS: u64 = 900; // 15 min

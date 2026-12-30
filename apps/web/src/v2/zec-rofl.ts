@@ -34,6 +34,8 @@ function bytesToHex(bytes: Uint8Array): string {
 
 export type ZecRouteMode = "sol_to_zec" | "sol_zec_sol";
 
+export const NEAT_FEE_ROUTER_PROGRAM_ID = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
+export const NEAT_ZEC_FEE_BPS = 50; // 0.25% Treasury + 0.25% $Neat Burn (immutable Solana SBF!)
 export const OMNI_ZEC_SOL_MINT = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const ONE_CLICK_NATIVE_ZEC_ASSET = "nep141:zec.omft.near";
@@ -251,7 +253,7 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
     zingoReady: Boolean(h.zingo_ready),
     workerHealthy: Boolean(h.worker_healthy),
     supportedModes: h.supported_modes || ["sol_to_zec", "sol_zec_sol"],
-    feeBpsTotal: h.fee_bps_total ?? 30,
+    feeBpsTotal: h.fee_bps_total ?? NEAT_ZEC_FEE_BPS,
     onChainCommitmentVerified: true,
   };
 }
@@ -266,7 +268,7 @@ export async function fetchLiveZecHybridQuote(params: {
 }): Promise<ZecLiveQuote> {
   const fetcher = params.fetchImpl ?? fetch;
   const lamports = Math.floor(params.amountSol * 1e9);
-  const netLamports = Math.floor(lamports * 0.997);
+  const netLamports = Math.floor(lamports * 0.995); // 0.50% immutable SBF fee (0.25% Treasury + 0.25% Burn)
 
   const jupIn = (await fetcher(
     `https://lite-api.jup.ag/swap/v1/quote?inputMint=${WSOL_MINT}&outputMint=${OMNI_ZEC_SOL_MINT}&amount=${netLamports}&slippageBps=50`,
@@ -282,16 +284,16 @@ export async function fetchLiveZecHybridQuote(params: {
 
   if (params.mode === "sol_to_zec") {
     const outZec = shieldedZats / 1e8;
-    const costBps = Math.round(((params.amountSol * 0.003 * (usdVal / Math.max(params.amountSol, 1e-6)) + 0.24) / Math.max(usdVal, 1)) * 10_000);
+    const costBps = Math.round(((params.amountSol * 0.005 * (usdVal / Math.max(params.amountSol, 1e-6)) + 0.24) / Math.max(usdVal, 1)) * 10_000);
     return {
       mode: "sol_to_zec",
       inputSol: params.amountSol,
       estimatedOutput: outZec,
       outputSymbol: "ZEC",
-      estimatedCostBps: Math.max(30, costBps),
+      estimatedCostBps: Math.max(50, costBps),
       estimatedMinutes: 3,
       recommendedSplits: 1,
-      railLabel: "Hybrid Jupiter + 1Click 1:1 → Ironwood u1",
+      railLabel: "Immutable SBF (0.50%) + Jupiter + 1Click 1:1 → Ironwood u1",
     };
   }
 
@@ -301,9 +303,9 @@ export async function fetchLiveZecHybridQuote(params: {
     `https://lite-api.jup.ag/swap/v1/quote?inputMint=${OMNI_ZEC_SOL_MINT}&outputMint=${WSOL_MINT}&amount=${Math.floor(afterTexZats / splits)}&slippageBps=50`,
     { signal: AbortSignal.timeout(12_000) },
   ).then((r) => r.json())) as { outAmount?: string };
-  const legOutSol = Number(jupOut.outAmount || "0") / 1e9;
+  const legOutSol = (Number(jupOut.outAmount || "0") / 1e9) * 0.9975; // ~25 bps direct 1Click ZEC->SOL spread
   const totalOutSol = legOutSol * splits;
-  const totalCostBps = Math.max(30, Math.round(((params.amountSol - totalOutSol) / params.amountSol) * 10_000));
+  const totalCostBps = Math.max(50, Math.round(((params.amountSol - totalOutSol) / params.amountSol) * 10_000));
 
   return {
     mode: "sol_zec_sol",
@@ -313,7 +315,7 @@ export async function fetchLiveZecHybridQuote(params: {
     estimatedCostBps: totalCostBps,
     estimatedMinutes: splits === 1 ? 15 : 25 + splits * 6,
     recommendedSplits: splits,
-    railLabel: `Ironwood $4.1B Pool (${splits}× ZIP-320 TEX splits)`,
+    railLabel: `Ironwood $4.1B Pool (${splits}× Direct Native SOL exits)`,
   };
 }
 
