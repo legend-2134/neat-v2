@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use bip0039::{Count, English, Mnemonic};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use serde_json::{json, Value};
@@ -43,7 +44,89 @@ use crate::zcash_addr::{t1_to_tex1, validate_shielded_ironwood_u1};
 const TOKEN_PROGRAM_ID_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const ATA_PROGRAM_ID_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
-const EXIT_EOA_GAS_SPONSOR_LAMPORTS: u64 = 4_000_000; // 0.004 SOL micro-gas float (reclaimed via ATA close)
+const EXIT_EOA_GAS_SPONSOR_LAMPORTS: u64 = 4_000_000; // 0.004 SOL micro-gas float (reclaimed via ATA close + repay)
+const ATA_RENT_ESTIMATE_LAMPORTS: u64 = 2_039_280;
+
+/// Verified baseline U.S. Treasury OFAC SDN Solana addresses (always enforced fail-closed).
+const SEED_OFAC_SOLANA_ADDRESSES: &[&str] = &[
+    "42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi",
+    "6wjqWWra8ombzaw6VHrG5xpQ972jCYF6bbHiFCbWmr4U",
+    "Fc1EwQUZyTEagaDvA1utHXCcZNyG1x2PLt2DfNu1cJdH",
+    "FuCC7GoYwt5TsNTjWL23Xx9UKCvC18chjMEFPL3vJDCC",
+];
+
+const GOPLUS_BLOCK_FIELDS: &[&str] = &[
+    "sanctioned",
+    "cybercrime",
+    "money_laundering",
+    "financial_crime",
+    "stealing_attack",
+    "phishing_activities",
+    "darkweb_transactions",
+    "blackmail_activities",
+    "blacklist_doubt",
+    "mixer",
+    "honeypot_related_address",
+    "malicious_mining_activities",
+];
+
+/// Fail-closed Solana origin screening (OFAC SDN floor + GoPlus Malicious Address Security API).
+pub fn screen_solana_origin_clean(addr: &str) -> Result<bool, &'static str> {
+    let trimmed = addr.trim();
+    if SEED_OFAC_SOLANA_ADDRESSES.iter().any(|&s| s == trimmed) {
+        return Ok(false);
+    }
+    let url = format!("https://api.gopluslabs.io/api/v1/address_security/{trimmed}?chain_id=solana");
+    let resp = http_agent(10)
+        .get(&url)
+        .call()
+        .map_err(|_| "goplus_screen_unreachable")?
+        .into_json::<Value>()
+        .map_err(|_| "goplus_screen_bad_json")?;
+    let Some(res) = resp.get("result").and_then(|v| v.as_object()) else {
+        return Err("goplus_screen_missing_result");
+    };
+    for &field in GOPLUS_BLOCK_FIELDS {
+        if let Some(val) = res.get(field) {
+            if val.as_str() == Some("1") || val.as_bool() == Some(true) || val.as_u64() == Some(1) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Derives a deterministic 24-word BIP-39 English mnemonic strictly for one isolated ZEC job
+/// from `HKDF(zec_master_seed, job_id)` so any ROFL replica recovers the exact same Ironwood wallet.
+pub fn derive_deterministic_job_zec_mnemonic(
+    zec_master_seed: &[u8; 32],
+    job_id: &[u8; 32],
+) -> Result<Zeroizing<String>, &'static str> {
+    let hk = Hkdf::<Sha256>::new(Some(b"neat-zec-ironwood-job-bip39-v1"), zec_master_seed);
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    hk.expand(job_id, &mut *entropy).map_err(|_| "zec_mnemonic_hkdf_err")?;
+    let m = Mnemonic::<English>::from_entropy(*entropy).map_err(|_| "zec_bip39_err")?;
+    let _ = Count::Words24;
+    Ok(Zeroizing::new(m.phrase().to_string()))
+}
+
+/// Parses `zingolib-cli recovery_info` human-readable block (`seed phrase: ...` and `birthday: ...`).
+pub fn parse_zingo_recovery_info(stdout: &str) -> (String, u64) {
+    let mut seed = String::new();
+    let mut bday = 0u64;
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("seed phrase:") {
+            seed = rest.trim().to_string();
+        } else if let Some(rest) = t.strip_prefix("birthday:") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                bday = v;
+            }
+        }
+    }
+    (seed, bday)
+}
 
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -516,7 +599,7 @@ impl LiveZecExecutionDriver {
         let sig_val = json_rpc_post(
             &self.solana_rpc_urls,
             "sendTransaction",
-            json!([b64, {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed", "maxRetries": 3}]),
+            json!([b64, {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed", "maxRetries": 0}]),
             15,
         )?;
         let sig = sig_val.as_str().ok_or("sol_send_bad_sig")?.to_string();
@@ -542,6 +625,13 @@ impl LiveZecExecutionDriver {
                     }
                 }
             }
+            // Rebroadcast across RPC endpoints until confirmed (prevents public RPC leader drops)
+            let _ = json_rpc_post(
+                &self.solana_rpc_urls,
+                "sendTransaction",
+                json!([&b64, {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
+                8,
+            );
         }
         Err("sol_tx_confirm_timeout")
     }
@@ -609,7 +699,14 @@ impl LiveZecExecutionDriver {
         self.send_and_confirm_sol_tx(&signed)
     }
 
-    fn run_zingo_cmd(&self, wallet_dir: &Path, waitsync: bool, args: &[&str], stdin_data: Option<&str>) -> Result<String, &'static str> {
+    fn run_zingo_cmd_with_env(
+        &self,
+        wallet_dir: &Path,
+        waitsync: bool,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        extra_env: Option<(&str, &str)>,
+    ) -> Result<String, &'static str> {
         fs::create_dir_all(wallet_dir).map_err(|_| "zingo_dir_err")?;
         let mut last_err = "zingo_all_indexers_failed";
         for srv in &self.zcash_indexer_urls {
@@ -620,6 +717,9 @@ impl LiveZecExecutionDriver {
                 .arg(srv)
                 .arg("--chain")
                 .arg("mainnet");
+            if let Some((k, v)) = extra_env {
+                cmd.env(k, v);
+            }
             if waitsync {
                 cmd.arg("--waitsync");
             } else {
@@ -653,6 +753,10 @@ impl LiveZecExecutionDriver {
             last_err = "zingo_nonzero_exit";
         }
         Err(last_err)
+    }
+
+    fn run_zingo_cmd(&self, wallet_dir: &Path, waitsync: bool, args: &[&str], stdin_data: Option<&str>) -> Result<String, &'static str> {
+        self.run_zingo_cmd_with_env(wallet_dir, waitsync, args, stdin_data, None)
     }
 }
 
@@ -770,10 +874,12 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         if origin_addr.is_empty() {
             return Ok(None);
         }
+        // Fail-closed Solana OFAC SDN + GoPlus compliance screening!
+        let compliance_passed = screen_solana_origin_clean(&origin_addr)?;
         Ok(Some(SolanaIngressDeposit {
             lamports: bal,
             origin_solana_addr: origin_addr,
-            compliance_passed: true,
+            compliance_passed,
         }))
     }
 
@@ -786,7 +892,31 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
 
     fn ensure_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) -> Result<(String, u64, String), &'static str> {
         let wdir = self.derive_job_wallet_dir(job_id);
-        let addr_out = self.run_zingo_cmd(&wdir, true, &["addresses"], None)?;
+        let det_mnemonic = derive_deterministic_job_zec_mnemonic(&self.zec_master_seed, job_id)?;
+        let wallet_dat = wdir.join("zingo-wallet.dat");
+        // If wallet does not exist yet, initialize deterministically via ZINGO_SEED env var (never argv!)
+        let addr_out = if !wallet_dat.exists() {
+            // Probe current chain tip first so birthday is strictly recent (~20 blocks back, <1s sync!)
+            let tip_bday = self
+                .run_zingo_cmd(&wdir, false, &["info"], None)
+                .ok()
+                .and_then(|s| extract_json_block(&s))
+                .and_then(|v| v.get("latest_block_height").and_then(|n| n.as_u64()))
+                .map(|h| h.saturating_sub(25))
+                .unwrap_or(3_731_400);
+            let bday_s = tip_bday.to_string();
+            // Clear any temp dir created during info probe before deterministic seed init
+            let _ = fs::remove_dir_all(&wdir);
+            self.run_zingo_cmd_with_env(
+                &wdir,
+                true,
+                &["--birthday", &bday_s, "addresses"],
+                None,
+                Some(("ZINGO_SEED", det_mnemonic.as_str())),
+            )?
+        } else {
+            self.run_zingo_cmd(&wdir, false, &["addresses"], None)?
+        };
         let addrs_v = extract_json_block(&addr_out).ok_or("zingo_addresses_parse_err")?;
         let u1 = addrs_v
             .as_array()
@@ -798,18 +928,13 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         validate_shielded_ironwood_u1(&u1)?;
 
         let rec_out = self.run_zingo_cmd(&wdir, false, &["recovery_info"], None)?;
-        let rec_v = extract_json_block(&rec_out).ok_or("zingo_recovery_parse_err")?;
-        let mnemonic = rec_v
-            .get("seed_phrase")
-            .or_else(|| rec_v.get("seed"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let bday = rec_v
-            .get("birthday")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        Ok((mnemonic, bday, u1))
+        let (parsed_seed, bday) = parse_zingo_recovery_info(&rec_out);
+        let final_seed = if !parsed_seed.is_empty() {
+            parsed_seed
+        } else {
+            det_mnemonic.to_string()
+        };
+        Ok((final_seed, bday, u1))
     }
 
     fn execute_sol_ingress_to_ironwood(
@@ -882,17 +1007,24 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                 Ok((sig, rail, dep_addr))
             }
             ZecIngressRail::HybridJupiterOmni => {
-                // Step 1: Deduct 0.30% SOL fee (0.15% Treasury + 0.15% Buyback), retaining 99.70% for Jupiter
-                let bh0 = self.latest_sol_blockhash()?;
-                let (fee_tx, _) = build_signed_sol_fee_only_tx(&ingress_key, &bh0, deposit_lamports)?;
-                let fee_sig = self.send_and_confirm_sol_tx(&fee_tx)?;
-                let post_bal = self.get_sol_balance(&ingress_addr)?;
-                let jup_lamports = post_bal.saturating_sub(fee_split_reserve);
-                let quote = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, jup_lamports, 100)?;
-                let _jup_sig = self.jupiter_execute_swap(&quote, &ingress_sk)?;
-
                 let mint_pk = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
-                let exact_zats = self.get_spl_balance_zats(&ingress_pk, &mint_pk)?;
+                // Crash-recovery idempotency: if ingress already holds Omni-ZEC SPL from a prior
+                // pre-crash attempt, skip fee-split + Jupiter and complete the 1Click 1:1 transfer!
+                let existing_zats = self.get_spl_balance_zats(&ingress_pk, &mint_pk).unwrap_or(0);
+                let (fee_sig, exact_zats) = if existing_zats >= 100_000 {
+                    ("resumed_post_jupiter".to_string(), existing_zats)
+                } else {
+                    // Step 1: Deduct 0.30% SOL fee (0.15% Treasury + 0.15% Buyback), retaining 99.70% for Jupiter
+                    let bh0 = self.latest_sol_blockhash()?;
+                    let (fee_tx, _) = build_signed_sol_fee_only_tx(&ingress_key, &bh0, deposit_lamports)?;
+                    let fsig = self.send_and_confirm_sol_tx(&fee_tx)?;
+                    let post_bal = self.get_sol_balance(&ingress_addr)?;
+                    let jup_lamports = post_bal.saturating_sub(fee_split_reserve);
+                    let quote = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, jup_lamports, 100)?;
+                    let _jup_sig = self.jupiter_execute_swap(&quote, &ingress_sk)?;
+                    let z = self.get_spl_balance_zats(&ingress_pk, &mint_pk)?;
+                    (fsig, z)
+                };
                 if exact_zats < 100_000 {
                     return Err("omni_zec_balance_too_low");
                 }
@@ -1077,14 +1209,36 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let quote = self.jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, zats, 100)?;
         let _jup_sig = self.jupiter_execute_swap(&quote, &exit_sk)?;
 
-        // 4. Close empty Omni-ZEC ATA returning ~0.002039 SOL rent back to shared sponsor!
+        // 4. Close empty Omni-ZEC ATA returning ~0.002039 SOL rent back to shared sponsor,
+        //    then repay remaining micro-gas advance (~0.00196 SOL) so sponsor stays 100% self-sustaining
+        //    WITHOUT putting any sponsor address in the user's final payout tx!
+        let mut rent_returned = 0u64;
         if let Ok(bh_c) = self.latest_sol_blockhash() {
             if let Ok(close_tx) = build_spl_close_ata_tx(&exit_sk, &mint_pk, &sponsor_pk, &bh_c) {
-                let _ = self.send_and_confirm_sol_tx(&close_tx);
+                if self.send_and_confirm_sol_tx(&close_tx).is_ok() {
+                    rent_returned = ATA_RENT_ESTIMATE_LAMPORTS;
+                }
+            }
+        }
+        let repay_rem = EXIT_EOA_GAS_SPONSOR_LAMPORTS.saturating_sub(rent_returned);
+        let mid_bal = self.get_sol_balance(&exit_addr).unwrap_or(0);
+        if repay_rem > 0 && mid_bal > repay_rem + 2_000_000 {
+            if let Ok(bh_r) = self.latest_sol_blockhash() {
+                let mut r_data = Vec::with_capacity(12);
+                r_data.extend_from_slice(&2u32.to_le_bytes());
+                r_data.extend_from_slice(&repay_rem.to_le_bytes());
+                let r_keys = vec![
+                    (exit_pk, true, true),
+                    (sponsor_pk, false, true),
+                    (SYSTEM_PROGRAM_ID, false, false),
+                ];
+                if let Ok(r_tx) = build_and_sign_sol_legacy_tx(&exit_sk, &bh_r, r_keys, vec![(2, vec![0, 1], r_data)]) {
+                    let _ = self.send_and_confirm_sol_tx(&r_tx);
+                }
             }
         }
 
-        // 5. Sweep net SOL from fresh exit EOA -> user's dest_sol_addr (zero dust left behind!)
+        // 5. Sweep net SOL from fresh exit EOA -> user's dest_sol_addr (zero Neat tags, zero dust!)
         let final_exit_bal = self.get_sol_balance(&exit_addr)?;
         let send_lamports = final_exit_bal.saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS);
         if send_lamports == 0 {

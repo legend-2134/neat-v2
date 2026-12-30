@@ -123,6 +123,40 @@ pub fn validate_x25519_public_key(pk: &[u8; 32]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Full-transcript hybrid KEM combiner matching `apps/web/src/v2/pq-seal.ts` bit-for-bit:
+///   `ikm  = mlkem_ss[32] || x25519_ss[32]`
+///   `info = eph_x25519_pub[32] || rx_x25519_pub[32] || SHA256(mlkem_ct)[32] || SHA256(rx_mlkem_pk)[32] || version[1] || ctx_tag`
+fn derive_hybrid_pq_aead_key(
+    ml_kem_ss: &[u8],
+    x25519_ss: &[u8; 32],
+    eph_x25519_pub: &[u8; 32],
+    rx_x25519_pub: &[u8; 32],
+    ml_kem_ct: &[u8],
+    rx_ml_kem_pk: &[u8],
+    ctx: PqEnvelopeContext,
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    if ml_kem_ss.len() != 32 {
+        return Err("mlkem_ss_bad_len");
+    }
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(ml_kem_ss);
+    ikm[32..].copy_from_slice(x25519_ss);
+
+    let tag = ctx.tag_bytes();
+    let mut info = Vec::with_capacity(128 + 1 + tag.len());
+    info.extend_from_slice(eph_x25519_pub);
+    info.extend_from_slice(rx_x25519_pub);
+    info.extend_from_slice(&Sha256::digest(ml_kem_ct));
+    info.extend_from_slice(&Sha256::digest(rx_ml_kem_pk));
+    info.push(PQ_HYBRID_ENVELOPE_VERSION);
+    info.extend_from_slice(tag);
+
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_PQ_SALT), &*ikm);
+    let mut aes_key = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *aes_key).map_err(|_| "hkdf_aes_err")?;
+    Ok(aes_key)
+}
+
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
     let mut k = Keccak::v256();
     k.update(data);
@@ -223,20 +257,16 @@ impl HybridPqKeypair {
         let ct_arr: Ciphertext<MlKem768> = kem_ct_slice.try_into().map_err(|_| "mlkem_ct_len_err")?;
         let ss_mlkem = dk.decapsulate(&ct_arr).map_err(|_| "mlkem_decap_err")?;
 
-        let mut ikm = Zeroizing::new(Vec::with_capacity(64 + 32 + 32 + MLKEM768_CIPHERTEXT_BYTES));
-        ikm.extend_from_slice(ss_mlkem.as_slice());
-        ikm.extend_from_slice(ss_x_bytes.as_slice());
-        ikm.extend_from_slice(&eph_pk_bytes);
-        ikm.extend_from_slice(&self.public_key.x25519_public_key);
-        ikm.extend_from_slice(kem_ct_slice);
+        let aes_key = derive_hybrid_pq_aead_key(
+            ss_mlkem.as_slice(),
+            &ss_x_bytes,
+            &eph_pk_bytes,
+            &self.public_key.x25519_public_key,
+            kem_ct_slice,
+            &self.public_key.ml_kem768_public_key,
+            ctx,
+        )?;
         ss_x_bytes.zeroize();
-
-        let hk = Hkdf::<Sha256>::new(Some(HKDF_PQ_SALT), &ikm);
-        let mut aes_key = Zeroizing::new([0u8; 32]);
-        let mut info = Vec::with_capacity(32 + ctx.tag_bytes().len());
-        info.extend_from_slice(job_id);
-        info.extend_from_slice(ctx.tag_bytes());
-        hk.expand(&info, &mut *aes_key).map_err(|_| "hkdf_aes_err")?;
 
         let cipher = Aes256Gcm::new_from_slice(&*aes_key).map_err(|_| "aes_init_err")?;
         let aad = build_context_aad(job_id, ctx);
@@ -294,6 +324,9 @@ pub fn unpad_constant_plaintext(padded: &[u8]) -> Result<Vec<u8>, &'static str> 
     if len == 0 || 4 + len > padded.len() {
         return Err("padded_plaintext_bad_len");
     }
+    if !padded[4 + len..].iter().all(|&b| b == 0) {
+        return Err("non_canonical_trailing_padding");
+    }
     Ok(padded[4..4 + len].to_vec())
 }
 
@@ -328,20 +361,16 @@ pub fn seal_hybrid_pq(
     let ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_arr);
     let (kem_ct, ss_mlkem) = ek.encapsulate(&mut OsRng).map_err(|_| "mlkem_encap_err")?;
 
-    let mut ikm = Zeroizing::new(Vec::with_capacity(64 + 32 + 32 + MLKEM768_CIPHERTEXT_BYTES));
-    ikm.extend_from_slice(ss_mlkem.as_slice());
-    ikm.extend_from_slice(ss_x_bytes.as_slice());
-    ikm.extend_from_slice(eph_pk.as_bytes());
-    ikm.extend_from_slice(&recipient.x25519_public_key);
-    ikm.extend_from_slice(kem_ct.as_slice());
+    let aes_key = derive_hybrid_pq_aead_key(
+        ss_mlkem.as_slice(),
+        &ss_x_bytes,
+        eph_pk.as_bytes(),
+        &recipient.x25519_public_key,
+        kem_ct.as_slice(),
+        &recipient.ml_kem768_public_key,
+        ctx,
+    )?;
     ss_x_bytes.zeroize();
-
-    let hk = Hkdf::<Sha256>::new(Some(HKDF_PQ_SALT), &ikm);
-    let mut aes_key = Zeroizing::new([0u8; 32]);
-    let mut info = Vec::with_capacity(32 + ctx.tag_bytes().len());
-    info.extend_from_slice(job_id);
-    info.extend_from_slice(ctx.tag_bytes());
-    hk.expand(&info, &mut *aes_key).map_err(|_| "hkdf_aes_err")?;
 
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);

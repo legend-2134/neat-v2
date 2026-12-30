@@ -317,4 +317,77 @@ mod tests {
         assert!(batcher.ready_batch(100 * 900 + 899).is_empty());
         assert_eq!(batcher.ready_batch(101 * 900).len(), 1);
     }
+
+    #[test]
+    fn test_deterministic_job_zec_mnemonic_and_ofac_floor() {
+        let master = [0x99u8; 32];
+        let j1 = [0x11u8; 32];
+        let j2 = [0x22u8; 32];
+        let m1a = crate::drivers::derive_deterministic_job_zec_mnemonic(&master, &j1).unwrap();
+        let m1b = crate::drivers::derive_deterministic_job_zec_mnemonic(&master, &j1).unwrap();
+        let m2 = crate::drivers::derive_deterministic_job_zec_mnemonic(&master, &j2).unwrap();
+        assert_eq!(m1a.as_str(), m1b.as_str());
+        assert_ne!(m1a.as_str(), m2.as_str());
+        assert_eq!(m1a.split_whitespace().count(), 24);
+
+        let (seed, bday) = crate::drivers::parse_zingo_recovery_info(
+            "Wallet backup info:\n{\n    seed phrase: alpha beta gamma\n    birthday: 3731465\n    no_of_accounts: 1\n}\n",
+        );
+        assert_eq!(seed, "alpha beta gamma");
+        assert_eq!(bday, 3_731_465);
+
+        // OFAC SDN floor MUST fail closed offline (no network hit needed for seed list!)
+        assert_eq!(
+            crate::drivers::screen_solana_origin_clean("42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi").unwrap(),
+            false
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_zingo_deterministic_wallet_and_replica_recovery() {
+        let zingo_bin = std::path::PathBuf::from(
+            "/home/qwen/xmr-sol-ptlc/spikes/zcash-shielded-bridge/zingolib/target/release/zingolib-cli",
+        );
+        assert!(zingo_bin.exists(), "zingolib-cli release binary missing");
+        let dir1 = std::env::temp_dir().join(format!("neat_zec_live_r1_{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("neat_zec_live_r2_{}", std::process::id()));
+        let make_drv = |root: std::path::PathBuf| crate::drivers::LiveZecExecutionDriver {
+            solana_rpc_urls: vec!["https://solana-rpc.publicnode.com".to_string()],
+            zingo_cli_bin: zingo_bin.clone(),
+            zcash_indexer_urls: vec!["https://zec.rocks:443".to_string()],
+            wallets_root_dir: root,
+            ingress_sol_seed: EnclaveSolIngressSeed::from_bytes([0x11; 32]),
+            exit_sol_seed: zeroize::Zeroizing::new([0x22; 32]),
+            exit_gas_sponsor_sk: zeroize::Zeroizing::new([0x33; 32]),
+            zec_master_seed: zeroize::Zeroizing::new([0x44; 32]),
+            oneclick_api_base: "https://1click.chaindefuser.com".to_string(),
+            jupiter_api_base: "https://lite-api.jup.ag".to_string(),
+        };
+        let job_id = [0xAB; 32];
+        let mut drv1 = make_drv(dir1.clone());
+        let mut drv2 = make_drv(dir2.clone());
+
+        let (m1, b1, u1_a) = drv1.ensure_per_job_ironwood_wallet(&job_id).unwrap();
+        let (m2, b2, u1_b) = drv2.ensure_per_job_ironwood_wallet(&job_id).unwrap();
+
+        // Replica 1 & Replica 2 MUST deterministically derive the EXACT SAME shielded-only Ironwood u1 & mnemonic!
+        assert_eq!(m1, m2);
+        assert_eq!(u1_a, u1_b);
+        assert!(b1 > 3_730_000 && b2 > 3_730_000);
+        validate_shielded_ironwood_u1(&u1_a).unwrap();
+
+        let (conf, spend, _) = drv1.sync_per_job_ironwood_balance(&job_id).unwrap();
+        assert_eq!(conf, 0);
+        assert_eq!(spend, 0);
+
+        // Live GoPlus check on clean deployer address must return true
+        assert_eq!(crate::drivers::screen_solana_origin_clean(REAL_SOL_DEST).unwrap(), true);
+
+        drv1.wipe_per_job_ironwood_wallet(&job_id);
+        drv2.wipe_per_job_ironwood_wallet(&job_id);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        println!("LIVE REPLICA-DETERMINISTIC IRONWOOD WALLET VERIFIED: u1={} bday={}", u1_a, b1);
+    }
 }
