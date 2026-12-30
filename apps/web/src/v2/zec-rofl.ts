@@ -40,8 +40,8 @@ export const ONE_CLICK_NATIVE_ZEC_ASSET = "nep141:zec.omft.near";
 export const ONE_CLICK_OMNI_ZEC_SPL_ASSET = `1cs_v1:sol:spl:${OMNI_ZEC_SOL_MINT}`;
 
 const ATTEST_DOMAIN_ZEC = new TextEncoder().encode("neat-zec-ingress-attest-v1");
-const SEL_PQ_PUBKEY_COMMITMENT = "0x36667be7";
-const SEL_GET_RECOVERY_TRANSCRIPT = "0x0e0186f3";
+const SEL_PQ_PUBKEY_COMMITMENT = "0xf7c3367b"; // keccak256("pqPubkeyCommitment()")[:4]
+const SEL_GET_RECOVERY_TRANSCRIPT = "0x66e8c585"; // keccak256("getRecoveryTranscript(bytes32,uint64)")[:4]
 const SAPPHIRE_BACKUP_RPCS = ["https://sapphire.oasis.io", "https://1rpc.io/oasis/sapphire"];
 
 const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -295,7 +295,7 @@ export async function fetchLiveZecHybridQuote(params: {
     };
   }
 
-  const splits = usdVal < 500 ? 1 : usdVal < 3_000 ? 2 : usdVal <= 190_000 ? 3 : Math.min(12, Math.ceil(usdVal / 95_000));
+  const splits = usdVal < 30 ? 1 : usdVal < 90 ? 2 : usdVal <= 190_000 ? 3 : Math.min(12, Math.ceil(usdVal / 95_000));
   const afterTexZats = Math.max(0, shieldedZats - splits * 6_100); // 5,000 ZIP-317 + 1,032 outbound 1Click fee
   const jupOut = (await fetcher(
     `https://lite-api.jup.ag/swap/v1/quote?inputMint=${OMNI_ZEC_SOL_MINT}&outputMint=${WSOL_MINT}&amount=${Math.floor(afterTexZats / splits)}&slippageBps=50`,
