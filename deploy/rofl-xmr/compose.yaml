@@ -28,7 +28,7 @@ services:
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
       - SAPPHIRE_XMR_JOB_QUEUE=0xa92DE118F1740e5F3b1E908637b0488c247a0883
       - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
-      - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node.sethforprivacy.com:443,https://node.monerodevs.org:18089,https://mainnet.xmr.kernal.eu:18089
+      - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://node.monerodevs.org:18089,https://mainnet.xmr.kernal.eu:18089
       - STATE_DIR=/data
       - DATADIRS=/coindata
       - POLL_INTERVAL_SECS=15

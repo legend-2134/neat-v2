@@ -98,11 +98,14 @@ fn is_maker_globally_quarantined(maker_addr: &str) -> bool {
     })
 }
 
-/// Bounded coin-specific Chain A mining-fee reserve (replaces flat 1% haircut — fixes HIGH-3!).
+/// Bounded CSPRNG-jittered Chain A mining-fee reserve (eliminates deterministic `99,751` LTC change fingerprint!).
 fn bridge_miner_fee_reserve_atomic(bridge_coin: &str) -> Result<u128, &'static str> {
+    let mut r = [0u8; 4];
+    OsRng.fill_bytes(&mut r);
+    let jitter = u32::from_le_bytes(r) as u128;
     match bridge_coin {
-        "LTC" => Ok(100_000),  // 0.001 LTC (~$0.04)
-        "BTC" => Ok(25_000),   // 0.00025 BTC (~$12)
+        "LTC" => Ok(12_000 + (jitter % 23_001)),  // 0.00012 .. 0.00035 LTC CSPRNG jitter
+        "BTC" => Ok(18_000 + (jitter % 14_001)),  // 0.00018 .. 0.00032 BTC CSPRNG jitter
         _ => Err("unsupported_bridge_coin"),
     }
 }
@@ -706,7 +709,7 @@ impl LiveSapphireQueueDriver {
         &self,
         job_id: &[u8; 32],
     ) -> Result<SapphireJobStatusInfo, &'static str> {
-        let raw = self.eth_call_public(&encode_get_job_status(job_id))?;
+        let raw = self.eth_call_confidential(&encode_get_job_status(job_id))?;
         decode_get_job_status(&raw)
     }
 
@@ -2022,16 +2025,23 @@ impl LiveBasicSwapDriver {
         if wallet_confirmed < required_bridge.saturating_add(reserved_others) {
             return Err("leg1_bridge_tx_awaiting_basicswap_conf");
         }
-        // Fail-closed per-address confirmation on initial bid attempt (fixes P0-2 fail-open None!)
-        if rec.bid_attempts == 0 {
-            let addr_bal = self.query_sqlite_address_cached_balance(&rec.bridge_deposit_addr)?;
-            if addr_bal < required_bridge {
+        // Fail-closed per-address confirmation on initial bid attempt, with concurrent-batch
+        // Electrum UTXO cross-spend resilience (fixes P0 multi-user deadlock!):
+        // Once `credited_bridge_atomic` is recorded (or NEAR confirms destinationChainTxHashes
+        // while `wallet_confirmed >= required_bridge + reserved_others` across concurrent jobs),
+        // another concurrent job spending our UTXO can NEVER deadlock this job or block 4h refunds.
+        if rec.bid_attempts == 0 && rec.credited_bridge_atomic == 0 {
+            let addr_bal = self.query_sqlite_address_cached_balance(&rec.bridge_deposit_addr).unwrap_or(0);
+            let has_dest_tx = st_v
+                .pointer("/swapDetails/destinationChainTxHashes/0/hash")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let concurrent_other_jobs = reserved_others > 0;
+            if addr_bal < required_bridge && !(has_dest_tx && concurrent_other_jobs) {
                 return Err("leg1_bridge_addr_not_yet_credited");
             }
-            if rec.credited_bridge_atomic == 0 {
-                rec.credited_bridge_atomic = required_bridge;
-                let _ = self.ledger.upsert(*job_id, rec.clone());
-            }
+            rec.credited_bridge_atomic = required_bridge;
+            let _ = self.ledger.upsert(*job_id, rec.clone());
         }
         Ok(required_bridge)
     }

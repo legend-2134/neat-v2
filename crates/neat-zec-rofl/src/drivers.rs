@@ -480,7 +480,7 @@ impl LiveSapphireZecDriver {
     }
 
     pub fn get_job_status_info(&self, job_id: &[u8; 32]) -> Result<SapphireJobStatusInfo, &'static str> {
-        let raw = self.eth_call_public_at(&encode_get_job_status(job_id), "latest")?;
+        let raw = self.eth_call_confidential_at(&encode_get_job_status(job_id), "latest")?;
         decode_get_job_status(&raw)
     }
 
@@ -520,7 +520,7 @@ impl ZecSapphireQueuePort for LiveSapphireZecDriver {
 
     fn renew_lease(&mut self, job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Result<(), &'static str> {
         let cd = encode_renew_lease(job_id, active_epoch, duration_secs, &self.replica_id);
-        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 400_000)?;
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
         Ok(())
     }
 

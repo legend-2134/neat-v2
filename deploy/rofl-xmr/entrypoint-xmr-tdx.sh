@@ -129,10 +129,11 @@ PY
   echo "[neat-xmr-tdx] BasicSwap v3.6 config + KMS wallet initialized cleanly."
 fi
 
-# Run Monero RPC health probe & failover on EVERY boot (OUTSIDE $INIT_MARKER — fixes P0-11 & P1-10!)
-# Prefer a distinct Monero daemon for BasicSwap wallet sweeps vs neat-xmr-rofl's primary lock observer.
+# Run Monero RPC + LTC Electrum health probe & failover on EVERY boot (OUTSIDE $INIT_MARKER — fixes P0-11, P1-10 & Blind XMR Red-Team P1!)
+# Strictly partition BasicSwap sweep Monero daemon (sethforprivacy/stackwallet) away from neat-xmr-rofl's
+# lock observer list (cakewallet/monerodevs/kernal) so NO single RPC operator sees both Lock B lookup & Sweep broadcast!
 /opt/venv/bin/python - "$DATADIR" <<'PY'
-import json, os, sys, urllib.request
+import json, os, socket, ssl, sys, urllib.request
 cfg_path = os.path.join(sys.argv[1], "basicswap.json")
 if not os.path.exists(cfg_path):
     sys.exit(0)
@@ -143,13 +144,11 @@ cfg["max_delay_event"] = 120
 cc = cfg.setdefault("chainclients", {})
 if "monero" in cc:
     cc["monero"]["manage_daemon"] = False
-    # Distinct-operator Monero HTTPS nodes ordered to avoid sharing CakeWallet with primary lock observer
+    # Strictly disjoint from MONERO_RPC_URLS observer set (cakewallet/monerodevs/kernal)
     xmr_candidates = [
         ("https://node.sethforprivacy.com", 443),
         ("https://monero.stackwallet.com", 18081),
-        ("https://node.monerodevs.org", 18089),
-        ("https://mainnet.xmr.kernal.eu", 18089),
-        ("https://xmr-node.cakewallet.com", 18081),
+        ("https://nodes.hashvault.pro", 18081),
     ]
     chosen_host, chosen_port = xmr_candidates[0]
     for cand_host, cand_port in xmr_candidates:
@@ -170,6 +169,25 @@ if "monero" in cc:
     cc["monero"]["rpcport"] = chosen_port
     cc["monero"].pop("rpcssl", None)
     cc["monero"]["trusted_daemon"] = False
+
+if "litecoin" in cc:
+    ltc_electrum_candidates = [
+        ("electrum-ltc.bysh.me", 50002),
+        ("backup.electrum-ltc.org", 50002),
+        ("ltc.rentonisk.com", 50002),
+    ]
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    for host, port in ltc_electrum_candidates:
+        try:
+            with socket.create_connection((host, port), timeout=5) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    ssock.sendall(b'{"id":1,"method":"server.ping","params":[]}\n')
+                    cc["litecoin"]["electrum_server"] = f"{host}:{port}:s"
+                    break
+        except Exception:
+            continue
 tmp_cfg = cfg_path + ".tmp"
 with open(tmp_cfg, "w") as f:
     json.dump(cfg, f, indent=2)
