@@ -72,36 +72,40 @@ mod tests {
 
     #[test]
     fn test_csprng_split_planner_conservation_and_whale_cap() {
-        // $100k (~105 ZEC = 10_500_000_000 zats) -> 3 legs
-        assert_eq!(choose_exit_leg_count(10_500_000_000, 100_000.0, None), 3);
-        // $500k (~525 ZEC) -> 6 legs (keeps every leg <= $95k!)
-        assert_eq!(choose_exit_leg_count(52_500_000_000, 500_000.0, None), 6);
+        // $100k (~105 ZEC = 10_500_000_000 zats) -> randomized 4..=6 legs
+        let n100k = choose_exit_leg_count(10_500_000_000, 100_000.0, None);
+        assert!((4..=6).contains(&n100k));
+        // $500k (~525 ZEC) -> 6..=8 legs (keeps every leg <= $95k!)
+        let n500k = choose_exit_leg_count(52_500_000_000, 500_000.0, None);
+        assert!((6..=8).contains(&n500k));
         // $10 (~949_537 zats) -> 1 leg
         assert_eq!(choose_exit_leg_count(949_537, 10.0, None), 1);
 
-        let spendable = 10_500_000_000u64;
-        let legs = plan_csprng_ironwood_exit_legs(spendable, 100_000.0, 1_800_000_000, 180, 600, None).unwrap();
-        assert_eq!(legs.len(), 3);
-        let sum_zats: u64 = legs.iter().map(|l| l.amount_zats).sum();
-        // Quantized to exact 0.05 ZEC (5_000_000 zats) total grid & 0.01 ZEC (1_000_000 zats) leg step!
-        assert_eq!(sum_zats % 5_000_000, 0);
-        assert!(sum_zats <= spendable - (legs.len() as u64) * ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG);
-        for leg in &legs {
-            assert_eq!(leg.amount_zats % 1_000_000, 0);
-            assert!(!leg.is_final_drain); // NEVER drain unquantized 8-decimal residual!
+        // Regression test for Codex u8 truncation bug at 1.28 ZEC (128_000_000 zats) & 2.56 ZEC!
+        for &zats in &[128_000_000u64, 256_000_000u64, 10_500_000_000u64] {
+            let legs = plan_csprng_ironwood_exit_legs(zats, (zats as f64 / 1e8) * 950.0, 1_800_000_000, 180, 600, None).unwrap();
+            assert!(legs.len() >= 3, "u8 truncation bug must never collapse multi-ZEC swaps to 1 leg");
+            let sum_zats: u64 = legs.iter().map(|l| l.amount_zats).sum();
+            assert!(sum_zats < zats - (legs.len() as u64) * ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG);
+            // Zero `% 100_000 == 0` trailing-zero Blockchair fingerprint on ANY leg!
+            for leg in &legs {
+                assert_ne!(leg.amount_zats % 100_000, 0, "leg {} must not end in 00000", leg.amount_zats);
+                assert!(!leg.is_final_drain);
+            }
+            assert!(legs[0].not_before_unix >= 1_800_001_800);
+            for w in legs.windows(2) {
+                assert!(w[1].not_before_unix > w[0].not_before_unix);
+            }
         }
-        // Two users with slightly different Jupiter fills (~$100 swap) MUST exit the EXACT SAME quantized total!
-        let u1_legs = plan_csprng_ironwood_exit_legs(10_214_388, 98.0, 1_800_000_100, 0, 1800, None).unwrap();
-        let u2_legs = plan_csprng_ironwood_exit_legs(10_298_120, 98.0, 1_800_000_900, 0, 1800, None).unwrap();
-        assert_eq!(u1_legs.len(), 3);
-        assert_eq!(u2_legs.len(), 3);
-        let u1_sum: u64 = u1_legs.iter().map(|l| l.amount_zats).sum();
-        let u2_sum: u64 = u2_legs.iter().map(|l| l.amount_zats).sum();
-        assert_eq!(u1_sum, u2_sum); // Both exit exact 0.10000000 ZEC across 3 quantized legs!
-        // Shared 30-min UTC epoch base (next boundary after 1_800_000_000 is 1_800_001_800)
-        assert!(legs[0].not_before_unix >= 1_800_001_800);
-        assert!(legs[1].not_before_unix > legs[0].not_before_unix);
-        assert!(legs[2].not_before_unix > legs[1].not_before_unix);
+
+        // Verify randomized leg count produces spread across 2..=4 on $97 (0.10 ZEC) swaps
+        let mut seen_counts = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let legs = plan_csprng_ironwood_exit_legs(10_050_000, 97.0, 1_800_000_100, 0, 3600, None).unwrap();
+            assert!((2..=4).contains(&legs.len()));
+            seen_counts.insert(legs.len());
+        }
+        assert!(seen_counts.len() >= 2, "randomized leg count must vary across 2..=4");
 
         assert_eq!(select_ingress_rail(Some(12)), ZecIngressRail::HybridJupiterOmni);
         assert_eq!(select_ingress_rail(Some(85)), ZecIngressRail::DirectOneClickRfq);
@@ -206,10 +210,16 @@ mod tests {
         fn derive_exit_eoa_address(&self, _id: &[u8; 32], leg: u8) -> Result<String, &'static str> {
             Ok(format!("ExitEoaLeg{leg}"))
         }
-        fn request_oneclick_egress_leg(&mut self, _z: u64, _eoa: &str, refund_u1: &str) -> Result<(String, String), &'static str> {
-            // Regression assertion for P0-1: egress `refundTo` MUST NEVER reuse ingress `per_job_u1_addr`!
+        fn request_oneclick_egress_leg(&mut self, _z: u64, dest: &str, refund_u1: &str) -> Result<(String, String), &'static str> {
+            // Regression assertions:
+            // 1. P0-1: egress `refundTo` MUST NEVER reuse ingress `per_job_u1_addr`!
+            // 2. Direct Native SOL egress delivers straight to `dest_sol` (zero exitEOA stranding risk!).
             assert_ne!(refund_u1, REAL_CANARY_IRONWOOD_U1);
-            Ok((REAL_CANARY_1CLICK_T1.to_string(), REAL_CANARY_1CLICK_TEX1.to_string()))
+            assert_eq!(dest, REAL_SOL_DEST);
+            Ok((REAL_CANARY_1CLICK_T1.to_string(), REAL_CANARY_1CLICK_T1.to_string()))
+        }
+        fn check_oneclick_egress_already_deposited(&mut self, _t1: &str) -> Result<Option<String>, &'static str> {
+            Ok(None)
         }
         fn broadcast_ironwood_tex_exit(&mut self, _id: &[u8; 32], _tex: &str, _z: u64, _drain: bool) -> Result<(String, String), &'static str> {
             Ok(("hop1_tx".to_string(), "hop2_tx".to_string()))
@@ -260,13 +270,14 @@ mod tests {
         assert!(exec_abort.refunded);
         assert!(sap_abort.checkpoints.is_empty());
 
-        // 2. Full Mode B 3-leg Ironwood round-trip + self-custodial PQ WAL decryption!
+        // 2. Full Mode B multi-leg Ironwood round-trip + self-custodial PQ WAL decryption!
+        //    Also verifies `WalletCheckpointed` fires `checkpoint_transcript` STRICTLY ONCE even across retries!
         let mut sap = MockSapphire { checkpoints: vec![], epoch: 0 };
         let mut exec = MockExec { compliance_ok: true, refunded: false, wiped: false, spendable: 630_000_000, settled_legs: 0 };
         let mut fin = CoarseFinalizeBatcher::default();
         let mut cur = ZecJobCursor::AwaitingDeposit;
         let mut now = 1_800_000_000u64;
-        for _ in 0..25 {
+        for _ in 0..40 {
             let ctx = ZecStepContext {
                 pq_keypair: &kp,
                 now_unix: now,
@@ -285,7 +296,7 @@ mod tests {
                 other => panic!("unexpected outcome: {other:?}"),
             }
         }
-        assert_eq!(exec.settled_legs, 3);
+        assert!((2..=3).contains(&exec.settled_legs));
         assert!(exec.wiped);
         // Verify user can self-custodially decrypt their per-job Ironwood recovery seed from WAL!
         assert_eq!(sap.checkpoints.len(), 1);
@@ -294,6 +305,130 @@ mod tests {
         assert_eq!(wal_json["per_job_u1_address"], REAL_CANARY_IRONWOOD_U1);
         assert_eq!(wal_json["wallet_birthday"], 3_731_465);
         assert!(!wal_json["per_job_zec_mnemonic"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_refunded_leg_waits_for_refund_confirmation_before_clamping() {
+        let kp = derive_hybrid_pq_keypair(&[0x33u8; 32]).unwrap();
+        let rec_kp = derive_hybrid_pq_keypair(&[0x44u8; 32]).unwrap();
+        let job_id = [0x66u8; 32];
+        let payload = ZecJobPayload {
+            version: 1,
+            job_id_hex: format!("0x{}", hex::encode(job_id)),
+            mode: ZecRouteMode::SolZecSol,
+            dest_zec_u1_address: None,
+            dest_sol_address: Some(REAL_SOL_DEST.to_string()),
+            user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
+            user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
+            min_zec_out_zats: 0,
+            min_sol_out_lamports: 0,
+            max_exit_legs: Some(1),
+            quote_expires_unix: 0,
+        };
+        let sealed = seal_hybrid_pq(
+            &kp.public_key,
+            &job_id,
+            &serde_json::to_vec(&payload).unwrap(),
+            CONSTANT_PADDED_JOB_PLAINTEXT_BYTES,
+            PqEnvelopeContext::Job,
+        )
+        .unwrap();
+
+        let mut sap = MockSapphire { checkpoints: vec![], epoch: 1 };
+        let mut fin = CoarseFinalizeBatcher::default();
+        let ctx = ZecStepContext::default_with(&kp, 1_800_005_000);
+
+        // Refunded leg of 3_000_000 zats with only 600_000 zats leftover retention currently spendable:
+        // MUST WAIT (not shrink to 580_000 zats!) until the refunded ~2_950_000 zats confirm!
+        let cur_refunded = ZecJobCursor::IronwoodDwellingAndExiting {
+            lease_epoch: 1,
+            origin_solana_addr: REAL_SOL_DEST.to_string(),
+            per_job_u1_addr: REAL_CANARY_IRONWOOD_U1.to_string(),
+            wallet_birthday: 3_731_465,
+            confirmed_ironwood_zats: 3_600_000,
+            wal_state_hash: [0u8; 32],
+            legs: vec![crate::worker::ExitLegExecState {
+                leg_index: 0,
+                amount_zats: 3_000_000,
+                not_before_unix: 1_800_000_000,
+                is_final_drain: false,
+                exit_eoa_sol_addr: "ExitEoaLeg0".to_string(),
+                refund_u1_addr: String::new(),
+                oneclick_out_t1: String::new(),
+                oneclick_out_tex1: String::new(),
+                zec_tex_hop1_txid: String::new(),
+                zec_tex_hop2_txid: String::new(),
+                omni_zec_received_zats: 0,
+                sol_out_sig: String::new(),
+                refunded_once: true,
+                refund_min_zats: 2_900_000,
+                completed: false,
+            }],
+        };
+
+        // Case 1: refund not confirmed yet (only 600k retention spendable) -> must WAIT without shrinking!
+        let mut exec_unconfirmed = MockExec { compliance_ok: true, refunded: false, wiped: false, spendable: 600_000, settled_legs: 0 };
+        let out1 = advance_zec_job_step(&ctx, job_id, 1, &sealed, &cur_refunded, &mut sap, &mut exec_unconfirmed, &mut fin).unwrap();
+        assert_eq!(out1, ZecStepOutcome::WaitingForExitLegDwellOrBridge { completed_legs: 0, total_legs: 1 });
+
+        // Case 2: refund confirmed minus 40k ZEC fee (spendable = 2_980_000) -> clamps cleanly to 2_960_000 and re-quotes!
+        let mut exec_confirmed = MockExec { compliance_ok: true, refunded: false, wiped: false, spendable: 2_980_000, settled_legs: 0 };
+        let out2 = advance_zec_job_step(&ctx, job_id, 1, &sealed, &cur_refunded, &mut sap, &mut exec_confirmed, &mut fin).unwrap();
+        match out2 {
+            ZecStepOutcome::Progressed { next_cursor: ZecJobCursor::IronwoodDwellingAndExiting { legs, .. } } => {
+                assert_eq!(legs[0].amount_zats, 2_960_000);
+                assert!(!legs[0].oneclick_out_t1.is_empty());
+            }
+            other => panic!("expected re-quoted leg after refund confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_zingo_value_transfers_display_parser_skips_expired_and_finds_real_txid() {
+        let sample = format!(
+            "Launching zingolib-cli\n\
+{{\n\
+    txid: 1111111111111111111111111111111111111111111111111111111111111111\n\
+    datetime: 2026-12-30 22:00:00 UTC\n\
+    status: expired\n\
+    blockheight: 3732500\n\
+    transaction fee: 5000\n\
+    zec price: not available\n\
+    kind: sent\n\
+    value: 3123456\n\
+    recipient_address: {t1}\n\
+    pools_sent_from: orchard\n\
+    pools_received: transparent\n\
+    memos: \n\
+    op_return_data: None\n\
+}}\n\
+{{\n\
+    txid: 2222222222222222222222222222222222222222222222222222222222222222\n\
+    datetime: 2026-12-30 22:05:00 UTC\n\
+    status: transmitted\n\
+    blockheight: 3732510\n\
+    transaction fee: 5000\n\
+    zec price: not available\n\
+    kind: sent\n\
+    value: 3123456\n\
+    recipient_address: {t1}\n\
+    pools_sent_from: orchard\n\
+    pools_received: transparent\n\
+    memos: \n\
+    op_return_data: None\n\
+}}\n",
+            t1 = REAL_CANARY_1CLICK_T1
+        );
+        // Must skip the expired tx (`1111...`) and match the live transmitted tx (`2222...`)!
+        assert_eq!(
+            crate::drivers::find_zingo_outgoing_txid_to_addr(&sample, REAL_CANARY_1CLICK_T1).as_deref(),
+            Some("2222222222222222222222222222222222222222222222222222222222222222")
+        );
+        // Non-matching address must return None
+        assert_eq!(
+            crate::drivers::find_zingo_outgoing_txid_to_addr(&sample, "t1NonMatchingAddress11111111111111111"),
+            None
+        );
     }
 
     #[test]

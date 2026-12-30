@@ -133,6 +133,15 @@ impl JobSolIngressKey {
         })
     }
 
+    pub fn from_secret_bytes(secret_bytes: [u8; 32]) -> Self {
+        let sk = SigningKey::from_bytes(&secret_bytes);
+        let pubkey_bytes = sk.verifying_key().to_bytes();
+        Self {
+            secret_bytes,
+            pubkey_bytes,
+        }
+    }
+
     pub fn address_base58(&self) -> String {
         bs58::encode(self.pubkey_bytes).into_string()
     }

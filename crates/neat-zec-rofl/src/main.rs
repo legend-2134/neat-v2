@@ -271,7 +271,7 @@ async fn main() -> ExitCode {
                             }
                         }
 
-                        // CSPRNG Fisher-Yates shuffle BEFORE active-lease scheduling so concurrent
+                        // CSPRNG Fisher-Yates shuffle BEFORE phase-separated scheduling so concurrent
                         // jobs sharing a poll tick / dwell epoch NEVER leak Sapphire `_pendingIds` order!
                         for i in (1..headers.len()).rev() {
                             let mut r = [0u8; 8];
@@ -282,8 +282,16 @@ async fn main() -> ExitCode {
                         // Active-lease priority scheduling (prevents unfunded spam starving active swaps)
                         headers.sort_by_key(|h| if h.lease_epoch > 0 { 0u8 } else { 1u8 });
 
-                        for hdr in headers {
-                            // Refresh heartbeat per job so a 30-job burst never trips the 120s health timeout (fixes Claude P1-10!)
+                        // Fetch payloads + handle expiry/renewals + collect Phase A / B / C worklists.
+                        // Phase A (sequential Sapphire txs): `AwaitingDeposit -> LeaseClaimed` & `LeaseClaimed -> WalletCheckpointed`
+                        // Phase B (PARALLEL up to 8 threads, fresh CSPRNG shuffle!): `WalletCheckpointed -> IngressDispatched`
+                        //   -> eliminates 23.5-min serial spot drift, eliminates dwell-epoch spillover, AND severs
+                        //      Sapphire WAL <-> Solana SBF 1-to-1 timing order!
+                        // Phase C (PARALLEL up to 4 threads, fresh CSPRNG shuffle!): `IngressDispatched` & `IronwoodDwellingAndExiting`
+                        let mut phase_b_jobs: Vec<(neat_zec_rofl::sapphire_queue::PendingSapphireXmrJobHeader, Vec<u8>)> = Vec::new();
+                        let mut phase_c_jobs: Vec<(neat_zec_rofl::sapphire_queue::PendingSapphireXmrJobHeader, Vec<u8>)> = Vec::new();
+
+                        for mut hdr in headers {
                             let tick_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now_sys);
                             hb_bg.store(tick_now, Ordering::Relaxed);
                             let jid = hdr.job_id;
@@ -315,6 +323,7 @@ async fn main() -> ExitCode {
                                     } else if let Ok(new_ep) =
                                         sap_mut.claim_lease(&jid, hdr.lease_epoch, DEFAULT_LEASE_SECS)
                                     {
+                                        hdr.lease_epoch = new_ep;
                                         finalizer.update_epoch(&jid, new_ep);
                                         if let Ok(mut g) = cursors_bg.lock() {
                                             if let Some(c) = g.remove(&jid) {
@@ -337,45 +346,230 @@ async fn main() -> ExitCode {
                                 },
                             };
 
-                            let mut step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
-                            step_ctx.job_created_at = hdr.created_at;
                             let cur_latest = cursors_bg
                                 .lock()
                                 .ok()
                                 .and_then(|g| g.get(&jid).cloned())
                                 .unwrap_or(ZecJobCursor::AwaitingDeposit);
-                            match advance_zec_job_step(
-                                &step_ctx,
-                                jid,
-                                hdr.lease_epoch,
-                                &sealed,
-                                &cur_latest,
-                                &mut sap_mut,
-                                &mut exec_bg,
-                                &mut finalizer,
-                            ) {
-                                Ok(ZecStepOutcome::Progressed { next_cursor }) => {
-                                    if let Ok(mut g) = cursors_bg.lock() {
-                                        g.insert(jid, next_cursor);
-                                        let _ = store_bg.save(&g);
+
+                            match cur_latest {
+                                ZecJobCursor::AwaitingDeposit | ZecJobCursor::LeaseClaimed { .. } => {
+                                    let mut step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
+                                    step_ctx.job_created_at = hdr.created_at;
+                                    match advance_zec_job_step(
+                                        &step_ctx,
+                                        jid,
+                                        hdr.lease_epoch,
+                                        &sealed,
+                                        &cur_latest,
+                                        &mut sap_mut,
+                                        &mut exec_bg,
+                                        &mut finalizer,
+                                    ) {
+                                        Ok(ZecStepOutcome::Progressed { next_cursor }) => {
+                                            let is_wallet_cp = matches!(next_cursor, ZecJobCursor::WalletCheckpointed { .. });
+                                            if let Ok(mut g) = cursors_bg.lock() {
+                                                g.insert(jid, next_cursor);
+                                                let _ = store_bg.save(&g);
+                                            }
+                                            // If we just finished `LeaseClaimed -> WalletCheckpointed`, queue into Phase B
+                                            // so all batch ingresses fire concurrently in shuffled order!
+                                            if is_wallet_cp {
+                                                phase_b_jobs.push((hdr, sealed));
+                                            }
+                                        }
+                                        Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
+                                            let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
+                                            if let Ok(mut g) = cursors_bg.lock() {
+                                                g.insert(
+                                                    jid,
+                                                    ZecJobCursor::PendingFinalize {
+                                                        lease_epoch,
+                                                        final_status,
+                                                        completed_epoch,
+                                                    },
+                                                );
+                                                let _ = store_bg.save(&g);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
-                                Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
-                                    let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
-                                    if let Ok(mut g) = cursors_bg.lock() {
-                                        g.insert(
-                                            jid,
-                                            ZecJobCursor::PendingFinalize {
-                                                lease_epoch,
-                                                final_status,
-                                                completed_epoch,
-                                            },
-                                        );
-                                        let _ = store_bg.save(&g);
-                                    }
+                                ZecJobCursor::WalletCheckpointed { .. } => {
+                                    phase_b_jobs.push((hdr, sealed));
                                 }
-                                _ => {}
+                                ZecJobCursor::IngressDispatched { .. } | ZecJobCursor::IronwoodDwellingAndExiting { .. } => {
+                                    phase_c_jobs.push((hdr, sealed));
+                                }
+                                ZecJobCursor::PendingFinalize {
+                                    lease_epoch,
+                                    final_status,
+                                    completed_epoch,
+                                } => {
+                                    // Preserve original `completed_epoch` across restarts (fixes Codex crash-safety finding!)
+                                    finalizer.push_with_epoch(jid, lease_epoch, final_status, completed_epoch);
+                                }
                             }
+                        }
+
+                        // Shared 15s heartbeat ticker covering BOTH Phase B & Phase C so long RPC/zingo calls
+                        // can NEVER trip the 120s health-check timeout (closes Claude P2!).
+                        let hb_stop = Arc::new(AtomicBool::new(false));
+                        let hb_ticker = if !phase_b_jobs.is_empty() || !phase_c_jobs.is_empty() {
+                            let hb_t = Arc::clone(&hb_bg);
+                            let stop_t = Arc::clone(&hb_stop);
+                            Some(std::thread::spawn(move || {
+                                while !stop_t.load(Ordering::Relaxed) {
+                                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                    hb_t.store(now, Ordering::Relaxed);
+                                    std::thread::sleep(Duration::from_secs(15));
+                                }
+                            }))
+                        } else {
+                            None
+                        };
+
+                        // Phase B: PARALLEL shuffled Solana SBF + Jupiter + 1Click ingress execution (max 8 concurrent!)
+                        if !phase_b_jobs.is_empty() {
+                            for i in (1..phase_b_jobs.len()).rev() {
+                                let mut r = [0u8; 8];
+                                OsRng.fill_bytes(&mut r);
+                                let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+                                phase_b_jobs.swap(i, j);
+                            }
+                            const MAX_CONCURRENT_INGRESS: usize = 8;
+                            for chunk in phase_b_jobs.chunks(MAX_CONCURRENT_INGRESS) {
+                                let tick_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now_sys);
+                                hb_bg.store(tick_now, Ordering::Relaxed);
+                                let mut handles = Vec::with_capacity(chunk.len());
+                                for (hdr, sealed) in chunk {
+                                    let hdr_c = hdr.clone();
+                                    let sealed_c = sealed.clone();
+                                    let pq_c = Arc::clone(&pq_bg);
+                                    let cursors_c = Arc::clone(&cursors_bg);
+                                    let store_c = Arc::clone(&store_bg);
+                                    let hb_c = Arc::clone(&hb_bg);
+                                    let mut sap_c = (**sap_arc).clone();
+                                    let mut exec_c = exec_bg.clone();
+                                    handles.push(std::thread::spawn(move || {
+                                        let jid = hdr_c.job_id;
+                                        let cur = cursors_c
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.get(&jid).cloned())
+                                            .unwrap_or(ZecJobCursor::AwaitingDeposit);
+                                        if !matches!(cur, ZecJobCursor::WalletCheckpointed { .. }) {
+                                            return;
+                                        }
+                                        let mut step_ctx = ZecStepContext::default_with(&pq_c, sapphire_now);
+                                        step_ctx.job_created_at = hdr_c.created_at;
+                                        let mut local_fin = CoarseFinalizeBatcher::default();
+                                        if let Ok(ZecStepOutcome::Progressed { next_cursor }) = advance_zec_job_step(
+                                            &step_ctx,
+                                            jid,
+                                            hdr_c.lease_epoch,
+                                            &sealed_c,
+                                            &cur,
+                                            &mut sap_c,
+                                            &mut exec_c,
+                                            &mut local_fin,
+                                        ) {
+                                            if let Ok(mut g) = cursors_c.lock() {
+                                                g.insert(jid, next_cursor);
+                                                let _ = store_c.save(&g);
+                                            }
+                                        }
+                                        let done_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(sapphire_now);
+                                        hb_c.store(done_now, Ordering::Relaxed);
+                                    }));
+                                }
+                                for h in handles {
+                                    let _ = h.join();
+                                }
+                            }
+                        }
+
+                        // Phase C: PARALLEL shuffled Ironwood sync & multi-leg exit execution (max 4 concurrent `zingolib-cli` workers!)
+                        if !phase_c_jobs.is_empty() {
+                            for i in (1..phase_c_jobs.len()).rev() {
+                                let mut r = [0u8; 8];
+                                OsRng.fill_bytes(&mut r);
+                                let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+                                phase_c_jobs.swap(i, j);
+                            }
+                            const MAX_CONCURRENT_EXITS: usize = 4;
+                            for chunk in phase_c_jobs.chunks(MAX_CONCURRENT_EXITS) {
+                                let tick_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now_sys);
+                                hb_bg.store(tick_now, Ordering::Relaxed);
+                                let mut handles = Vec::with_capacity(chunk.len());
+                                for (hdr, sealed) in chunk {
+                                    let hdr_c = hdr.clone();
+                                    let sealed_c = sealed.clone();
+                                    let pq_c = Arc::clone(&pq_bg);
+                                    let cursors_c = Arc::clone(&cursors_bg);
+                                    let store_c = Arc::clone(&store_bg);
+                                    let hb_c = Arc::clone(&hb_bg);
+                                    let mut sap_c = (**sap_arc).clone();
+                                    let mut exec_c = exec_bg.clone();
+                                    handles.push(std::thread::spawn(move || {
+                                        let jid = hdr_c.job_id;
+                                        let cur = cursors_c
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.get(&jid).cloned())
+                                            .unwrap_or(ZecJobCursor::AwaitingDeposit);
+                                        let mut step_ctx = ZecStepContext::default_with(&pq_c, sapphire_now);
+                                        step_ctx.job_created_at = hdr_c.created_at;
+                                        let mut local_fin = CoarseFinalizeBatcher::default();
+                                        let ready = match advance_zec_job_step(
+                                            &step_ctx,
+                                            jid,
+                                            hdr_c.lease_epoch,
+                                            &sealed_c,
+                                            &cur,
+                                            &mut sap_c,
+                                            &mut exec_c,
+                                            &mut local_fin,
+                                        ) {
+                                            Ok(ZecStepOutcome::Progressed { next_cursor }) => {
+                                                if let Ok(mut g) = cursors_c.lock() {
+                                                    g.insert(jid, next_cursor);
+                                                    let _ = store_c.save(&g);
+                                                }
+                                                None
+                                            }
+                                            Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
+                                                let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
+                                                if let Ok(mut g) = cursors_c.lock() {
+                                                    g.insert(
+                                                        jid,
+                                                        ZecJobCursor::PendingFinalize {
+                                                            lease_epoch,
+                                                            final_status,
+                                                            completed_epoch,
+                                                        },
+                                                    );
+                                                    let _ = store_c.save(&g);
+                                                }
+                                                Some((jid, lease_epoch, final_status, completed_epoch))
+                                            }
+                                            _ => None,
+                                        };
+                                        let done_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(sapphire_now);
+                                        hb_c.store(done_now, Ordering::Relaxed);
+                                        ready
+                                    }));
+                                }
+                                for h in handles {
+                                    if let Ok(Some((jid, le, st, ce))) = h.join() {
+                                        finalizer.push_with_epoch(jid, le, st, ce);
+                                    }
+                                }
+                            }
+                        }
+                        hb_stop.store(true, Ordering::Relaxed);
+                        if let Some(t) = hb_ticker {
+                            let _ = t.join();
                         }
 
                         // Flush ready coarse-epoch finalizations in <=8-item chunks with on-chain

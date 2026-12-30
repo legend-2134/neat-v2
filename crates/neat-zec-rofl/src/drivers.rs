@@ -658,19 +658,17 @@ impl LiveZecExecutionDriver {
 
     /// Verifies that the immutable `neat-fee-router` SBF program (`FJnLdB...QewR`) ALREADY collected
     /// the full `0.25%` Treasury + `0.25%` Burn fee for `deposit_lamports` on `ingress_addr`
-    /// (closes Claude P0-1 50k-lamport spoof bypass!).
-    fn has_confirmed_full_sbf_fee(&self, ingress_addr: &str, deposit_lamports: u64) -> bool {
+    /// (closes Claude P0-1 spoof bypass AND Codex RPC-error ambiguity!).
+    fn has_confirmed_full_sbf_fee(&self, ingress_addr: &str, deposit_lamports: u64) -> Result<bool, &'static str> {
         let min_treasury = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
         let min_burn = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
-        let Ok(sigs) = json_rpc_post(
+        let sigs = json_rpc_post(
             &self.solana_rpc_urls,
             "getSignaturesForAddress",
             json!([ingress_addr, {"limit": 16, "commitment": "confirmed"}]),
             10,
-        ) else {
-            return false;
-        };
-        let Some(arr) = sigs.as_array() else { return false };
+        )?;
+        let arr = sigs.as_array().ok_or("sol_fee_sigs_not_array")?;
         let mut total_treasury: i64 = 0;
         let mut total_burn: i64 = 0;
         for item in arr {
@@ -678,45 +676,44 @@ impl LiveZecExecutionDriver {
                 continue;
             }
             let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else { continue };
-            if let Ok(tx) = json_rpc_post(
+            let tx = json_rpc_post(
                 &self.solana_rpc_urls,
                 "getTransaction",
                 json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]),
                 10,
-            ) {
-                let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) else {
-                    continue;
-                };
-                let key_strs: Vec<&str> = keys
-                    .iter()
-                    .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
-                    .collect();
-                if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID) {
-                    continue;
-                }
-                let (Some(pre), Some(post)) = (
-                    tx.pointer("/meta/preBalances").and_then(|v| v.as_array()),
-                    tx.pointer("/meta/postBalances").and_then(|v| v.as_array()),
-                ) else {
-                    continue;
-                };
-                if let Some(ti) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_TREASURY_SOL_ADDR) {
-                    if let (Some(a), Some(b)) = (pre.get(ti).and_then(|v| v.as_i64()), post.get(ti).and_then(|v| v.as_i64())) {
-                        if b > a {
-                            total_treasury = total_treasury.saturating_add(b - a);
-                        }
+            )?;
+            let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let key_strs: Vec<&str> = keys
+                .iter()
+                .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
+                .collect();
+            if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID) {
+                continue;
+            }
+            let (Some(pre), Some(post)) = (
+                tx.pointer("/meta/preBalances").and_then(|v| v.as_array()),
+                tx.pointer("/meta/postBalances").and_then(|v| v.as_array()),
+            ) else {
+                continue;
+            };
+            if let Some(ti) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_TREASURY_SOL_ADDR) {
+                if let (Some(a), Some(b)) = (pre.get(ti).and_then(|v| v.as_i64()), post.get(ti).and_then(|v| v.as_i64())) {
+                    if b > a {
+                        total_treasury = total_treasury.saturating_add(b - a);
                     }
                 }
-                if let Some(bi) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_BURN_COLLECTOR_SOL_ADDR) {
-                    if let (Some(a), Some(b)) = (pre.get(bi).and_then(|v| v.as_i64()), post.get(bi).and_then(|v| v.as_i64())) {
-                        if b > a {
-                            total_burn = total_burn.saturating_add(b - a);
-                        }
+            }
+            if let Some(bi) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_BURN_COLLECTOR_SOL_ADDR) {
+                if let (Some(a), Some(b)) = (pre.get(bi).and_then(|v| v.as_i64()), post.get(bi).and_then(|v| v.as_i64())) {
+                    if b > a {
+                        total_burn = total_burn.saturating_add(b - a);
                     }
                 }
             }
         }
-        total_treasury >= min_treasury && total_burn >= min_burn
+        Ok(total_treasury >= min_treasury && total_burn >= min_burn)
     }
 
     fn get_sol_balance(&self, addr: &str) -> Result<u64, &'static str> {
@@ -824,6 +821,26 @@ impl LiveZecExecutionDriver {
                     let _ = st.write_all(inp.as_bytes());
                 }
             }
+            // Drain stdout & stderr concurrently on background reader threads BEFORE waiting so
+            // >64 KiB `zingolib-cli` output can NEVER kernel-pipe-deadlock (fixes Codex & Claude P2-2!).
+            const MAX_PIPE_BYTES: u64 = 4 * 1024 * 1024;
+            let stdout_handle = child.stdout.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = pipe.by_ref().take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    buf
+                })
+            });
+            let stderr_handle = child.stderr.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = pipe.by_ref().take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    buf
+                })
+            });
+
             // Enforce hard 120s timeout so a hung gRPC indexer can NEVER freeze the supervisor thread (P1-4!)
             let deadline = Instant::now() + Duration::from_secs(ZINGO_CMD_TIMEOUT_SECS);
             let status = loop {
@@ -840,17 +857,16 @@ impl LiveZecExecutionDriver {
                     }
                     Err(_) => {
                         let _ = child.kill();
+                        let _ = child.wait();
                         last_err = "zingo_wait_err";
                         break None;
                     }
                 }
             };
+            let stdout_buf = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let _stderr_buf = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
             let Some(st) = status else { continue };
             if st.success() {
-                let mut stdout_buf = Vec::new();
-                if let Some(mut out_pipe) = child.stdout.take() {
-                    let _ = out_pipe.read_to_end(&mut stdout_buf);
-                }
                 return Ok(String::from_utf8_lossy(&stdout_buf).to_string());
             }
             last_err = "zingo_nonzero_exit";
@@ -879,6 +895,80 @@ fn extract_json_block(stdout: &str) -> Option<Value> {
             if let Some(end) = slice.rfind(if ch == '{' { '}' } else { ']' }) {
                 if let Ok(v) = serde_json::from_str::<Value>(&slice[..=end]) {
                     return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses BOTH `zingolib-cli value_transfers` Display text blocks (`{ txid: ... status: ... recipient_address: ... }`)
+/// AND JSON arrays, returning the first non-expired 64-hex `txid` sent to `target_addr`.
+pub fn find_zingo_outgoing_txid_to_addr(stdout: &str, target_addr: &str) -> Option<String> {
+    // 1. Primary path: `zingolib-cli value_transfers` Display format (`ValueTransfer::fmt`)
+    for block in stdout.split('{').skip(1) {
+        let body = block.split('}').next().unwrap_or(block);
+        let mut txid: Option<String> = None;
+        let mut status: Option<String> = None;
+        let mut kind: Option<String> = None;
+        let mut recipient: Option<String> = None;
+        for raw_line in body.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("txid:") {
+                let candidate = rest.trim().trim_matches('"').trim_end_matches(',');
+                if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    txid = Some(candidate.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("status:") {
+                status = Some(rest.trim().trim_matches('"').trim_end_matches(',').to_ascii_lowercase());
+            } else if let Some(rest) = line.strip_prefix("kind:") {
+                kind = Some(rest.trim().trim_matches('"').trim_end_matches(',').to_ascii_lowercase());
+            } else if let Some(rest) = line.strip_prefix("recipient_address:") {
+                recipient = Some(rest.trim().trim_matches('"').trim_end_matches(',').to_string());
+            }
+        }
+        if let Some(ref k) = kind {
+            if !k.contains("sent") {
+                continue;
+            }
+        }
+        if let Some(ref st) = status {
+            if st.contains("expired")
+                || st.contains("failed")
+                || st.contains("rejected")
+                || st.contains("calculated")
+            {
+                continue;
+            }
+        }
+        if recipient.as_deref() == Some(target_addr) {
+            if let Some(id) = txid {
+                return Some(id);
+            }
+        }
+    }
+
+    // 2. Fallback path: JSON output (if future zingolib emits JSON)
+    let v = extract_json_block(stdout)?;
+    let arr = v
+        .get("value_transfers")
+        .and_then(|x| x.as_array())
+        .or_else(|| v.as_array())?;
+    for item in arr {
+        if let Some(st) = item.get("status").and_then(|s| s.as_str()) {
+            let st_low = st.to_ascii_lowercase();
+            if st_low.contains("expired") || st_low.contains("failed") || st_low.contains("rejected") {
+                continue;
+            }
+        }
+        let addr_match = item
+            .get("recipient_address")
+            .and_then(|s| s.as_str())
+            .is_some_and(|a| a == target_addr);
+        if addr_match {
+            if let Some(txid) = item.get("txid").and_then(|s| s.as_str()) {
+                if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(txid.to_string());
                 }
             }
         }
@@ -1118,16 +1208,16 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         if deposit_lamports <= fee_split_reserve + 50_000_000 {
             return Err("sol_deposit_below_bridge_floor");
         }
-        // CSPRNG 5..18s jitter between Sapphire checkpointTranscript and Solana fee-split broadcast
-        // (breaks exact deterministic +7s Sapphire->Solana correlation!).
+        // CSPRNG 5..18s per-worker jitter (preserves solo-user WAL->Solana jitter while Phase B runs
+        // 8-way parallel shuffled bursts in ~45-90s — closes Claude P2-5!).
         let mut jr = [0u8; 4];
         OsRng.fill_bytes(&mut jr);
         let jitter_secs = 5 + (u32::from_le_bytes(jr) as u64 % 14);
         std::thread::sleep(Duration::from_secs(jitter_secs));
 
         let fee_50bps = (deposit_lamports * NEAT_TOTAL_FEE_BPS) / 10_000;
-        let fee_already_paid = self.has_confirmed_full_sbf_fee(&ingress_addr, deposit_lamports);
-        let cur_sol_bal = self.get_sol_balance(&ingress_addr).unwrap_or(deposit_lamports);
+        let fee_already_paid = self.has_confirmed_full_sbf_fee(&ingress_addr, deposit_lamports)?;
+        let cur_sol_bal = self.get_sol_balance(&ingress_addr)?;
         let swap_budget = if fee_already_paid {
             cur_sol_bal.saturating_sub(fee_split_reserve)
         } else {
@@ -1333,9 +1423,8 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         refund_u1_addr: &str,
     ) -> Result<(String, String), &'static str> {
         // Direct 1Click `Native ZEC -> Native SOL` egress straight to `dest_sol_addr`:
-        // - ZERO `exit_gas_sponsor_sol` cluster tag on Solana!
-        // - ZERO exitEOA / ATA rent / Jupiter egress failure surface!
-        // - Blends 100% into organic NEAR Intents / Zashi SOL fills (`+16..29 bps` from $10 to $100k)!
+        // - ZERO `exit_gas_sponsor_sol` cluster tag & ZERO intermediate EOA fund-stranding surface!
+        // - Direct `Orchard -> t1` unshield (NO 2-hop ZIP-320 TEX `fee=2000 / 207 B` Hop-2 fingerprint!).
         // - `refundTo` is a fresh per-leg diversified Ironwood `u1` (`refund_u1_addr != per_job_u1_addr`).
         let deadline = iso8601_utc_plus_secs(7200);
         let q_resp = http_agent(20)
@@ -1363,8 +1452,37 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             .and_then(|s| s.as_str())
             .ok_or("oneclick_out_t1_missing")?
             .to_string();
-        let tex1 = t1_to_tex1(&t1)?;
-        Ok((t1, tex1))
+        // Validate `t1` syntax via `t1_to_tex1`, then return `t1` directly so `zingolib-cli` sends a
+        // single Orchard -> transparent `t1` unshield (eliminating the 207 B / fee=2000 Hop-2 fingerprint!).
+        let _ = t1_to_tex1(&t1)?;
+        Ok((t1.clone(), t1))
+    }
+
+    fn check_oneclick_egress_already_deposited(&mut self, oneclick_out_t1: &str) -> Result<Option<String>, &'static str> {
+        let st_url = format!(
+            "{}/v0/status?depositAddress={}",
+            self.oneclick_api_base.trim_end_matches('/'),
+            oneclick_out_t1
+        );
+        let st_resp = http_agent(15)
+            .get(&st_url)
+            .call()
+            .map_err(|_| "oneclick_pre_broadcast_status_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "oneclick_pre_broadcast_status_json_err")?;
+        match st_resp.get("status").and_then(|s| s.as_str()) {
+            Some("PENDING_DEPOSIT") => Ok(None),
+            Some("FAILED") | Some("EXPIRED") => Err("oneclick_egress_quote_expired"),
+            Some("KNOWN_DEPOSIT_TX") | Some("PROCESSING") | Some("SUCCESS") | Some("REFUNDED") | Some("INCOMPLETE_DEPOSIT") => {
+                let txid = st_resp
+                    .pointer("/swapDetails/originChainTxHashes/0/hash")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("oneclick_deposit_already_seen")
+                    .to_string();
+                Ok(Some(txid))
+            }
+            _ => Err("oneclick_pre_broadcast_unexpected_status"),
+        }
     }
 
     fn broadcast_ironwood_tex_exit(
@@ -1375,6 +1493,54 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         is_final_drain: bool,
     ) -> Result<(String, String), &'static str> {
         let wdir = self.derive_job_wallet_dir(job_id);
+        let safe_tag: String = tex1_addr
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(40)
+            .collect();
+        let marker_path = wdir.join(format!("broadcast_attempted_{safe_tag}.marker"));
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        // Crash- & timeout-safe double-send guard (closes Claude P1-4 mempool window!):
+        // Strictly distinguish `NotFound` from I/O errors when reading the marker. If a marker exists,
+        // `value_transfers` MUST succeed (fail-closed!), scan real Display/JSON output for any
+        // non-expired outgoing tx to `tex1_addr`, and enforce a 3600s cooldown (exceeding Zcash's
+        // 40-block default tx expiry window) before ever allowing a re-broadcast!
+        match fs::read_to_string(&marker_path) {
+            Ok(raw_ts) => {
+                let vt_out = self.run_zingo_cmd(&wdir, true, &["value_transfers"], None)?;
+                if let Some(found) = find_zingo_outgoing_txid_to_addr(&vt_out, tex1_addr) {
+                    return Ok((found.clone(), found));
+                }
+                let prev_ts = raw_ts.trim().parse::<u64>().unwrap_or_else(|_| {
+                    fs::metadata(&marker_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(now_unix)
+                });
+                if now_unix < prev_ts.saturating_add(3_600) {
+                    return Err("zingo_broadcast_cooldown_active");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("zingo_marker_read_err"),
+        }
+
+        // Persist fsynced marker AND fsync parent dir fail-closed BEFORE spawning `zingolib-cli quicksend`!
+        fs::create_dir_all(&wdir).map_err(|_| "zingo_marker_dir_err")?;
+        let mut mf = fs::File::create(&marker_path).map_err(|_| "zingo_marker_create_err")?;
+        mf.write_all(now_unix.to_string().as_bytes())
+            .map_err(|_| "zingo_marker_write_err")?;
+        mf.sync_all().map_err(|_| "zingo_marker_fsync_err")?;
+        drop(mf);
+        let df = fs::File::open(&wdir).map_err(|_| "zingo_marker_dir_open_err")?;
+        df.sync_all().map_err(|_| "zingo_marker_dir_fsync_err")?;
+
         // Sync separately first, then broadcast `--nosync` ONCE on a single server so timeout/retry
         // can NEVER double-spend an exit leg across fallback servers (closes Claude P0-5!).
         let _ = self.run_zingo_cmd(&wdir, true, &["balance"], None)?;
@@ -1413,7 +1579,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         _dest_sol_addr: &str,
     ) -> Result<Option<(u64, String)>, &'static str> {
         // Direct 1Click `Native ZEC -> Native SOL` delivers straight to `dest_sol_addr` from the
-        // shared NEAR Intents SOL solver pool (zero static sponsor wallet, zero exit EOA, zero ATA!).
+        // shared NEAR Intents SOL solver pool (zero static sponsor wallet, zero exitEOA stranding risk!).
         let st_url = format!(
             "{}/v0/status?depositAddress={}",
             self.oneclick_api_base.trim_end_matches('/'),
