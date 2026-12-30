@@ -26,7 +26,7 @@ services:
       - BASICSWAP_URL=http://127.0.0.1:12700
       - BASICSWAP_DB_PATH=/coindata/db.sqlite
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://sapphire.oasis.dev
-      - SAPPHIRE_XMR_JOB_QUEUE=0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500
+      - SAPPHIRE_XMR_JOB_QUEUE=0x88744299A8d166Fb4D0273bEc8c4182C56241fd8
       - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
       - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node2.monerodevs.org:18089,https://node.monerodevs.org:18089,https://node.sethforprivacy.com:443
       - STATE_DIR=/data

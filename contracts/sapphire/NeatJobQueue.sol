@@ -97,7 +97,9 @@ contract NeatJobQueue {
     function _finalizePendingJob(bytes32 jobId, uint8 finalStatus) internal {
         JobRecord storage rec = _jobs[jobId];
         rec.status = finalStatus;
-        delete rec.encryptedPayload;
+        // NOTE: Do NOT `delete rec.encryptedPayload` here — clearing up to 16 KiB (~512 slots)
+        // consumes variable gas that exceeds `SapphireSubcall.padGas` and leaks payload size.
+        // Once removed from `_pendingIds`, `getPendingJobs` can never return it again.
 
         uint256 idxPlusOne = _pendingIndexPlusOne[jobId];
         if (idxPlusOne != 0) {
@@ -126,7 +128,7 @@ contract NeatJobQueue {
         }
 
         _finalizePendingJob(jobId, finalStatus);
-        SapphireSubcall.padGas(220_000);
+        SapphireSubcall.padGas(280_000);
     }
 
     /// @notice Batch-finalize completed jobs in a single coarse-epoch Sapphire transaction (zero events).
@@ -148,7 +150,7 @@ contract NeatJobQueue {
                 _finalizePendingJob(jobId, finalStatus);
             }
         }
-        SapphireSubcall.padGas(uint128(100_000 + n * 160_000));
+        SapphireSubcall.padGas(uint128(200_000 + n * 150_000));
     }
 
     /// @notice Returns `(status, 0)` for a secret 256-bit `jobId` capability token (never exposes `notBefore`).

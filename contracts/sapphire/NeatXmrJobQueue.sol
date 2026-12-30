@@ -232,7 +232,10 @@ contract NeatXmrJobQueue {
         XmrJobRecord storage rec = _jobs[jobId];
         rec.status = finalStatus;
         rec.finalizedAt = uint64(block.timestamp);
-        delete rec.encryptedPayload;
+        // NOTE: Do NOT `delete rec.encryptedPayload` here — clearing a 5.2 KiB confidential blob
+        // (~164 storage slots) consumes ~500k-850k gas before end-of-tx refunds, which exceeds
+        // `SapphireSubcall.padGas` and leaks payload length. `getJobPayload` gates on STATUS_PENDING,
+        // and `pruneCompletedTranscript` reclaims storage after the 48h retention window.
 
         uint256 idxPlusOne = _pendingIndexPlusOne[jobId];
         if (idxPlusOne != 0) {
@@ -271,10 +274,10 @@ contract NeatXmrJobQueue {
             }
         }
         // Constant-gas batch padding on Sapphire Mainnet/Testnet eliminates swap-and-pop gasUsed leak!
-        SapphireSubcall.padGas(uint128(120_000 + n * 180_000));
+        SapphireSubcall.padGas(uint128(200_000 + n * 150_000));
     }
 
-    /// @notice Optional state-reclaim prune of a COMPLETED job's transcript strictly after 48h retention grace.
+    /// @notice Optional state-reclaim prune of a COMPLETED job's transcript & sealed payload after 48h grace.
     function pruneCompletedTranscript(bytes32 jobId, uint64 epoch) external {
         SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
         XmrJobRecord storage rec = _jobs[jobId];
@@ -282,6 +285,7 @@ contract NeatXmrJobQueue {
         uint64 unlockAt = rec.finalizedAt + TRANSCRIPT_RETENTION_SECS;
         if (block.timestamp < unlockAt) revert RetentionWindowActive(unlockAt);
         delete _transcripts[jobId][epoch];
+        delete rec.encryptedPayload;
     }
 
     function getJobStatus(bytes32 jobId)
@@ -369,7 +373,11 @@ contract NeatXmrJobQueue {
     /// @notice Fetch a single pending job's encrypted PQ payload (paired with `getPendingJobHeaders`).
     function getJobPayload(bytes32 authToken, bytes32 jobId) external view returns (bytes memory) {
         _requireReadAuth(authToken);
-        return _jobs[jobId].encryptedPayload;
+        XmrJobRecord storage rec = _jobs[jobId];
+        if (rec.status != STATUS_PENDING) {
+            return "";
+        }
+        return rec.encryptedPayload;
     }
 
     function getPendingJobs(bytes32 authToken, uint256 offset, uint256 limit)

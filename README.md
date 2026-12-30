@@ -19,7 +19,7 @@ All contracts are ownerless, immutable, and hold zero TVL at rest.
 | **Ethereum Mainnet (`1`)** | `ShieldForwarderFactory` | `0x9a233b1b15f0457D05838d232aD84208874175B1` | [Sourcify `exact_match`](https://repo.sourcify.dev/1/0x9a233b1b15f0457D05838d232aD84208874175B1) |
 | **Ethereum Mainnet (`1`)** | `NeatExitRouter` | `0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e` | [Sourcify `exact_match`](https://repo.sourcify.dev/1/0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e) |
 | **Oasis Sapphire (`23294`)** | `NeatJobQueue` (`v2.5.1` Silent) | `0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3` | Zero emitted events, encrypted ROFL envelopes |
-| **Oasis Sapphire (`23294`)** | `NeatXmrJobQueue` (`v3.5` PQ XMR) | `0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500` | ROFL-gated `submitJob`, paginated headers, `padGas` |
+| **Oasis Sapphire (`23294`)** | `NeatXmrJobQueue` (`v3.5` PQ XMR) | `0x88744299A8d166Fb4D0273bEc8c4182C56241fd8` | ROFL-gated `submitJob`, paginated headers, `padGas` |
 
 ### Permanently Immutable Intel TDX Enclaves (Oasis Sapphire ROFL `v2.5.1` Railgun)
 

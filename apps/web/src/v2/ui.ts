@@ -2240,6 +2240,10 @@ export function mountV2Ui(deps: V2UiDeps): V2UiHandle {
       if (statusEl) statusEl.textContent = "Enter a positive SOL amount.";
       return;
     }
+    if (amt < 0.25) {
+      if (statusEl) statusEl.textContent = "Minimum SOL → Native XMR swap is 0.25 SOL (~$15) to clear live BasicSwap P2P maker minimums.";
+      return;
+    }
     if (!lastXmrQuote || lastXmrQuote.direction !== "sol_to_xmr") {
       if (statusEl) statusEl.textContent = "No live auto-accepting BasicSwap offer matches this amount yet — adjust size to match live P2P depth.";
       return;

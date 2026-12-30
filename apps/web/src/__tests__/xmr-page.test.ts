@@ -90,7 +90,7 @@ describe("dedicated Monero page", () => {
             neat_mlkem768_pubkey: mlHex,
             neat_attest_ed25519_pubkey: attestHex,
             pq_pubkey_commitment: commitment,
-            sapphire_job_queue: "0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500",
+            sapphire_job_queue: "0x88744299A8d166Fb4D0273bEc8c4182C56241fd8",
             basicswap_ready: true,
             supported_modes: ["sol_to_xmr"],
             quantum_shield_enabled: false,
@@ -138,7 +138,7 @@ describe("dedicated Monero page", () => {
     const health = await fetchAndVerifyXmrEnclaveHealth({
       relayUrl: "https://xmr-enclave.test",
       sapphireRpcUrl: "https://sapphire.oasis.io",
-      sapphireXmrJobQueue: "0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500",
+      sapphireXmrJobQueue: "0x88744299A8d166Fb4D0273bEc8c4182C56241fd8",
       fetchImpl: mockFetch,
     });
     expect(health.onChainCommitmentVerified).toBe(true);
@@ -148,7 +148,7 @@ describe("dedicated Monero page", () => {
       fetchAndVerifyXmrEnclaveHealth({
         relayUrl: "https://xmr-enclave.test",
         sapphireRpcUrl: "https://sapphire.oasis.io",
-        sapphireXmrJobQueue: "0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500",
+        sapphireXmrJobQueue: "0x88744299A8d166Fb4D0273bEc8c4182C56241fd8",
         fetchImpl: async (input) => {
           const url = String(input);
           if (url.includes("sapphire") || url.includes("1rpc")) {
