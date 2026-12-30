@@ -1,0 +1,29 @@
+[package]
+name = "neat-zec-rofl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Neat v4.0 High-Volume Zcash Ironwood (NU8 / ZIP-326 / ZIP-320 TEX) Post-Quantum Oasis ROFL TDX Enclave Supervisor"
+
+[dependencies]
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+axum = "0.7"
+base64 = "0.22"
+blake2 = "0.10"
+bs58 = "0.5"
+clap = { version = "4.5", features = ["derive", "env"] }
+deoxysii = "0.2.5"
+ed25519-dalek = { version = "2.1", features = ["zeroize"] }
+hex = "0.4"
+hkdf = "0.12"
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+ureq = { version = "2.12", features = ["json"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }

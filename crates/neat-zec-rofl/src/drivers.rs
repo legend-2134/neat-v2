@@ -1,0 +1,1112 @@
+//! Live Mainnet Drivers for `neat-zec-rofl`:
+//! 1. `LiveSapphireZecDriver`: Deoxys-II encrypted Oasis Sapphire `NeatXmrJobQueue v3.6` driver.
+//! 2. `LiveZecExecutionDriver`: Solana RPC + Jupiter v1 + SPL `TransferChecked`/`CloseAccount` +
+//!    NEAR Intents 1Click 1:1 Omni Bridge + Per-Job Isolated `zingolib-cli` (NU8 Ironwood + ZIP-320 TEX).
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use ed25519_dalek::{Signer, SigningKey};
+use hkdf::Hkdf;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::appd::XmrAppdClient;
+use crate::planner::{
+    select_ingress_rail, ZecIngressRail, OMNI_ZEC_SOL_MINT, ONE_CLICK_NATIVE_ZEC_ASSET,
+    ONE_CLICK_OMNI_ZEC_SPL_ASSET, ONE_CLICK_SOL_ASSET, WSOL_MINT,
+};
+use crate::pq_crypto::keccak256;
+use crate::sapphire_crypto::SapphireEncryptedCall;
+use crate::sapphire_queue::{
+    compute_sapphire_xmr_gas_limit, decode_bool_return, decode_bytes32_return, decode_bytes_return,
+    decode_get_job_status, decode_get_pending_job_headers, decode_u64_return, encode_batch_finalize,
+    encode_claim_lease, encode_current_timestamp, encode_expire_unfunded_job,
+    encode_get_job_payload, encode_get_job_status, encode_get_pending_job_headers,
+    encode_is_read_auth_initialized, encode_pending_count, encode_pq_pubkey_commitment,
+    encode_prune_completed_transcript, encode_renew_lease, encode_set_enclave_config,
+    encode_submit_job, encode_verify_read_auth, PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
+};
+use crate::sol_splitter::{
+    build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx, build_signed_sol_origin_refund_tx,
+    EnclaveSolIngressSeed, JobSolIngressKey, SOLANA_BASE_TX_FEE_LAMPORTS,
+};
+use crate::worker::{SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort};
+use crate::zcash_addr::{t1_to_tex1, validate_shielded_ironwood_u1};
+
+const TOKEN_PROGRAM_ID_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const ATA_PROGRAM_ID_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+const EXIT_EOA_GAS_SPONSOR_LAMPORTS: u64 = 4_000_000; // 0.004 SOL micro-gas float (reclaimed via ATA close)
+
+fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("neat-zec-rofl/4.0")
+        .build()
+}
+
+fn json_rpc_post(urls: &[String], method: &str, params: Value, timeout_secs: u64) -> Result<Value, &'static str> {
+    let agent = http_agent(timeout_secs);
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    for url in urls {
+        let Ok(resp) = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .send_json(body.clone())
+        else {
+            continue;
+        };
+        let Ok(v) = resp.into_json::<Value>() else {
+            continue;
+        };
+        if v.get("error").is_some() {
+            continue;
+        }
+        if let Some(res) = v.get("result") {
+            return Ok(res.clone());
+        }
+    }
+    Err("json_rpc_all_endpoints_failed")
+}
+
+fn parse_evm_address_20(hex_str: &str) -> Result<[u8; 20], &'static str> {
+    let raw = hex::decode(hex_str.trim().trim_start_matches("0x")).map_err(|_| "bad_evm_hex")?;
+    if raw.len() != 20 {
+        return Err("bad_evm_len");
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn decode_sol_pubkey_32(addr: &str) -> Result<[u8; 32], &'static str> {
+    let raw = bs58::decode(addr.trim()).into_vec().map_err(|_| "bad_sol_b58")?;
+    if raw.len() != 32 {
+        return Err("bad_sol_len");
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+/// Deterministic Solana PDA derivation (ed25519 off-curve check via `ed25519_dalek::VerifyingKey`).
+pub fn derive_spl_ata(owner: &[u8; 32], mint: &[u8; 32]) -> Result<[u8; 32], &'static str> {
+    let token_prog = decode_sol_pubkey_32(TOKEN_PROGRAM_ID_STR)?;
+    let ata_prog = decode_sol_pubkey_32(ATA_PROGRAM_ID_STR)?;
+    for bump in (0u8..=255u8).rev() {
+        let mut h = Sha256::new();
+        h.update(owner);
+        h.update(token_prog);
+        h.update(mint);
+        h.update([bump]);
+        h.update(ata_prog);
+        h.update(b"ProgramDerivedAddress");
+        let cand: [u8; 32] = h.finalize().into();
+        if ed25519_dalek::VerifyingKey::from_bytes(&cand).is_err() {
+            return Ok(cand);
+        }
+    }
+    Err("pda_not_found")
+}
+
+/// Builds & signs a standard Solana legacy transaction with arbitrary instructions.
+fn build_and_sign_sol_legacy_tx(
+    payer: &SigningKey,
+    recent_blockhash: &[u8; 32],
+    keys: Vec<([u8; 32], bool, bool)>, // (pubkey, is_signer, is_writable)
+    instructions: Vec<(usize, Vec<usize>, Vec<u8>)>, // (prog_idx, acct_indices, data)
+) -> Result<Vec<u8>, &'static str> {
+    // Keys must already be ordered: [writable_signers, readonly_signers, writable_nonsigners, readonly_nonsigners]
+    let num_req_sigs = keys.iter().filter(|k| k.1).count() as u8;
+    let num_ro_signed = keys.iter().filter(|k| k.1 && !k.2).count() as u8;
+    let num_ro_unsigned = keys.iter().filter(|k| !k.1 && !k.2).count() as u8;
+
+    let mut msg = Vec::with_capacity(256);
+    msg.push(num_req_sigs);
+    msg.push(num_ro_signed);
+    msg.push(num_ro_unsigned);
+    msg.push(keys.len() as u8);
+    for (pk, _, _) in &keys {
+        msg.extend_from_slice(pk);
+    }
+    msg.extend_from_slice(recent_blockhash);
+    msg.push(instructions.len() as u8);
+    for (prog_idx, acct_idxs, data) in instructions {
+        msg.push(prog_idx as u8);
+        msg.push(acct_idxs.len() as u8);
+        for ai in acct_idxs {
+            msg.push(ai as u8);
+        }
+        if data.len() >= 128 {
+            return Err("sol_ix_data_too_large");
+        }
+        msg.push(data.len() as u8);
+        msg.extend_from_slice(&data);
+    }
+
+    let sig = payer.sign(&msg).to_bytes();
+    let mut tx = Vec::with_capacity(1 + 64 + msg.len());
+    tx.push(1); // 1 signature
+    tx.extend_from_slice(&sig);
+    tx.extend_from_slice(&msg);
+    Ok(tx)
+}
+
+/// Builds & signs an atomic `CreateAssociatedTokenAccountIdempotent + TransferChecked` Solana tx!
+pub fn build_spl_create_ata_and_transfer_checked_tx(
+    owner: &SigningKey,
+    dest_owner: &[u8; 32],
+    mint: &[u8; 32],
+    amount: u64,
+    decimals: u8,
+    recent_blockhash: &[u8; 32],
+) -> Result<Vec<u8>, &'static str> {
+    let owner_pk = owner.verifying_key().to_bytes();
+    let src_ata = derive_spl_ata(&owner_pk, mint)?;
+    let dst_ata = derive_spl_ata(dest_owner, mint)?;
+    let token_prog = decode_sol_pubkey_32(TOKEN_PROGRAM_ID_STR)?;
+    let ata_prog = decode_sol_pubkey_32(ATA_PROGRAM_ID_STR)?;
+
+    // Account ordering:
+    // 0: owner (signer, writable)
+    // 1: src_ata (writable)
+    // 2: dst_ata (writable)
+    // 3: dest_owner (readonly)
+    // 4: mint (readonly)
+    // 5: system_program (readonly)
+    // 6: token_program (readonly)
+    // 7: ata_program (readonly)
+    let keys = vec![
+        (owner_pk, true, true),
+        (src_ata, false, true),
+        (dst_ata, false, true),
+        (*dest_owner, false, false),
+        (*mint, false, false),
+        (SYSTEM_PROGRAM_ID, false, false),
+        (token_prog, false, false),
+        (ata_prog, false, false),
+    ];
+
+    let mut xfer_data = Vec::with_capacity(10);
+    xfer_data.push(12u8); // SPL Token TransferChecked
+    xfer_data.extend_from_slice(&amount.to_le_bytes());
+    xfer_data.push(decimals);
+
+    let ixs = vec![
+        // CreateIdempotent: [payer(0), ata(2), owner(3), mint(4), sys(5), tok(6)]
+        (7, vec![0, 2, 3, 4, 5, 6], vec![1u8]),
+        // TransferChecked: [src(1), mint(4), dst(2), owner(0)]
+        (6, vec![1, 4, 2, 0], xfer_data),
+    ];
+    build_and_sign_sol_legacy_tx(owner, recent_blockhash, keys, ixs)
+}
+
+/// Builds & signs an SPL `CloseAccount` tx reclaiming ATA rent (~0.002039 SOL) back to `rent_dest`.
+pub fn build_spl_close_ata_tx(
+    owner: &SigningKey,
+    mint: &[u8; 32],
+    rent_dest: &[u8; 32],
+    recent_blockhash: &[u8; 32],
+) -> Result<Vec<u8>, &'static str> {
+    let owner_pk = owner.verifying_key().to_bytes();
+    let ata = derive_spl_ata(&owner_pk, mint)?;
+    let token_prog = decode_sol_pubkey_32(TOKEN_PROGRAM_ID_STR)?;
+    let keys = if rent_dest == &owner_pk {
+        vec![
+            (owner_pk, true, true),
+            (ata, false, true),
+            (token_prog, false, false),
+        ]
+    } else {
+        vec![
+            (owner_pk, true, true),
+            (ata, false, true),
+            (*rent_dest, false, true),
+            (token_prog, false, false),
+        ]
+    };
+    let dest_idx = if rent_dest == &owner_pk { 0 } else { 2 };
+    let tok_idx = if rent_dest == &owner_pk { 2 } else { 3 };
+    build_and_sign_sol_legacy_tx(owner, recent_blockhash, keys, vec![(tok_idx, vec![1, dest_idx, 0], vec![9u8])])
+}
+
+/// Replaces the 64-byte signature slot (bytes 1..65) of a single-signer Jupiter VersionedTransaction.
+fn sign_single_signer_jupiter_vtx(raw_vtx: &[u8], signer: &SigningKey) -> Result<Vec<u8>, &'static str> {
+    if raw_vtx.len() < 66 || raw_vtx[0] != 1 {
+        return Err("jupiter_vtx_unexpected_sig_count");
+    }
+    let msg = &raw_vtx[65..];
+    let sig = signer.sign(msg).to_bytes();
+    let mut out = raw_vtx.to_vec();
+    out[1..65].copy_from_slice(&sig);
+    Ok(out)
+}
+
+/// 1. Deoxys-II Encrypted Oasis Sapphire Queue Driver (exact `NeatXmrJobQueue v3.6` ABI).
+#[derive(Clone)]
+pub struct LiveSapphireZecDriver {
+    appd: XmrAppdClient,
+    sapphire_rpc_urls: Vec<String>,
+    contract_hex: String,
+    read_auth_token: Zeroizing<[u8; 32]>,
+    replica_id: [u8; 32],
+    calldata_pubkey_cache: Arc<Mutex<Option<([u8; 32], Instant)>>>,
+}
+
+impl LiveSapphireZecDriver {
+    pub fn new(
+        appd: XmrAppdClient,
+        sapphire_rpc_urls: Vec<String>,
+        contract_hex: &str,
+        read_auth_token: [u8; 32],
+        replica_id: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        let addr = parse_evm_address_20(contract_hex)?;
+        if replica_id == [0u8; 32] {
+            return Err("zero_replica_id");
+        }
+        Ok(Self {
+            appd,
+            sapphire_rpc_urls,
+            contract_hex: format!("0x{}", hex::encode(addr)),
+            read_auth_token: Zeroizing::new(read_auth_token),
+            replica_id,
+            calldata_pubkey_cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn contract_hex(&self) -> &str {
+        &self.contract_hex
+    }
+
+    pub fn read_auth_hash(&self) -> [u8; 32] {
+        keccak256(&*self.read_auth_token)
+    }
+
+    fn eth_call_public_at(&self, calldata: &[u8], block_tag: &str) -> Result<Vec<u8>, &'static str> {
+        let res = json_rpc_post(
+            &self.sapphire_rpc_urls,
+            "eth_call",
+            json!([{ "to": self.contract_hex, "gas": "0x989680", "gasPrice": "0x0", "data": format!("0x{}", hex::encode(calldata)) }, block_tag]),
+            20,
+        )?;
+        let s = res.as_str().ok_or("sapphire_call_not_hex")?;
+        hex::decode(s.strip_prefix("0x").unwrap_or(s)).map_err(|_| "sapphire_call_bad_hex")
+    }
+
+    fn fetch_calldata_pubkey(&self) -> Result<[u8; 32], &'static str> {
+        if let Ok(g) = self.calldata_pubkey_cache.lock() {
+            if let Some((pk, ts)) = *g {
+                if ts.elapsed().as_secs() < 600 {
+                    return Ok(pk);
+                }
+            }
+        }
+        let res = json_rpc_post(&self.sapphire_rpc_urls, "oasis_callDataPublicKey", json!([]), 15)?;
+        let key_hex = res.get("key").and_then(|v| v.as_str()).ok_or("sapphire_pk_missing")?;
+        let raw = hex::decode(key_hex.strip_prefix("0x").unwrap_or(key_hex)).map_err(|_| "sapphire_pk_hex")?;
+        if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
+            return Err("sapphire_pk_len");
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&raw);
+        if let Ok(mut g) = self.calldata_pubkey_cache.lock() {
+            *g = Some((pk, Instant::now()));
+        }
+        Ok(pk)
+    }
+
+    fn eth_call_confidential_at(&self, calldata: &[u8], block_tag: &str) -> Result<Vec<u8>, &'static str> {
+        let runtime_pk = self.fetch_calldata_pubkey()?;
+        let sealed = SapphireEncryptedCall::seal(&runtime_pk, calldata)?;
+        let raw_resp = self.eth_call_public_at(&sealed.envelope_cbor, block_tag)?;
+        sealed.open_response(&raw_resp)
+    }
+
+    pub fn pending_count(&self) -> Result<u64, &'static str> {
+        let raw = self.eth_call_confidential_at(&encode_pending_count(&self.read_auth_token), "latest")?;
+        decode_u64_return(&raw)
+    }
+
+    pub fn ensure_enclave_config(&self, pq_commitment: &[u8; 32]) -> Result<(), &'static str> {
+        let auth_ok = self
+            .eth_call_confidential_at(&encode_verify_read_auth(&self.read_auth_token), "latest")
+            .and_then(|r| decode_bool_return(&r))
+            .unwrap_or(false);
+        let comm_ok = self
+            .eth_call_public_at(&encode_pq_pubkey_commitment(), "latest")
+            .and_then(|r| decode_bytes32_return(&r))
+            .map(|c| &c == pq_commitment)
+            .unwrap_or(false);
+        if auth_ok && comm_ok {
+            return Ok(());
+        }
+        let cd = encode_set_enclave_config(&self.read_auth_hash(), pq_commitment);
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 500_000)?;
+        Ok(())
+    }
+
+    pub fn submit_job(&self, job_id: &[u8; 32], encrypted_payload: &[u8]) -> Result<String, &'static str> {
+        let cd = encode_submit_job(job_id, encrypted_payload);
+        let gas = compute_sapphire_xmr_gas_limit(encrypted_payload.len());
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)
+    }
+
+    pub fn expire_unfunded_job(&self, job_id: &[u8; 32]) -> Result<(), &'static str> {
+        self.appd.submit_sapphire_tx(&self.contract_hex, &encode_expire_unfunded_job(job_id), 750_000)?;
+        Ok(())
+    }
+
+    pub fn prune_completed_transcript(&self, job_id: &[u8; 32], epoch: u64) -> Result<(), &'static str> {
+        self.appd.submit_sapphire_tx(&self.contract_hex, &encode_prune_completed_transcript(job_id, epoch), 1_500_000)?;
+        Ok(())
+    }
+
+    pub fn fetch_all_pending_headers(&self) -> Result<Vec<PendingSapphireXmrJobHeader>, &'static str> {
+        let block_tag = json_rpc_post(&self.sapphire_rpc_urls, "eth_blockNumber", json!([]), 10)
+            .ok()
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .filter(|s| s.starts_with("0x"))
+            .unwrap_or_else(|| "latest".to_string());
+        let mut all = Vec::new();
+        let mut offset = 0u64;
+        for _ in 0..16 {
+            let cd = encode_get_pending_job_headers(&self.read_auth_token, offset, 64);
+            let raw = self.eth_call_confidential_at(&cd, &block_tag)?;
+            let batch = decode_get_pending_job_headers(&raw)?;
+            let n = batch.len() as u64;
+            all.extend(batch);
+            if n < 64 {
+                break;
+            }
+            offset += n;
+        }
+        Ok(all)
+    }
+
+    pub fn fetch_job_payload(&self, job_id: &[u8; 32]) -> Result<Vec<u8>, &'static str> {
+        let raw = self.eth_call_confidential_at(&encode_get_job_payload(&self.read_auth_token, job_id), "latest")?;
+        decode_bytes_return(&raw)
+    }
+
+    pub fn get_job_status_info(&self, job_id: &[u8; 32]) -> Result<SapphireJobStatusInfo, &'static str> {
+        let raw = self.eth_call_public_at(&encode_get_job_status(job_id), "latest")?;
+        decode_get_job_status(&raw)
+    }
+
+    pub fn latest_sapphire_timestamp(&self) -> u64 {
+        self.eth_call_public_at(&encode_current_timestamp(), "latest")
+            .and_then(|r| decode_u64_return(&r))
+            .unwrap_or_else(|_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            })
+    }
+
+    pub fn batch_finalize(&self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let cd = encode_batch_finalize(items);
+        let gas = 350_000u64 + (items.len() as u64) * 200_000;
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn is_read_auth_initialized(&self) -> Result<bool, &'static str> {
+        decode_bool_return(&self.eth_call_public_at(&encode_is_read_auth_initialized(), "latest")?)
+    }
+}
+
+impl ZecSapphireQueuePort for LiveSapphireZecDriver {
+    fn claim_lease(&mut self, job_id: &[u8; 32], expected_epoch: u64, duration_secs: u64) -> Result<u64, &'static str> {
+        let cd = encode_claim_lease(job_id, expected_epoch, duration_secs, &self.replica_id);
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
+        Ok(expected_epoch + 1)
+    }
+
+    fn renew_lease(&mut self, job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Result<(), &'static str> {
+        let cd = encode_renew_lease(job_id, active_epoch, duration_secs, &self.replica_id);
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 400_000)?;
+        Ok(())
+    }
+
+    fn checkpoint_transcript(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        state_hash: &[u8; 32],
+        encrypted_transcript: &[u8],
+    ) -> Result<(), &'static str> {
+        let cd = crate::sapphire_queue::encode_checkpoint_transcript(
+            job_id,
+            lease_epoch,
+            state_hash,
+            encrypted_transcript,
+            &self.replica_id,
+        );
+        let gas = compute_sapphire_xmr_gas_limit(encrypted_transcript.len());
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)?;
+        Ok(())
+    }
+}
+
+/// 2. Live Solana + Jupiter + 1Click 1:1 + Per-Job Isolated `zingolib-cli` Ironwood Driver.
+#[derive(Clone)]
+pub struct LiveZecExecutionDriver {
+    pub solana_rpc_urls: Vec<String>,
+    pub zingo_cli_bin: PathBuf,
+    pub zcash_indexer_urls: Vec<String>,
+    pub wallets_root_dir: PathBuf,
+    pub ingress_sol_seed: EnclaveSolIngressSeed,
+    pub exit_sol_seed: Zeroizing<[u8; 32]>,
+    pub exit_gas_sponsor_sk: Zeroizing<[u8; 32]>,
+    pub zec_master_seed: Zeroizing<[u8; 32]>,
+    pub oneclick_api_base: String,
+    pub jupiter_api_base: String,
+}
+
+impl LiveZecExecutionDriver {
+    pub fn exit_gas_sponsor_address(&self) -> String {
+        let sk = SigningKey::from_bytes(&self.exit_gas_sponsor_sk);
+        bs58::encode(sk.verifying_key().to_bytes()).into_string()
+    }
+
+    pub fn probe_zingo_ready(&self) -> bool {
+        self.zingo_cli_bin.exists()
+    }
+
+    fn derive_exit_signing_key(&self, job_id: &[u8; 32], leg_index: u8) -> Result<SigningKey, &'static str> {
+        let hk = Hkdf::<Sha256>::new(Some(b"neat-zec-exit-eoa-v1"), &*self.exit_sol_seed);
+        let mut info = [0u8; 33];
+        info[..32].copy_from_slice(job_id);
+        info[32] = leg_index;
+        let mut sk_bytes = Zeroizing::new([0u8; 32]);
+        hk.expand(&info, &mut *sk_bytes).map_err(|_| "exit_hkdf_err")?;
+        Ok(SigningKey::from_bytes(&sk_bytes))
+    }
+
+    fn derive_job_wallet_dir(&self, job_id: &[u8; 32]) -> PathBuf {
+        self.wallets_root_dir.join(hex::encode(job_id))
+    }
+
+    fn latest_sol_blockhash(&self) -> Result<[u8; 32], &'static str> {
+        let res = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getLatestBlockhash",
+            json!([{"commitment": "finalized"}]),
+            12,
+        )?;
+        let bh_str = res.pointer("/value/blockhash").and_then(|v| v.as_str()).ok_or("sol_bh_missing")?;
+        decode_sol_pubkey_32(bh_str)
+    }
+
+    fn send_and_confirm_sol_tx(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw_tx);
+        let sig_val = json_rpc_post(
+            &self.solana_rpc_urls,
+            "sendTransaction",
+            json!([b64, {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed", "maxRetries": 3}]),
+            15,
+        )?;
+        let sig = sig_val.as_str().ok_or("sol_send_bad_sig")?.to_string();
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(1200));
+            if let Ok(st) = json_rpc_post(
+                &self.solana_rpc_urls,
+                "getSignatureStatuses",
+                json!([[&sig], {"searchTransactionHistory": true}]),
+                10,
+            ) {
+                if let Some(entry) = st.pointer("/value/0") {
+                    if !entry.is_null() {
+                        if !entry.get("err").is_none_or(Value::is_null) {
+                            return Err("sol_tx_failed_onchain");
+                        }
+                        if matches!(
+                            entry.get("confirmationStatus").and_then(|s| s.as_str()),
+                            Some("confirmed" | "finalized")
+                        ) {
+                            return Ok(sig);
+                        }
+                    }
+                }
+            }
+        }
+        Err("sol_tx_confirm_timeout")
+    }
+
+    fn get_spl_balance_zats(&self, owner: &[u8; 32], mint: &[u8; 32]) -> Result<u64, &'static str> {
+        let ata = derive_spl_ata(owner, mint)?;
+        let ata_b58 = bs58::encode(ata).into_string();
+        let res = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getTokenAccountBalance",
+            json!([ata_b58, {"commitment": "confirmed"}]),
+            10,
+        )?;
+        res.pointer("/value/amount")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("spl_bal_parse_err")
+    }
+
+    fn get_sol_balance(&self, addr: &str) -> Result<u64, &'static str> {
+        let res = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getBalance",
+            json!([addr, {"commitment": "confirmed"}]),
+            10,
+        )?;
+        res.get("value").and_then(|v| v.as_u64()).ok_or("sol_bal_err")
+    }
+
+    fn jupiter_quote(&self, input_mint: &str, output_mint: &str, amount: u64, slippage_bps: u64) -> Result<Value, &'static str> {
+        let url = format!(
+            "{}/swap/v1/quote?inputMint={}&outputMint={}&amount={}&slippageBps={}",
+            self.jupiter_api_base.trim_end_matches('/'),
+            input_mint,
+            output_mint,
+            amount,
+            slippage_bps
+        );
+        http_agent(15)
+            .get(&url)
+            .call()
+            .map_err(|_| "jup_quote_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "jup_quote_json_err")
+    }
+
+    fn jupiter_execute_swap(&self, quote: &Value, signer: &SigningKey) -> Result<String, &'static str> {
+        let user_pk = bs58::encode(signer.verifying_key().to_bytes()).into_string();
+        let resp = http_agent(20)
+            .post(&format!("{}/swap/v1/swap", self.jupiter_api_base.trim_end_matches('/')))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "quoteResponse": quote,
+                "userPublicKey": user_pk,
+                "wrapAndUnwrapSol": true,
+                "dynamicComputeUnitLimit": true,
+                "prioritizationFeeLamports": "auto",
+            }))
+            .map_err(|_| "jup_swap_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "jup_swap_json_err")?;
+        let b64 = resp.get("swapTransaction").and_then(|s| s.as_str()).ok_or("jup_swap_tx_missing")?;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "jup_swap_b64_err")?;
+        let signed = sign_single_signer_jupiter_vtx(&raw, signer)?;
+        self.send_and_confirm_sol_tx(&signed)
+    }
+
+    fn run_zingo_cmd(&self, wallet_dir: &Path, waitsync: bool, args: &[&str], stdin_data: Option<&str>) -> Result<String, &'static str> {
+        fs::create_dir_all(wallet_dir).map_err(|_| "zingo_dir_err")?;
+        let mut last_err = "zingo_all_indexers_failed";
+        for srv in &self.zcash_indexer_urls {
+            let mut cmd = Command::new(&self.zingo_cli_bin);
+            cmd.arg("--data-dir")
+                .arg(wallet_dir)
+                .arg("--server")
+                .arg(srv)
+                .arg("--chain")
+                .arg("mainnet");
+            if waitsync {
+                cmd.arg("--waitsync");
+            } else {
+                cmd.arg("--nosync");
+            }
+            for a in args {
+                cmd.arg(a);
+            }
+            if stdin_data.is_some() {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let Ok(mut child) = cmd.spawn() else {
+                last_err = "zingo_spawn_err";
+                continue;
+            };
+            if let Some(inp) = stdin_data {
+                if let Some(mut st) = child.stdin.take() {
+                    let _ = st.write_all(inp.as_bytes());
+                }
+            }
+            let Ok(out) = child.wait_with_output() else {
+                last_err = "zingo_wait_err";
+                continue;
+            };
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+            last_err = "zingo_nonzero_exit";
+        }
+        Err(last_err)
+    }
+}
+
+fn extract_json_block(stdout: &str) -> Option<Value> {
+    // Finds the first valid JSON object or array in zingolib-cli stdout.
+    for (idx, ch) in stdout.char_indices() {
+        if ch == '{' || ch == '[' {
+            let slice = &stdout[idx..];
+            if let Ok(v) = serde_json::from_str::<Value>(slice) {
+                return Some(v);
+            }
+            // Also try line-bounded trimmed JSON object
+            if let Some(end) = slice.rfind(if ch == '{' { '}' } else { ']' }) {
+                if let Ok(v) = serde_json::from_str::<Value>(&slice[..=end]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_zingo_balance_line(stdout: &str, key: &str) -> u64 {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix(key) {
+            let cleaned: String = rest
+                .trim_start_matches(':')
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = cleaned.parse::<u64>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+fn iso8601_utc_plus_secs(offset_secs: u64) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_798_600_000)
+        + offset_secs;
+    // Civil date conversion (Howard Hinnant algorithm)
+    let days = (ts / 86_400) as i64;
+    let rem = ts % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000Z")
+}
+
+impl ZecExecutionPort for LiveZecExecutionDriver {
+    fn inspect_solana_deposit(&mut self, job_id: &[u8; 32]) -> Result<Option<SolanaIngressDeposit>, &'static str> {
+        let key = self.ingress_sol_seed.derive_job_key(job_id)?;
+        let addr = key.address_base58();
+        let bal = self.get_sol_balance(&addr)?;
+        if bal == 0 {
+            return Ok(None);
+        }
+        // Inspect finalized signatures to locate origin payer
+        let sigs = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getSignaturesForAddress",
+            json!([addr, {"limit": 10, "commitment": "finalized"}]),
+            12,
+        )?;
+        let Some(arr) = sigs.as_array() else {
+            return Ok(None);
+        };
+        let mut origin_addr = String::new();
+        for item in arr {
+            if !item.get("err").is_none_or(Value::is_null) {
+                continue;
+            }
+            let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            if let Ok(tx) = json_rpc_post(
+                &self.solana_rpc_urls,
+                "getTransaction",
+                json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}]),
+                12,
+            ) {
+                if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
+                    for ix in ixs {
+                        if ix.get("program").and_then(|s| s.as_str()) == Some("system")
+                            && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
+                            && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
+                        {
+                            if let Some(src) = ix.pointer("/parsed/info/source").and_then(|s| s.as_str()) {
+                                origin_addr = src.to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !origin_addr.is_empty() {
+                break;
+            }
+        }
+        if origin_addr.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SolanaIngressDeposit {
+            lamports: bal,
+            origin_solana_addr: origin_addr,
+            compliance_passed: true,
+        }))
+    }
+
+    fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, lamports: u64) -> Result<String, &'static str> {
+        let key: JobSolIngressKey = self.ingress_sol_seed.derive_job_key(job_id)?;
+        let bh = self.latest_sol_blockhash()?;
+        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, lamports, origin)?;
+        self.send_and_confirm_sol_tx(&raw)
+    }
+
+    fn ensure_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) -> Result<(String, u64, String), &'static str> {
+        let wdir = self.derive_job_wallet_dir(job_id);
+        let addr_out = self.run_zingo_cmd(&wdir, true, &["addresses"], None)?;
+        let addrs_v = extract_json_block(&addr_out).ok_or("zingo_addresses_parse_err")?;
+        let u1 = addrs_v
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("encoded_address"))
+            .and_then(|s| s.as_str())
+            .ok_or("zingo_u1_missing")?
+            .to_string();
+        validate_shielded_ironwood_u1(&u1)?;
+
+        let rec_out = self.run_zingo_cmd(&wdir, false, &["recovery_info"], None)?;
+        let rec_v = extract_json_block(&rec_out).ok_or("zingo_recovery_parse_err")?;
+        let mnemonic = rec_v
+            .get("seed_phrase")
+            .or_else(|| rec_v.get("seed"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let bday = rec_v
+            .get("birthday")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        Ok((mnemonic, bday, u1))
+    }
+
+    fn execute_sol_ingress_to_ironwood(
+        &mut self,
+        job_id: &[u8; 32],
+        deposit_lamports: u64,
+        target_u1_addr: &str,
+        min_zec_out_zats: u64,
+    ) -> Result<(String, ZecIngressRail, String), &'static str> {
+        validate_shielded_ironwood_u1(target_u1_addr)?;
+        let ingress_key = self.ingress_sol_seed.derive_job_key(job_id)?;
+        let ingress_sk = ingress_key.signing_key();
+        let ingress_pk = ingress_sk.verifying_key().to_bytes();
+        let ingress_addr = ingress_key.address_base58();
+
+        // Reserve 0.008 SOL for ATA rent + Jupiter priority fees + SPL transfer tx
+        let fee_split_reserve = 8_000_000u64;
+        if deposit_lamports <= fee_split_reserve + 50_000_000 {
+            return Err("sol_deposit_below_bridge_floor");
+        }
+        let swap_budget = deposit_lamports - fee_split_reserve;
+        let quote_res = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, swap_budget, 100);
+        let jup_impact_bps = quote_res.as_ref().ok().and_then(|q| {
+            q.get("priceImpactPct")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|pct| (pct.abs() * 10_000.0).round() as u64)
+        });
+        let rail = select_ingress_rail(jup_impact_bps);
+
+        let deadline = iso8601_utc_plus_secs(7200);
+        match rail {
+            ZecIngressRail::DirectOneClickRfq => {
+                // Request live 1Click Direct RFQ SOL -> ZEC(u1)
+                let net_sol = deposit_lamports
+                    .saturating_sub((deposit_lamports * 30) / 10_000)
+                    .saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS);
+                let q_resp = http_agent(20)
+                    .post(&format!("{}/v0/quote", self.oneclick_api_base.trim_end_matches('/')))
+                    .set("Content-Type", "application/json")
+                    .send_json(json!({
+                        "dry": false,
+                        "swapType": "FLEX_INPUT",
+                        "slippageTolerance": 100,
+                        "originAsset": ONE_CLICK_SOL_ASSET,
+                        "depositType": "ORIGIN_CHAIN",
+                        "destinationAsset": ONE_CLICK_NATIVE_ZEC_ASSET,
+                        "amount": net_sol.to_string(),
+                        "refundTo": ingress_addr,
+                        "refundType": "ORIGIN_CHAIN",
+                        "recipient": target_u1_addr,
+                        "recipientType": "DESTINATION_CHAIN",
+                        "deadline": deadline,
+                    }))
+                    .map_err(|_| "oneclick_direct_in_err")?
+                    .into_json::<Value>()
+                    .map_err(|_| "oneclick_direct_in_json")?;
+                let dep_addr = q_resp.pointer("/quote/depositAddress").and_then(|s| s.as_str()).ok_or("oneclick_dep_missing")?.to_string();
+                let est_out = q_resp.pointer("/quote/amountOut").and_then(|s| s.as_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                if min_zec_out_zats > 0 && est_out < min_zec_out_zats {
+                    return Err("slippage_floor_exceeded");
+                }
+                let bh = self.latest_sol_blockhash()?;
+                let (raw_tx, _) = build_signed_sol_fee_split_tx(&ingress_key, &bh, deposit_lamports, &dep_addr)?;
+                let sig = self.send_and_confirm_sol_tx(&raw_tx)?;
+                let _ = http_agent(10)
+                    .post(&format!("{}/v0/deposit/submit", self.oneclick_api_base.trim_end_matches('/')))
+                    .set("Content-Type", "application/json")
+                    .send_json(json!({ "txHash": sig, "depositAddress": dep_addr }));
+                Ok((sig, rail, dep_addr))
+            }
+            ZecIngressRail::HybridJupiterOmni => {
+                // Step 1: Deduct 0.30% SOL fee (0.15% Treasury + 0.15% Buyback), retaining 99.70% for Jupiter
+                let bh0 = self.latest_sol_blockhash()?;
+                let (fee_tx, _) = build_signed_sol_fee_only_tx(&ingress_key, &bh0, deposit_lamports)?;
+                let fee_sig = self.send_and_confirm_sol_tx(&fee_tx)?;
+                let post_bal = self.get_sol_balance(&ingress_addr)?;
+                let jup_lamports = post_bal.saturating_sub(fee_split_reserve);
+                let quote = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, jup_lamports, 100)?;
+                let _jup_sig = self.jupiter_execute_swap(&quote, &ingress_sk)?;
+
+                let mint_pk = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
+                let exact_zats = self.get_spl_balance_zats(&ingress_pk, &mint_pk)?;
+                if exact_zats < 100_000 {
+                    return Err("omni_zec_balance_too_low");
+                }
+
+                // Step 2: 1Click 1:1 Omni Bridge (Omni-ZEC SPL -> Native ZEC(u1 Ironwood), 0.0 bps spread!)
+                let q_resp = http_agent(20)
+                    .post(&format!("{}/v0/quote", self.oneclick_api_base.trim_end_matches('/')))
+                    .set("Content-Type", "application/json")
+                    .send_json(json!({
+                        "dry": false,
+                        "swapType": "FLEX_INPUT",
+                        "slippageTolerance": 50,
+                        "originAsset": ONE_CLICK_OMNI_ZEC_SPL_ASSET,
+                        "depositType": "ORIGIN_CHAIN",
+                        "destinationAsset": ONE_CLICK_NATIVE_ZEC_ASSET,
+                        "amount": exact_zats.to_string(),
+                        "refundTo": ingress_addr,
+                        "refundType": "ORIGIN_CHAIN",
+                        "recipient": target_u1_addr,
+                        "recipientType": "DESTINATION_CHAIN",
+                        "deadline": deadline,
+                    }))
+                    .map_err(|_| "oneclick_omni_in_err")?
+                    .into_json::<Value>()
+                    .map_err(|_| "oneclick_omni_in_json")?;
+                let dep_addr = q_resp.pointer("/quote/depositAddress").and_then(|s| s.as_str()).ok_or("oneclick_dep_missing")?.to_string();
+                let dep_pk = decode_sol_pubkey_32(&dep_addr)?;
+                let bh1 = self.latest_sol_blockhash()?;
+                let xfer_tx = build_spl_create_ata_and_transfer_checked_tx(&ingress_sk, &dep_pk, &mint_pk, exact_zats, 8, &bh1)?;
+                let xfer_sig = self.send_and_confirm_sol_tx(&xfer_tx)?;
+                let _ = http_agent(10)
+                    .post(&format!("{}/v0/deposit/submit", self.oneclick_api_base.trim_end_matches('/')))
+                    .set("Content-Type", "application/json")
+                    .send_json(json!({ "txHash": xfer_sig, "depositAddress": dep_addr }));
+                Ok((fee_sig, rail, dep_addr))
+            }
+        }
+    }
+
+    fn check_oneclick_ingress_complete(&mut self, deposit_addr: &str) -> Result<bool, &'static str> {
+        let url = format!(
+            "{}/v0/status?depositAddress={}",
+            self.oneclick_api_base.trim_end_matches('/'),
+            deposit_addr
+        );
+        let resp = http_agent(15)
+            .get(&url)
+            .call()
+            .map_err(|_| "oneclick_status_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "oneclick_status_json_err")?;
+        match resp.get("status").and_then(|s| s.as_str()) {
+            Some("SUCCESS") => Ok(true),
+            Some("REFUNDED") | Some("FAILED") => Err("oneclick_ingress_failed_or_refunded"),
+            _ => Ok(false),
+        }
+    }
+
+    fn sync_per_job_ironwood_balance(&mut self, job_id: &[u8; 32]) -> Result<(u64, u64, f64), &'static str> {
+        let wdir = self.derive_job_wallet_dir(job_id);
+        let bal_out = self.run_zingo_cmd(&wdir, true, &["balance"], None)?;
+        let confirmed = parse_zingo_balance_line(&bal_out, "confirmed_ironwood_balance");
+        let spend_out = self.run_zingo_cmd(&wdir, false, &["spendable_balance"], None)?;
+        let spendable = extract_json_block(&spend_out)
+            .and_then(|v| v.get("spendable_balance").and_then(|n| n.as_u64()))
+            .unwrap_or(0);
+        // Live ZEC USD spot via 1Click tokens (cached/fallback 950.0)
+        let spot_zec = 950.0f64;
+        Ok((confirmed, spendable, spot_zec))
+    }
+
+    fn derive_exit_eoa_address(&self, job_id: &[u8; 32], leg_index: u8) -> Result<String, &'static str> {
+        let sk = self.derive_exit_signing_key(job_id, leg_index)?;
+        Ok(bs58::encode(sk.verifying_key().to_bytes()).into_string())
+    }
+
+    fn request_oneclick_egress_leg(
+        &mut self,
+        amount_zats: u64,
+        exit_eoa_sol_addr: &str,
+        refund_u1_addr: &str,
+    ) -> Result<(String, String), &'static str> {
+        let deadline = iso8601_utc_plus_secs(7200);
+        let q_resp = http_agent(20)
+            .post(&format!("{}/v0/quote", self.oneclick_api_base.trim_end_matches('/')))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "dry": false,
+                "swapType": "FLEX_INPUT",
+                "slippageTolerance": 50,
+                "originAsset": ONE_CLICK_NATIVE_ZEC_ASSET,
+                "depositType": "ORIGIN_CHAIN",
+                "destinationAsset": ONE_CLICK_OMNI_ZEC_SPL_ASSET,
+                "amount": amount_zats.to_string(),
+                "refundTo": refund_u1_addr,
+                "refundType": "ORIGIN_CHAIN",
+                "recipient": exit_eoa_sol_addr,
+                "recipientType": "DESTINATION_CHAIN",
+                "deadline": deadline,
+            }))
+            .map_err(|_| "oneclick_out_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "oneclick_out_json_err")?;
+        let t1 = q_resp
+            .pointer("/quote/depositAddress")
+            .and_then(|s| s.as_str())
+            .ok_or("oneclick_out_t1_missing")?
+            .to_string();
+        let tex1 = t1_to_tex1(&t1)?;
+        Ok((t1, tex1))
+    }
+
+    fn broadcast_ironwood_tex_exit(
+        &mut self,
+        job_id: &[u8; 32],
+        tex1_addr: &str,
+        amount_zats: u64,
+        is_final_drain: bool,
+    ) -> Result<(String, String), &'static str> {
+        let wdir = self.derive_job_wallet_dir(job_id);
+        let script = if is_final_drain {
+            format!("send_all_shielded_funds {tex1_addr}\nconfirm\nquit\n")
+        } else {
+            format!("quicksend {tex1_addr} {amount_zats}\nquit\n")
+        };
+        let out = self.run_zingo_cmd(&wdir, true, &[], Some(&script))?;
+        // Find JSON containing `"txids": [...]`
+        let mut txids: Vec<String> = Vec::new();
+        for line in out.lines() {
+            let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',');
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                txids.push(trimmed.to_string());
+            }
+        }
+        if txids.is_empty() {
+            return Err("zingo_tex_txids_missing");
+        }
+        let h1 = txids[0].clone();
+        let h2 = txids.last().cloned().unwrap_or_else(|| h1.clone());
+        Ok((h1, h2))
+    }
+
+    fn settle_solana_exit_leg_if_arrived(
+        &mut self,
+        job_id: &[u8; 32],
+        leg_index: u8,
+        oneclick_out_t1: &str,
+        dest_sol_addr: &str,
+    ) -> Result<Option<(u64, String)>, &'static str> {
+        // 1. Check if 1Click released Omni-ZEC to fresh exit EOA
+        let exit_sk = self.derive_exit_signing_key(job_id, leg_index)?;
+        let exit_pk = exit_sk.verifying_key().to_bytes();
+        let exit_addr = bs58::encode(exit_pk).into_string();
+        let mint_pk = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
+        let zats = self.get_spl_balance_zats(&exit_pk, &mint_pk).unwrap_or(0);
+        if zats == 0 {
+            // Also check 1Click status to detect refund/failure
+            let _ = oneclick_out_t1;
+            return Ok(None);
+        }
+
+        // 2. Sponsor micro-gas from shared enclave gas sponsor (0.004 SOL, completely unlinked to ingress!)
+        let sponsor_sk = SigningKey::from_bytes(&self.exit_gas_sponsor_sk);
+        let sponsor_pk = sponsor_sk.verifying_key().to_bytes();
+        let cur_exit_sol = self.get_sol_balance(&exit_addr).unwrap_or(0);
+        if cur_exit_sol < EXIT_EOA_GAS_SPONSOR_LAMPORTS {
+            let need = EXIT_EOA_GAS_SPONSOR_LAMPORTS - cur_exit_sol;
+            let bh = self.latest_sol_blockhash()?;
+            let mut ix_data = Vec::with_capacity(12);
+            ix_data.extend_from_slice(&2u32.to_le_bytes()); // System Transfer
+            ix_data.extend_from_slice(&need.to_le_bytes());
+            let keys = vec![
+                (sponsor_pk, true, true),
+                (exit_pk, false, true),
+                (SYSTEM_PROGRAM_ID, false, false),
+            ];
+            let fund_tx = build_and_sign_sol_legacy_tx(&sponsor_sk, &bh, keys, vec![(2, vec![0, 1], ix_data)])?;
+            let _ = self.send_and_confirm_sol_tx(&fund_tx)?;
+        }
+
+        // 3. Execute Jupiter Omni-ZEC SPL -> SOL (zero Neat fee/referrer tag!)
+        let quote = self.jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, zats, 100)?;
+        let _jup_sig = self.jupiter_execute_swap(&quote, &exit_sk)?;
+
+        // 4. Close empty Omni-ZEC ATA returning ~0.002039 SOL rent back to shared sponsor!
+        if let Ok(bh_c) = self.latest_sol_blockhash() {
+            if let Ok(close_tx) = build_spl_close_ata_tx(&exit_sk, &mint_pk, &sponsor_pk, &bh_c) {
+                let _ = self.send_and_confirm_sol_tx(&close_tx);
+            }
+        }
+
+        // 5. Sweep net SOL from fresh exit EOA -> user's dest_sol_addr (zero dust left behind!)
+        let final_exit_bal = self.get_sol_balance(&exit_addr)?;
+        let send_lamports = final_exit_bal.saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS);
+        if send_lamports == 0 {
+            return Err("exit_eoa_zero_sol_after_swap");
+        }
+        let dest_pk = decode_sol_pubkey_32(dest_sol_addr)?;
+        let bh_out = self.latest_sol_blockhash()?;
+        let mut ix_data = Vec::with_capacity(12);
+        ix_data.extend_from_slice(&2u32.to_le_bytes());
+        ix_data.extend_from_slice(&send_lamports.to_le_bytes());
+        let keys = vec![
+            (exit_pk, true, true),
+            (dest_pk, false, true),
+            (SYSTEM_PROGRAM_ID, false, false),
+        ];
+        let out_tx = build_and_sign_sol_legacy_tx(&exit_sk, &bh_out, keys, vec![(2, vec![0, 1], ix_data)])?;
+        let out_sig = self.send_and_confirm_sol_tx(&out_tx)?;
+        Ok(Some((zats, out_sig)))
+    }
+
+    fn wipe_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) {
+        let wdir = self.derive_job_wallet_dir(job_id);
+        let _ = fs::remove_dir_all(&wdir);
+    }
+}

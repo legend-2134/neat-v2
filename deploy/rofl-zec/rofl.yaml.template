@@ -1,0 +1,39 @@
+# Template for `deploy/rofl-zec/rofl.yaml` (copy to `rofl.yaml` — gitignored — before running `oasis rofl create/build/deploy`).
+name: neat-zec-rofl
+version: 0.1.0
+tee: tdx
+kind: container
+resources:
+  memory: 4096
+  cpus: 4
+  storage:
+    kind: disk-persistent
+    size: 10000
+artifacts:
+  firmware: https://github.com/oasisprotocol/oasis-boot/releases/download/v0.7.0/ovmf.tdx.fd#cb3675d68f450dcc95861c6360181a63dc1e7fa176cc23bfca26fd689663d6bc
+  kernel: https://github.com/oasisprotocol/oasis-boot/releases/download/v0.7.0/stage1.bin#0658d197ddbac905c07c1e90b47b51efef54c72d27ba5589bb05ae59446fa6cc
+  stage2: https://github.com/oasisprotocol/oasis-boot/releases/download/v0.7.0/stage2-podman.tar.bz2#e102a39395363cf178f9e5c2cc2f4d78623dba955647a6073c9298bf09c9c1ff
+  container:
+    runtime: https://github.com/oasisprotocol/oasis-sdk/releases/download/rofl-containers%2Fv0.12.0/rofl-containers#719c6d002eab8d3448567894092ce5d55a2fcab307f8065559a6c21a316c305f
+    compose: compose.yaml
+deployments:
+  mainnet-zec-v40:
+    app_id: rofl1_REPLACE_AFTER_OASIS_ROFL_CREATE
+    network: mainnet
+    paratime: sapphire
+    admin: neat_mainnet_v25_deployer
+    oci_repository: ghcr.io/legend-2134/neat-rofl:orc-mainnet-zec-v40
+    trust_root:
+      height: 0
+      hash: ""
+    policy:
+      quotes:
+        pcs:
+          tcb_validity_period: 30
+          min_tcb_evaluation_data_number: 22
+          tdx: {}
+      enclaves: []
+      endorsements:
+        - any: {}
+      fees: endorsing_node
+      max_expiration: 3

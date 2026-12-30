@@ -1,0 +1,698 @@
+//! Crash-Safe, Replica-Fenced Zcash Ironwood Worker FSM (`Mode A: SOL -> Shielded ZEC` +
+//! `Mode B: SOL -> Shielded ZEC Ironwood -> CSPRNG Multi-Leg ZIP-320 TEX -> Fresh Exit EOAs -> SOL`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::planner::{
+    plan_csprng_ironwood_exit_legs, PlannedZecExitLeg, ZecIngressRail, ZecRouteMode,
+    MAX_DWELL_SECS, MIN_DWELL_SECS,
+};
+use crate::pq_crypto::{
+    parse_user_recovery_pk, validate_zec_job_payload, HybridPqKeypair, PqEnvelopeContext,
+    ZecJobPayload,
+};
+use crate::sapphire_queue::{XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED};
+use crate::wal::{build_verified_zec_wal_checkpoint, ZecIronwoodWalTranscript};
+
+pub const ZEC_MIN_DEPOSIT_LAMPORTS: u64 = 100_000_000; // 0.10 SOL (~$6) minimum
+pub const COARSE_FINALIZE_EPOCH_SECS: u64 = 900; // 15-minute UTC epoch batching
+pub const DEFAULT_LEASE_SECS: u64 = 1800; // 30 minutes
+pub const UNFUNDED_EXPIRY_SECS: u64 = 2700; // 45 minutes
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitLegExecState {
+    pub leg_index: u8,
+    pub amount_zats: u64,
+    pub not_before_unix: u64,
+    pub is_final_drain: bool,
+    pub exit_eoa_sol_addr: String,
+    pub oneclick_out_t1: String,
+    pub oneclick_out_tex1: String,
+    pub zec_tex_hop1_txid: String,
+    pub zec_tex_hop2_txid: String,
+    pub omni_zec_received_zats: u64,
+    pub sol_out_sig: String,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZecJobCursor {
+    AwaitingDeposit,
+    LeaseClaimed {
+        lease_epoch: u64,
+        deposit_lamports: u64,
+        origin_solana_addr: String,
+        deposit_unix: u64,
+    },
+    /// Per-job Ironwood wallet created & PQ WAL checkpointed BEFORE moving funds (Mode B),
+    /// or fee split ready (Mode A).
+    IngressDispatched {
+        lease_epoch: u64,
+        origin_solana_addr: String,
+        deposit_lamports: u64,
+        fee_split_sig: String,
+        rail: ZecIngressRail,
+        oneclick_in_deposit: String,
+        per_job_u1_addr: String,
+        wallet_birthday: u64,
+        wal_state_hash: [u8; 32],
+    },
+    /// Mode B: Ironwood shielded note confirmed & spendable; CSPRNG exit legs planned & dwelling!
+    IronwoodDwellingAndExiting {
+        lease_epoch: u64,
+        origin_solana_addr: String,
+        per_job_u1_addr: String,
+        wallet_birthday: u64,
+        confirmed_ironwood_zats: u64,
+        wal_state_hash: [u8; 32],
+        legs: Vec<ExitLegExecState>,
+    },
+    PendingFinalize {
+        lease_epoch: u64,
+        final_status: u8,
+        completed_epoch: u64,
+    },
+}
+
+impl ZecJobCursor {
+    pub fn lease_epoch(&self) -> Option<u64> {
+        match self {
+            Self::AwaitingDeposit => None,
+            Self::LeaseClaimed { lease_epoch, .. }
+            | Self::IngressDispatched { lease_epoch, .. }
+            | Self::IronwoodDwellingAndExiting { lease_epoch, .. }
+            | Self::PendingFinalize { lease_epoch, .. } => Some(*lease_epoch),
+        }
+    }
+
+    pub fn with_updated_lease_epoch(self, new_epoch: u64) -> Self {
+        match self {
+            Self::AwaitingDeposit => Self::AwaitingDeposit,
+            Self::LeaseClaimed {
+                deposit_lamports,
+                origin_solana_addr,
+                deposit_unix,
+                ..
+            } => Self::LeaseClaimed {
+                lease_epoch: new_epoch,
+                deposit_lamports,
+                origin_solana_addr,
+                deposit_unix,
+            },
+            Self::IngressDispatched {
+                origin_solana_addr,
+                deposit_lamports,
+                fee_split_sig,
+                rail,
+                oneclick_in_deposit,
+                per_job_u1_addr,
+                wallet_birthday,
+                wal_state_hash,
+                ..
+            } => Self::IngressDispatched {
+                lease_epoch: new_epoch,
+                origin_solana_addr,
+                deposit_lamports,
+                fee_split_sig,
+                rail,
+                oneclick_in_deposit,
+                per_job_u1_addr,
+                wallet_birthday,
+                wal_state_hash,
+            },
+            Self::IronwoodDwellingAndExiting {
+                origin_solana_addr,
+                per_job_u1_addr,
+                wallet_birthday,
+                confirmed_ironwood_zats,
+                wal_state_hash,
+                legs,
+                ..
+            } => Self::IronwoodDwellingAndExiting {
+                lease_epoch: new_epoch,
+                origin_solana_addr,
+                per_job_u1_addr,
+                wallet_birthday,
+                confirmed_ironwood_zats,
+                wal_state_hash,
+                legs,
+            },
+            Self::PendingFinalize {
+                final_status,
+                completed_epoch,
+                ..
+            } => Self::PendingFinalize {
+                lease_epoch: new_epoch,
+                final_status,
+                completed_epoch,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZecStepOutcome {
+    WaitingForDeposit,
+    WaitingForIngressConfirmation,
+    WaitingForIronwoodSpendable,
+    WaitingForExitLegDwellOrBridge {
+        completed_legs: usize,
+        total_legs: usize,
+    },
+    Progressed {
+        next_cursor: ZecJobCursor,
+    },
+    ReadyToFinalize {
+        lease_epoch: u64,
+        final_status: u8,
+    },
+}
+
+/// Coarse 15-minute UTC epoch finalizer (eliminates per-job finalization timing correlation).
+#[derive(Debug, Default, Clone)]
+pub struct CoarseFinalizeBatcher {
+    entries: BTreeMap<[u8; 32], (u64, u8, u64)>, // job_id -> (lease_epoch, final_status, ready_epoch)
+}
+
+impl CoarseFinalizeBatcher {
+    pub fn push(&mut self, job_id: [u8; 32], lease_epoch: u64, final_status: u8, now_unix: u64) {
+        let completed_epoch = now_unix / COARSE_FINALIZE_EPOCH_SECS;
+        self.entries
+            .insert(job_id, (lease_epoch, final_status, completed_epoch));
+    }
+
+    pub fn push_with_epoch(
+        &mut self,
+        job_id: [u8; 32],
+        lease_epoch: u64,
+        final_status: u8,
+        completed_epoch: u64,
+    ) {
+        self.entries
+            .insert(job_id, (lease_epoch, final_status, completed_epoch));
+    }
+
+    pub fn update_epoch(&mut self, job_id: &[u8; 32], new_lease_epoch: u64) {
+        if let Some(entry) = self.entries.get_mut(job_id) {
+            entry.0 = new_lease_epoch;
+        }
+    }
+
+    pub fn ready_batch(&self, now_unix: u64) -> Vec<([u8; 32], u64, u8)> {
+        let cur_epoch = now_unix / COARSE_FINALIZE_EPOCH_SECS;
+        self.entries
+            .iter()
+            .filter(|(_, &(_, _, ep))| cur_epoch > ep)
+            .map(|(&id, &(le, st, _))| (id, le, st))
+            .collect()
+    }
+
+    pub fn remove_many(&mut self, ids: &[[u8; 32]]) {
+        for id in ids {
+            self.entries.remove(id);
+        }
+    }
+}
+
+/// AEAD-sealed crash-recovery cursor store (`fsync` atomic replace, identical to `neat-xmr-rofl`).
+pub struct SealedZecCursorStore {
+    path: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+const CURSOR_MAGIC: &[u8; 4] = b"NZC1";
+
+impl SealedZecCursorStore {
+    pub fn open(state_dir: &Path, key: [u8; 32]) -> Result<Self, &'static str> {
+        fs::create_dir_all(state_dir).map_err(|_| "cursor_dir_err")?;
+        Ok(Self {
+            path: state_dir.join("zec_cursors.sealed"),
+            key: Zeroizing::new(key),
+        })
+    }
+
+    pub fn load(&self) -> HashMap<[u8; 32], ZecJobCursor> {
+        let Ok(raw) = fs::read(&self.path) else {
+            return HashMap::new();
+        };
+        if raw.len() < 4 + 12 + 16 || &raw[..4] != CURSOR_MAGIC {
+            return HashMap::new();
+        }
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&*self.key) else {
+            return HashMap::new();
+        };
+        let Ok(plain) = cipher.decrypt(
+            Nonce::from_slice(&raw[4..16]),
+            Payload {
+                msg: &raw[16..],
+                aad: CURSOR_MAGIC,
+            },
+        ) else {
+            return HashMap::new();
+        };
+        let Ok(str_map) = serde_json::from_slice::<HashMap<String, ZecJobCursor>>(&plain) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for (k, v) in str_map {
+            if let Ok(b) = hex::decode(k.trim_start_matches("0x")) {
+                if b.len() == 32 {
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(&b);
+                    out.insert(id, v);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn save(&self, map: &HashMap<[u8; 32], ZecJobCursor>) -> Result<(), &'static str> {
+        let mut str_map = HashMap::with_capacity(map.len());
+        for (k, v) in map {
+            str_map.insert(hex::encode(k), v.clone());
+        }
+        let plain = serde_json::to_vec(&str_map).map_err(|_| "cursor_ser_err")?;
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let cipher = Aes256Gcm::new_from_slice(&*self.key).map_err(|_| "cursor_cipher_err")?;
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: CURSOR_MAGIC,
+                },
+            )
+            .map_err(|_| "cursor_enc_err")?;
+        let mut blob = Vec::with_capacity(4 + 12 + ct.len());
+        blob.extend_from_slice(CURSOR_MAGIC);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ct);
+        let tmp = self.path.with_extension("sealed.tmp");
+        fs::write(&tmp, &blob).map_err(|_| "cursor_write_err")?;
+        fs::rename(&tmp, &self.path).map_err(|_| "cursor_rename_err")?;
+        Ok(())
+    }
+}
+
+/// Deposit observation on Solana.
+#[derive(Debug, Clone)]
+pub struct SolanaIngressDeposit {
+    pub lamports: u64,
+    pub origin_solana_addr: String,
+    pub compliance_passed: bool,
+}
+
+/// Trait abstracting Sapphire queue operations for unit testing + live ROFL execution.
+pub trait ZecSapphireQueuePort {
+    fn claim_lease(&mut self, job_id: &[u8; 32], expected_epoch: u64, duration_secs: u64) -> Result<u64, &'static str>;
+    fn renew_lease(&mut self, job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Result<(), &'static str>;
+    fn checkpoint_transcript(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        state_hash: &[u8; 32],
+        encrypted_transcript: &[u8],
+    ) -> Result<(), &'static str>;
+}
+
+/// Trait abstracting Solana + Jupiter + 1Click + Per-Job Ironwood Wallet operations.
+pub trait ZecExecutionPort {
+    fn inspect_solana_deposit(&mut self, job_id: &[u8; 32]) -> Result<Option<SolanaIngressDeposit>, &'static str>;
+    fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, lamports: u64) -> Result<String, &'static str>;
+
+    /// Creates/loads per-job isolated Zcash Ironwood wallet -> `(mnemonic_phrase, birthday_height, shielded_u1_addr)`.
+    fn ensure_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) -> Result<(String, u64, String), &'static str>;
+
+    /// Executes 3-way `0.30%` SOL fee split + Hybrid (`Jupiter SOL->Omni-ZEC` + `1Click 1:1`) or Direct 1Click RFQ
+    /// into `target_u1_addr`. Returns `(fee_split_sig, rail, oneclick_in_deposit_addr)`.
+    fn execute_sol_ingress_to_ironwood(
+        &mut self,
+        job_id: &[u8; 32],
+        deposit_lamports: u64,
+        target_u1_addr: &str,
+        min_zec_out_zats: u64,
+    ) -> Result<(String, ZecIngressRail, String), &'static str>;
+
+    /// Checks 1Click ingress status (`true` when `SUCCESS`, `Err("ingress_refunded")` if refunded).
+    fn check_oneclick_ingress_complete(&mut self, deposit_addr: &str) -> Result<bool, &'static str>;
+
+    /// Syncs per-job Ironwood wallet and returns `(confirmed_ironwood_zats, spendable_zats, approx_usd_per_zec)`.
+    fn sync_per_job_ironwood_balance(&mut self, job_id: &[u8; 32]) -> Result<(u64, u64, f64), &'static str>;
+
+    /// Derives fresh unlinked Solana exit EOA address for `(job_id, leg_index)`.
+    fn derive_exit_eoa_address(&self, job_id: &[u8; 32], leg_index: u8) -> Result<String, &'static str>;
+
+    /// Requests live 1Click 1:1 `Native ZEC -> Omni-ZEC SPL` quote for an exit leg (`recipient = exit_eoa_sol_addr`,
+    /// `refundTo = per_job_u1_addr`). Returns `(t1_deposit_addr, tex1_deposit_addr)`.
+    fn request_oneclick_egress_leg(
+        &mut self,
+        amount_zats: u64,
+        exit_eoa_sol_addr: &str,
+        refund_u1_addr: &str,
+    ) -> Result<(String, String), &'static str>;
+
+    /// Broadcasts 2-tx ZIP-320 TEX unshield (`Ironwood u1 -> ephemeral t1 -> 1Click t1`) via `zingolib-cli`.
+    /// Returns `(hop1_txid, hop2_txid)`.
+    fn broadcast_ironwood_tex_exit(
+        &mut self,
+        job_id: &[u8; 32],
+        tex1_addr: &str,
+        amount_zats: u64,
+        is_final_drain: bool,
+    ) -> Result<(String, String), &'static str>;
+
+    /// Polls 1Click egress `t1` deposit + checks `Omni-ZEC SPL` balance on `exit_eoa_sol_addr`.
+    /// Once Omni-ZEC arrives, executes Jupiter `Omni-ZEC -> SOL` (zero Neat tag) -> sends net SOL to `dest_sol_addr`
+    /// and closes ATA! Returns `Ok(Some((received_zats, sol_out_sig)))` when settled, `Ok(None)` while pending.
+    fn settle_solana_exit_leg_if_arrived(
+        &mut self,
+        job_id: &[u8; 32],
+        leg_index: u8,
+        oneclick_out_t1: &str,
+        dest_sol_addr: &str,
+    ) -> Result<Option<(u64, String)>, &'static str>;
+
+    /// Securely deletes per-job Zcash wallet directory after completion.
+    fn wipe_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]);
+}
+
+pub struct ZecStepContext<'a> {
+    pub pq_keypair: &'a HybridPqKeypair,
+    pub now_unix: u64,
+    pub lease_duration_secs: u64,
+    pub dwell_min_secs: u64,
+    pub dwell_max_secs: u64,
+}
+
+impl<'a> ZecStepContext<'a> {
+    pub fn default_with(pq_keypair: &'a HybridPqKeypair, now_unix: u64) -> Self {
+        Self {
+            pq_keypair,
+            now_unix,
+            lease_duration_secs: DEFAULT_LEASE_SECS,
+            dwell_min_secs: MIN_DWELL_SECS,
+            dwell_max_secs: MAX_DWELL_SECS,
+        }
+    }
+}
+
+/// Advances one Zcash Ironwood job by exactly one atomic, crash-safe FSM transition.
+pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
+    ctx: &ZecStepContext<'_>,
+    job_id: [u8; 32],
+    on_chain_lease_epoch: u64,
+    sealed_payload: &[u8],
+    cursor: &ZecJobCursor,
+    sapphire: &mut Q,
+    exec: &mut E,
+    finalizer: &mut CoarseFinalizeBatcher,
+) -> Result<ZecStepOutcome, &'static str> {
+    let plain = ctx
+        .pq_keypair
+        .open_hybrid_pq(&job_id, sealed_payload, PqEnvelopeContext::Job)?;
+    let job: ZecJobPayload = serde_json::from_slice(&plain).map_err(|_| "bad_job_json")?;
+    validate_zec_job_payload(&job_id, &job)?;
+    let user_recovery_pk = parse_user_recovery_pk(&job)?;
+
+    match cursor.clone() {
+        ZecJobCursor::AwaitingDeposit => {
+            let Some(dep) = exec.inspect_solana_deposit(&job_id)? else {
+                return Ok(ZecStepOutcome::WaitingForDeposit);
+            };
+            if dep.lamports < ZEC_MIN_DEPOSIT_LAMPORTS {
+                return Ok(ZecStepOutcome::WaitingForDeposit);
+            }
+            let lease_epoch =
+                sapphire.claim_lease(&job_id, on_chain_lease_epoch, ctx.lease_duration_secs)?;
+            if !dep.compliance_passed {
+                let _ = exec.refund_solana_to_origin(&job_id, &dep.origin_solana_addr, dep.lamports)?;
+                finalizer.push(job_id, lease_epoch, XMR_STATUS_ABORTED_TO_ORIGIN, ctx.now_unix);
+                return Ok(ZecStepOutcome::ReadyToFinalize {
+                    lease_epoch,
+                    final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                });
+            }
+            Ok(ZecStepOutcome::Progressed {
+                next_cursor: ZecJobCursor::LeaseClaimed {
+                    lease_epoch,
+                    deposit_lamports: dep.lamports,
+                    origin_solana_addr: dep.origin_solana_addr,
+                    deposit_unix: ctx.now_unix,
+                },
+            })
+        }
+
+        ZecJobCursor::LeaseClaimed {
+            lease_epoch,
+            deposit_lamports,
+            origin_solana_addr,
+            ..
+        } => {
+            let (target_u1, wallet_birthday, wal_state_hash) = match job.mode {
+                ZecRouteMode::SolToZec => {
+                    let u1 = job
+                        .dest_zec_u1_address
+                        .clone()
+                        .ok_or("missing_dest_zec_u1_address")?;
+                    (u1, 0u64, [0u8; 32])
+                }
+                ZecRouteMode::SolZecSol => {
+                    let (mnemonic, bday, u1) = exec.ensure_per_job_ironwood_wallet(&job_id)?;
+                    // Checkpoint self-custodial PQ WAL strictly BEFORE bridging funds!
+                    let wal = ZecIronwoodWalTranscript {
+                        schema: "neat_zec_ironwood_wal_v1".to_string(),
+                        job_id: format!("0x{}", hex::encode(job_id)),
+                        lease_epoch,
+                        per_job_zec_mnemonic: mnemonic,
+                        wallet_birthday: bday,
+                        per_job_u1_address: u1.clone(),
+                        ingress_rail: "pending".to_string(),
+                        ingress_jup_sig: String::new(),
+                        ingress_oneclick_deposit: String::new(),
+                        ingress_zec_txid: String::new(),
+                        confirmed_ironwood_zats: 0,
+                        planned_exit_legs: Vec::new(),
+                        completed_leg_indices: Vec::new(),
+                    };
+                    let (h, ct) = build_verified_zec_wal_checkpoint(&job_id, &user_recovery_pk, &wal)?;
+                    sapphire.checkpoint_transcript(&job_id, lease_epoch, &h, &ct)?;
+                    (u1, bday, h)
+                }
+            };
+
+            let (fee_split_sig, rail, oneclick_in_deposit) = exec.execute_sol_ingress_to_ironwood(
+                &job_id,
+                deposit_lamports,
+                &target_u1,
+                job.min_zec_out_zats,
+            )?;
+            Ok(ZecStepOutcome::Progressed {
+                next_cursor: ZecJobCursor::IngressDispatched {
+                    lease_epoch,
+                    origin_solana_addr,
+                    deposit_lamports,
+                    fee_split_sig,
+                    rail,
+                    oneclick_in_deposit,
+                    per_job_u1_addr: target_u1,
+                    wallet_birthday,
+                    wal_state_hash,
+                },
+            })
+        }
+
+        ZecJobCursor::IngressDispatched {
+            lease_epoch,
+            origin_solana_addr,
+            oneclick_in_deposit,
+            per_job_u1_addr,
+            wallet_birthday,
+            wal_state_hash,
+            ..
+        } => {
+            let done = exec.check_oneclick_ingress_complete(&oneclick_in_deposit)?;
+            if !done {
+                return Ok(ZecStepOutcome::WaitingForIngressConfirmation);
+            }
+            match job.mode {
+                ZecRouteMode::SolToZec => {
+                    finalizer.push(job_id, lease_epoch, XMR_STATUS_COMPLETED, ctx.now_unix);
+                    Ok(ZecStepOutcome::ReadyToFinalize {
+                        lease_epoch,
+                        final_status: XMR_STATUS_COMPLETED,
+                    })
+                }
+                ZecRouteMode::SolZecSol => {
+                    let (confirmed_zats, spendable_zats, usd_per_zec) =
+                        exec.sync_per_job_ironwood_balance(&job_id)?;
+                    if confirmed_zats == 0 || spendable_zats == 0 {
+                        return Ok(ZecStepOutcome::WaitingForIronwoodSpendable);
+                    }
+                    let approx_usd = (spendable_zats as f64 / 1e8) * usd_per_zec.max(100.0);
+                    let planned: Vec<PlannedZecExitLeg> = plan_csprng_ironwood_exit_legs(
+                        spendable_zats,
+                        approx_usd,
+                        ctx.now_unix,
+                        ctx.dwell_min_secs,
+                        ctx.dwell_max_secs,
+                        job.max_exit_legs,
+                    )?;
+                    let mut legs = Vec::with_capacity(planned.len());
+                    for pl in planned {
+                        let eoa = exec.derive_exit_eoa_address(&job_id, pl.leg_index)?;
+                        legs.push(ExitLegExecState {
+                            leg_index: pl.leg_index,
+                            amount_zats: pl.amount_zats,
+                            not_before_unix: pl.not_before_unix,
+                            is_final_drain: pl.is_final_drain,
+                            exit_eoa_sol_addr: eoa,
+                            oneclick_out_t1: String::new(),
+                            oneclick_out_tex1: String::new(),
+                            zec_tex_hop1_txid: String::new(),
+                            zec_tex_hop2_txid: String::new(),
+                            omni_zec_received_zats: 0,
+                            sol_out_sig: String::new(),
+                            completed: false,
+                        });
+                    }
+                    Ok(ZecStepOutcome::Progressed {
+                        next_cursor: ZecJobCursor::IronwoodDwellingAndExiting {
+                            lease_epoch,
+                            origin_solana_addr,
+                            per_job_u1_addr,
+                            wallet_birthday,
+                            confirmed_ironwood_zats: confirmed_zats,
+                            wal_state_hash,
+                            legs,
+                        },
+                    })
+                }
+            }
+        }
+
+        ZecJobCursor::IronwoodDwellingAndExiting {
+            lease_epoch,
+            origin_solana_addr,
+            per_job_u1_addr,
+            wallet_birthday,
+            confirmed_ironwood_zats,
+            wal_state_hash,
+            mut legs,
+        } => {
+            let dest_sol = job
+                .dest_sol_address
+                .as_deref()
+                .ok_or("missing_dest_sol_address")?;
+            let mut progressed = false;
+
+            // Process legs strictly in order so Ironwood change notes never collide between legs
+            for leg in &mut legs {
+                if leg.completed {
+                    continue;
+                }
+                if ctx.now_unix < leg.not_before_unix {
+                    break;
+                }
+                // Step 1: Request 1Click 1:1 egress quote + TEX address if not yet requested
+                if leg.oneclick_out_t1.is_empty() {
+                    let (t1, tex1) = exec.request_oneclick_egress_leg(
+                        leg.amount_zats,
+                        &leg.exit_eoa_sol_addr,
+                        &per_job_u1_addr,
+                    )?;
+                    leg.oneclick_out_t1 = t1;
+                    leg.oneclick_out_tex1 = tex1;
+                    progressed = true;
+                    break;
+                }
+                // Step 2: Broadcast 2-tx ZIP-320 TEX unshield (`Ironwood u1 -> eph t1 -> 1Click t1`)
+                if leg.zec_tex_hop2_txid.is_empty() {
+                    // Ensure previous leg change note is spendable before sending next leg
+                    let (_, spendable, _) = exec.sync_per_job_ironwood_balance(&job_id)?;
+                    if !leg.is_final_drain && spendable < leg.amount_zats {
+                        break;
+                    }
+                    if spendable == 0 {
+                        break;
+                    }
+                    let (h1, h2) = exec.broadcast_ironwood_tex_exit(
+                        &job_id,
+                        &leg.oneclick_out_tex1,
+                        leg.amount_zats,
+                        leg.is_final_drain,
+                    )?;
+                    leg.zec_tex_hop1_txid = h1;
+                    leg.zec_tex_hop2_txid = h2;
+                    progressed = true;
+                    break;
+                }
+                // Step 3: Poll Omni-ZEC arrival on fresh exit EOA -> Jupiter swap -> SOL payout + ATA close
+                if let Some((rec_zats, sol_sig)) = exec.settle_solana_exit_leg_if_arrived(
+                    &job_id,
+                    leg.leg_index,
+                    &leg.oneclick_out_t1,
+                    dest_sol,
+                )? {
+                    leg.omni_zec_received_zats = rec_zats;
+                    leg.sol_out_sig = sol_sig;
+                    leg.completed = true;
+                    progressed = true;
+                    break;
+                }
+                // Wait for this leg's ZEC/Omni Bridge settlement before moving on
+                break;
+            }
+
+            let completed_legs = legs.iter().filter(|l| l.completed).count();
+            let total_legs = legs.len();
+
+            if completed_legs == total_legs && total_legs > 0 {
+                exec.wipe_per_job_ironwood_wallet(&job_id);
+                finalizer.push(job_id, lease_epoch, XMR_STATUS_COMPLETED, ctx.now_unix);
+                return Ok(ZecStepOutcome::ReadyToFinalize {
+                    lease_epoch,
+                    final_status: XMR_STATUS_COMPLETED,
+                });
+            }
+
+            if progressed {
+                Ok(ZecStepOutcome::Progressed {
+                    next_cursor: ZecJobCursor::IronwoodDwellingAndExiting {
+                        lease_epoch,
+                        origin_solana_addr,
+                        per_job_u1_addr,
+                        wallet_birthday,
+                        confirmed_ironwood_zats,
+                        wal_state_hash,
+                        legs,
+                    },
+                })
+            } else {
+                Ok(ZecStepOutcome::WaitingForExitLegDwellOrBridge {
+                    completed_legs,
+                    total_legs,
+                })
+            }
+        }
+
+        ZecJobCursor::PendingFinalize {
+            lease_epoch,
+            final_status,
+            ..
+        } => Ok(ZecStepOutcome::ReadyToFinalize {
+            lease_epoch,
+            final_status,
+        }),
+    }
+}

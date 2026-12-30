@@ -1,0 +1,402 @@
+//! `neat-zec-rofl` Oasis ROFL TDX Enclave Binary:
+//! High-volume Zcash Ironwood (NU8 / ZIP-326 / ZIP-320 TEX) privacy router for Solana.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+
+use neat_zec_rofl::appd::{XmrAppdClient, DEFAULT_APPD_SOCKET};
+use neat_zec_rofl::drivers::{LiveSapphireZecDriver, LiveZecExecutionDriver};
+use neat_zec_rofl::http::{build_zec_relay_router, ZecRelayState};
+use neat_zec_rofl::pq_crypto::derive_hybrid_pq_keypair;
+use neat_zec_rofl::sapphire_queue::{XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED};
+use neat_zec_rofl::sol_splitter::EnclaveSolIngressSeed;
+use neat_zec_rofl::worker::{
+    advance_zec_job_step, CoarseFinalizeBatcher, SealedZecCursorStore, ZecJobCursor,
+    ZecSapphireQueuePort, ZecStepContext, ZecStepOutcome, COARSE_FINALIZE_EPOCH_SECS,
+    DEFAULT_LEASE_SECS, UNFUNDED_EXPIRY_SECS,
+};
+
+const KEY_ID_ZEC_PQ: &str = "neat-zec-pq-v1";
+const KEY_ID_ZEC_SOL_INGRESS: &str = "neat-zec-sol-ingress-v1";
+const KEY_ID_ZEC_SOL_EXIT: &str = "neat-zec-sol-exit-v1";
+const KEY_ID_ZEC_EXIT_SPONSOR: &str = "neat-zec-exit-sponsor-v1";
+const KEY_ID_ZEC_IRONWOOD_MASTER: &str = "neat-zec-ironwood-master-v1";
+const KEY_ID_ZEC_READ_AUTH: &str = "neat-zec-read-auth-v1";
+const KEY_ID_ZEC_CURSOR_AEAD: &str = "neat-zec-cursor-aead-v1";
+
+#[derive(Parser, Debug)]
+#[command(name = "neat-zec-rofl", about = "Neat v4.0 Zcash Ironwood ROFL TDX Enclave")]
+struct Cli {
+    #[arg(long, env = "HTTP_BIND", default_value = "0.0.0.0:8080")]
+    http_bind: String,
+
+    #[arg(long, env = "ROFL_APPD_SOCKET", default_value = DEFAULT_APPD_SOCKET)]
+    appd_socket: String,
+
+    #[arg(long, env = "SAPPHIRE_RPC_URL", default_value = "https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire")]
+    sapphire_rpc_url: String,
+
+    #[arg(long, env = "SAPPHIRE_ZEC_JOB_QUEUE")]
+    sapphire_zec_job_queue: Option<String>,
+
+    #[arg(long, env = "SOLANA_RPC_URL", default_value = "https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com")]
+    solana_rpc_url: String,
+
+    #[arg(long, env = "ZINGO_CLI_BIN", default_value = "/usr/local/bin/zingolib-cli")]
+    zingo_cli_bin: PathBuf,
+
+    #[arg(long, env = "ZCASH_INDEXER_URLS", default_value = "https://zec.rocks:443,https://na.zec.rocks:443,https://eu.zec.rocks:443")]
+    zcash_indexer_urls: String,
+
+    #[arg(long, env = "ONECLICK_API_BASE", default_value = "https://1click.chaindefuser.com")]
+    oneclick_api_base: String,
+
+    #[arg(long, env = "JUPITER_API_BASE", default_value = "https://lite-api.jup.ag")]
+    jupiter_api_base: String,
+
+    #[arg(long, env = "STATE_DIR", default_value = "/data")]
+    state_dir: PathBuf,
+
+    #[arg(long, env = "POW_DIFFICULTY_BITS", default_value_t = 22)]
+    pow_difficulty_bits: u32,
+
+    #[arg(long, env = "POLL_INTERVAL_SECS", default_value_t = 15)]
+    poll_interval_secs: u64,
+
+    #[arg(long, env = "MODE_B_ENABLED", default_value_t = true)]
+    mode_b_enabled: bool,
+
+    #[arg(long, env = "LOCAL_DEV_MOCK", default_value_t = false)]
+    local_dev_mock: bool,
+}
+
+fn load_or_create_replica_id(state_dir: &PathBuf) -> [u8; 32] {
+    let p = state_dir.join("zec_replica_id.bin");
+    if let Ok(raw) = fs::read(&p) {
+        if raw.len() == 32 && raw.iter().any(|&b| b != 0) {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&raw);
+            return id;
+        }
+    }
+    let mut id = [0u8; 32];
+    OsRng.fill_bytes(&mut id);
+    if id == [0u8; 32] {
+        id[0] = 1;
+    }
+    let _ = fs::create_dir_all(state_dir);
+    let _ = fs::write(&p, &id);
+    id
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let appd = if cli.local_dev_mock {
+        XmrAppdClient::local_dev_mock()
+    } else {
+        if !std::path::Path::new(&cli.appd_socket).exists() {
+            eprintln!("neat-zec-rofl: FATAL appd socket missing: {}", cli.appd_socket);
+            return ExitCode::FAILURE;
+        }
+        XmrAppdClient::unix(&cli.appd_socket)
+    };
+
+    let fetch_key = |kid: &str| -> Result<Zeroizing<[u8; 32]>, &'static str> {
+        appd.fetch_kms_key_32(kid).map(Zeroizing::new)
+    };
+
+    let Ok(pq_seed) = fetch_key(KEY_ID_ZEC_PQ) else {
+        eprintln!("neat-zec-rofl: FATAL pq key derive");
+        return ExitCode::FAILURE;
+    };
+    let pq_kp = match derive_hybrid_pq_keypair(&pq_seed) {
+        Ok(kp) => Arc::new(kp),
+        Err(e) => {
+            eprintln!("neat-zec-rofl: FATAL pq keypair: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (
+        Ok(sol_ingress_raw),
+        Ok(sol_exit_seed),
+        Ok(exit_sponsor_sk),
+        Ok(zec_master_seed),
+        Ok(read_auth_token),
+        Ok(cursor_key),
+    ) = (
+        fetch_key(KEY_ID_ZEC_SOL_INGRESS),
+        fetch_key(KEY_ID_ZEC_SOL_EXIT),
+        fetch_key(KEY_ID_ZEC_EXIT_SPONSOR),
+        fetch_key(KEY_ID_ZEC_IRONWOOD_MASTER),
+        fetch_key(KEY_ID_ZEC_READ_AUTH),
+        fetch_key(KEY_ID_ZEC_CURSOR_AEAD),
+    )
+    else {
+        eprintln!("neat-zec-rofl: FATAL KMS key derivation failed (fail closed)");
+        return ExitCode::FAILURE;
+    };
+    let sol_ingress_seed = Arc::new(EnclaveSolIngressSeed::from_bytes(*sol_ingress_raw));
+
+    let replica_id = load_or_create_replica_id(&cli.state_dir);
+    let cursor_store = match SealedZecCursorStore::open(&cli.state_dir, *cursor_key) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("neat-zec-rofl: FATAL cursor store: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let sapphire_urls: Vec<String> = cli
+        .sapphire_rpc_url
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let sol_urls: Vec<String> = cli
+        .solana_rpc_url
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let indexer_urls: Vec<String> = cli
+        .zcash_indexer_urls
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    let sapphire_driver = cli.sapphire_zec_job_queue.as_deref().and_then(|addr| {
+        LiveSapphireZecDriver::new(appd.clone(), sapphire_urls.clone(), addr, *read_auth_token, replica_id)
+            .ok()
+            .map(Arc::new)
+    });
+
+    let exec_driver = LiveZecExecutionDriver {
+        solana_rpc_urls: sol_urls,
+        zingo_cli_bin: cli.zingo_cli_bin.clone(),
+        zcash_indexer_urls: indexer_urls,
+        wallets_root_dir: cli.state_dir.join("zec_wallets"),
+        ingress_sol_seed: (*sol_ingress_seed).clone(),
+        exit_sol_seed: sol_exit_seed,
+        exit_gas_sponsor_sk: exit_sponsor_sk,
+        zec_master_seed,
+        oneclick_api_base: cli.oneclick_api_base.clone(),
+        jupiter_api_base: cli.jupiter_api_base.clone(),
+    };
+    let exit_gas_sponsor_sol = exec_driver.exit_gas_sponsor_address();
+
+    let initial_cursors = cursor_store.load();
+    let mut initial_finalizer = CoarseFinalizeBatcher::default();
+    for (&jid, cur) in &initial_cursors {
+        if let ZecJobCursor::PendingFinalize {
+            lease_epoch,
+            final_status,
+            completed_epoch,
+        } = *cur
+        {
+            initial_finalizer.push_with_epoch(jid, lease_epoch, final_status, completed_epoch);
+        }
+    }
+
+    let job_cursors = Arc::new(Mutex::new(initial_cursors));
+    let zingo_ready = Arc::new(AtomicBool::new(exec_driver.probe_zingo_ready()));
+    let worker_hb = Arc::new(AtomicU64::new(
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    ));
+
+    // Dedicated OS supervisor thread (identical non-blocking pattern to neat-xmr-rofl v3.6)
+    {
+        let pq_bg = Arc::clone(&pq_kp);
+        let cursors_bg = Arc::clone(&job_cursors);
+        let store_bg = Arc::clone(&cursor_store);
+        let sap_bg = sapphire_driver.clone();
+        let zingo_bg = Arc::clone(&zingo_ready);
+        let hb_bg = Arc::clone(&worker_hb);
+        let mut exec_bg = exec_driver.clone();
+        let poll_secs = cli.poll_interval_secs.max(5);
+        let local_mock = cli.local_dev_mock;
+
+        std::thread::spawn(move || {
+            let mut finalizer = initial_finalizer;
+            let mut config_synced = local_mock;
+            let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+
+            loop {
+                let now_sys = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                hb_bg.store(now_sys, Ordering::Relaxed);
+                zingo_bg.store(exec_bg.probe_zingo_ready(), Ordering::Relaxed);
+
+                if let Some(ref sap_arc) = sap_bg {
+                    if !config_synced && sap_arc.ensure_enclave_config(&pq_bg.pq_pubkey_commitment()).is_ok() {
+                        config_synced = true;
+                    }
+                    let sapphire_now = sap_arc.latest_sapphire_timestamp();
+                    let mut sap_mut = (**sap_arc).clone();
+
+                    if let Ok(mut headers) = sap_arc.fetch_all_pending_headers() {
+                        let active_ids: HashSet<[u8; 32]> = headers.iter().map(|h| h.job_id).collect();
+                        payload_cache.retain(|id, _| active_ids.contains(id));
+
+                        // Prune confirmed terminal jobs
+                        let stale_ids: Vec<[u8; 32]> = cursors_bg
+                            .lock()
+                            .map(|g| g.keys().copied().filter(|id| !active_ids.contains(id)).collect())
+                            .unwrap_or_default();
+                        for id in stale_ids {
+                            if let Ok(info) = sap_arc.get_job_status_info(&id) {
+                                if matches!(info.status, XMR_STATUS_COMPLETED | XMR_STATUS_ABORTED_TO_ORIGIN) {
+                                    if let Ok(mut g) = cursors_bg.lock() {
+                                        g.remove(&id);
+                                        let _ = store_bg.save(&g);
+                                    }
+                                    if info.status == XMR_STATUS_ABORTED_TO_ORIGIN && info.latest_transcript_epoch == 0 {
+                                        let _ = sap_arc.prune_completed_transcript(&id, 0);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Active-lease priority scheduling (prevents unfunded spam starving active swaps)
+                        headers.sort_by_key(|h| if h.lease_epoch > 0 { 0u8 } else { 1u8 });
+
+                        for hdr in headers {
+                            let jid = hdr.job_id;
+                            let cur = cursors_bg
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&jid).cloned())
+                                .unwrap_or(ZecJobCursor::AwaitingDeposit);
+
+                            // Expire unfunded never-leased jobs past 45m TTL
+                            if matches!(cur, ZecJobCursor::AwaitingDeposit)
+                                && hdr.lease_epoch == 0
+                                && sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS)
+                            {
+                                let _ = sap_arc.expire_unfunded_job(&jid);
+                                continue;
+                            }
+
+                            // Proactive lease renewal strictly when we own the active epoch
+                            if let Some(local_ep) = cur.lease_epoch() {
+                                if local_ep == hdr.lease_epoch && hdr.lease_expires_at <= sapphire_now + 600 {
+                                    if hdr.lease_expires_at > sapphire_now {
+                                        let _ = sap_mut.renew_lease(&jid, local_ep, DEFAULT_LEASE_SECS);
+                                    } else if let Ok(new_ep) =
+                                        sap_mut.claim_lease(&jid, hdr.lease_epoch, DEFAULT_LEASE_SECS)
+                                    {
+                                        finalizer.update_epoch(&jid, new_ep);
+                                        if let Ok(mut g) = cursors_bg.lock() {
+                                            if let Some(c) = g.remove(&jid) {
+                                                g.insert(jid, c.with_updated_lease_epoch(new_ep));
+                                                let _ = store_bg.save(&g);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let sealed = match payload_cache.get(&jid) {
+                                Some(ct) => ct.clone(),
+                                None => match sap_arc.fetch_job_payload(&jid) {
+                                    Ok(ct) => {
+                                        payload_cache.insert(jid, ct.clone());
+                                        ct
+                                    }
+                                    Err(_) => continue,
+                                },
+                            };
+
+                            let step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
+                            let cur_latest = cursors_bg
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&jid).cloned())
+                                .unwrap_or(ZecJobCursor::AwaitingDeposit);
+                            match advance_zec_job_step(
+                                &step_ctx,
+                                jid,
+                                hdr.lease_epoch,
+                                &sealed,
+                                &cur_latest,
+                                &mut sap_mut,
+                                &mut exec_bg,
+                                &mut finalizer,
+                            ) {
+                                Ok(ZecStepOutcome::Progressed { next_cursor }) => {
+                                    if let Ok(mut g) = cursors_bg.lock() {
+                                        g.insert(jid, next_cursor);
+                                        let _ = store_bg.save(&g);
+                                    }
+                                }
+                                Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
+                                    let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
+                                    if let Ok(mut g) = cursors_bg.lock() {
+                                        g.insert(
+                                            jid,
+                                            ZecJobCursor::PendingFinalize {
+                                                lease_epoch,
+                                                final_status,
+                                                completed_epoch,
+                                            },
+                                        );
+                                        let _ = store_bg.save(&g);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // Flush ready coarse-epoch finalizations
+                        let batch = finalizer.ready_batch(sapphire_now);
+                        if !batch.is_empty() && sap_arc.batch_finalize(&batch).is_ok() {
+                            let done_ids: Vec<[u8; 32]> = batch.iter().map(|b| b.0).collect();
+                            finalizer.remove_many(&done_ids);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(poll_secs));
+            }
+        });
+    }
+
+    let state = ZecRelayState {
+        pq_keypair: pq_kp,
+        enclave_sol_seed: sol_ingress_seed,
+        pow_difficulty_bits: cli.pow_difficulty_bits,
+        inflight_submits: Arc::new(Mutex::new(HashMap::new())),
+        seen_job_ids: Arc::new(Mutex::new(HashMap::new())),
+        job_cursors,
+        sapphire: sapphire_driver,
+        zingo_ready,
+        worker_last_heartbeat_unix: worker_hb,
+        exit_gas_sponsor_sol,
+        mode_b_enabled: cli.mode_b_enabled,
+    };
+
+    let router = build_zec_relay_router(state);
+    let Ok(listener) = tokio::net::TcpListener::bind(&cli.http_bind).await else {
+        eprintln!("neat-zec-rofl: failed to bind {}", cli.http_bind);
+        return ExitCode::FAILURE;
+    };
+    if axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
