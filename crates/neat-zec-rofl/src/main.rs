@@ -234,6 +234,7 @@ async fn main() -> ExitCode {
             let mut finalizer = initial_finalizer;
             let mut config_synced = local_mock;
             let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+            let mut expire_attempt_unix: HashMap<[u8; 32], u64> = HashMap::new();
 
             loop {
                 let now_sys = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -289,12 +290,17 @@ async fn main() -> ExitCode {
                                 .and_then(|g| g.get(&jid).cloned())
                                 .unwrap_or(ZecJobCursor::AwaitingDeposit);
 
-                            // Expire unfunded never-leased jobs past 45m TTL
+                            // Expire unfunded never-leased jobs strictly past 2h Solidity UNFUNDED_TTL_SECS
+                            // with 10-min per-job backoff so reverted calls can never burn ROSE (fixes P1-2!).
                             if matches!(cur, ZecJobCursor::AwaitingDeposit)
                                 && hdr.lease_epoch == 0
                                 && sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS)
                             {
-                                let _ = sap_arc.expire_unfunded_job(&jid);
+                                let last_try = expire_attempt_unix.get(&jid).copied().unwrap_or(0);
+                                if sapphire_now >= last_try.saturating_add(600) {
+                                    expire_attempt_unix.insert(jid, sapphire_now);
+                                    let _ = sap_arc.expire_unfunded_job(&jid);
+                                }
                                 continue;
                             }
 
@@ -328,7 +334,8 @@ async fn main() -> ExitCode {
                                 },
                             };
 
-                            let step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
+                            let mut step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
+                            step_ctx.job_created_at = hdr.created_at;
                             let cur_latest = cursors_bg
                                 .lock()
                                 .ok()
@@ -368,11 +375,32 @@ async fn main() -> ExitCode {
                             }
                         }
 
-                        // Flush ready coarse-epoch finalizations
+                        // Flush ready coarse-epoch finalizations in <=8-item chunks with on-chain
+                        // lease_epoch pre-check so one stale job never poisons a batch (fixes P1-5!).
                         let batch = finalizer.ready_batch(sapphire_now);
-                        if !batch.is_empty() && sap_arc.batch_finalize(&batch).is_ok() {
-                            let done_ids: Vec<[u8; 32]> = batch.iter().map(|b| b.0).collect();
-                            finalizer.remove_many(&done_ids);
+                        if !batch.is_empty() {
+                            let mut valid_items = Vec::with_capacity(batch.len());
+                            let mut stale_drop = Vec::new();
+                            for (jid, le, st) in batch {
+                                match sap_arc.get_job_status_info(&jid) {
+                                    Ok(info) if info.status == 1 && info.lease_epoch == le => {
+                                        valid_items.push((jid, le, st));
+                                    }
+                                    Ok(info) if info.status != 1 => {
+                                        stale_drop.push(jid);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !stale_drop.is_empty() {
+                                finalizer.remove_many(&stale_drop);
+                            }
+                            for chunk in valid_items.chunks(8) {
+                                if sap_arc.batch_finalize(chunk).is_ok() {
+                                    let done_ids: Vec<[u8; 32]> = chunk.iter().map(|b| b.0).collect();
+                                    finalizer.remove_many(&done_ids);
+                                }
+                            }
                         }
                     }
                 }

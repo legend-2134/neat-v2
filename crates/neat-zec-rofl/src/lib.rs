@@ -186,8 +186,13 @@ mod tests {
             self.refunded = true;
             Ok("refund_sig_ok".to_string())
         }
-        fn ensure_per_job_ironwood_wallet(&mut self, _id: &[u8; 32]) -> Result<(String, u64, String), &'static str> {
+        fn ensure_per_job_ironwood_wallet(&mut self, _id: &[u8; 32], _created_at: u64) -> Result<(String, u64, String), &'static str> {
             Ok(("abandon ".repeat(24).trim().to_string(), 3_731_465, REAL_CANARY_IRONWOOD_U1.to_string()))
+        }
+        fn derive_diversified_refund_u1(&mut self, _id: &[u8; 32], leg: u8, ingress_u1: &str) -> Result<String, &'static str> {
+            let div = format!("u1diversifiedrefundleg{leg}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+            assert_ne!(div, ingress_u1);
+            Ok(div)
         }
         fn execute_sol_ingress_to_ironwood(&mut self, _id: &[u8; 32], _l: u64, _u1: &str, _min: u64) -> Result<(String, ZecIngressRail, String), &'static str> {
             Ok(("split_sig".to_string(), ZecIngressRail::HybridJupiterOmni, "1click_in_dep".to_string()))
@@ -201,7 +206,9 @@ mod tests {
         fn derive_exit_eoa_address(&self, _id: &[u8; 32], leg: u8) -> Result<String, &'static str> {
             Ok(format!("ExitEoaLeg{leg}"))
         }
-        fn request_oneclick_egress_leg(&mut self, _z: u64, _eoa: &str, _u1: &str) -> Result<(String, String), &'static str> {
+        fn request_oneclick_egress_leg(&mut self, _z: u64, _eoa: &str, refund_u1: &str) -> Result<(String, String), &'static str> {
+            // Regression assertion for P0-1: egress `refundTo` MUST NEVER reuse ingress `per_job_u1_addr`!
+            assert_ne!(refund_u1, REAL_CANARY_IRONWOOD_U1);
             Ok((REAL_CANARY_1CLICK_T1.to_string(), REAL_CANARY_1CLICK_TEX1.to_string()))
         }
         fn broadcast_ironwood_tex_exit(&mut self, _id: &[u8; 32], _tex: &str, _z: u64, _drain: bool) -> Result<(String, String), &'static str> {
@@ -263,6 +270,7 @@ mod tests {
             let ctx = ZecStepContext {
                 pq_keypair: &kp,
                 now_unix: now,
+                job_created_at: 1_800_000_000,
                 lease_duration_secs: 1800,
                 dwell_min_secs: 10,
                 dwell_max_secs: 20,
@@ -379,14 +387,27 @@ mod tests {
         let mut drv1 = make_drv(dir1.clone());
         let mut drv2 = make_drv(dir2.clone());
 
-        let (m1, b1, u1_a) = drv1.ensure_per_job_ironwood_wallet(&job_id).unwrap();
-        let (m2, b2, u1_b) = drv2.ensure_per_job_ironwood_wallet(&job_id).unwrap();
+        let now_u = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (m1, b1, u1_a) = drv1.ensure_per_job_ironwood_wallet(&job_id, now_u).unwrap();
+        let (m2, b2, u1_b) = drv2.ensure_per_job_ironwood_wallet(&job_id, now_u).unwrap();
 
         // Replica 1 & Replica 2 MUST deterministically derive the EXACT SAME shielded-only Ironwood u1 & mnemonic!
         assert_eq!(m1, m2);
         assert_eq!(u1_a, u1_b);
         assert!(b1 > 3_730_000 && b2 > 3_730_000);
         validate_shielded_ironwood_u1(&u1_a).unwrap();
+
+        // P0-1 Live Regression Check: diversified egress refund addresses MUST differ from ingress u1 and each other!
+        let div0 = drv1.derive_diversified_refund_u1(&job_id, 0, &u1_a).unwrap();
+        let div1 = drv1.derive_diversified_refund_u1(&job_id, 1, &u1_a).unwrap();
+        assert_ne!(div0, u1_a);
+        assert_ne!(div1, u1_a);
+        assert_ne!(div0, div1);
+        validate_shielded_ironwood_u1(&div0).unwrap();
+        validate_shielded_ironwood_u1(&div1).unwrap();
 
         let (conf, spend, _) = drv1.sync_per_job_ironwood_balance(&job_id).unwrap();
         assert_eq!(conf, 0);

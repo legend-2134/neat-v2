@@ -2,7 +2,8 @@
 //! `Mode B: SOL -> Shielded ZEC Ironwood -> CSPRNG Multi-Leg ZIP-320 TEX -> Fresh Exit EOAs -> SOL`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::{
@@ -26,8 +27,8 @@ use crate::wal::{build_verified_zec_wal_checkpoint, ZecIronwoodWalTranscript};
 
 pub const ZEC_MIN_DEPOSIT_LAMPORTS: u64 = 100_000_000; // 0.10 SOL (~$6) minimum
 pub const COARSE_FINALIZE_EPOCH_SECS: u64 = 900; // 15-minute UTC epoch batching
-pub const DEFAULT_LEASE_SECS: u64 = 1800; // 30 minutes
-pub const UNFUNDED_EXPIRY_SECS: u64 = 2700; // 45 minutes
+pub const DEFAULT_LEASE_SECS: u64 = 7200; // 2 hours (matches Sapphire MAX_LEASE_SECS; eliminates renewLease timing heartbeats!)
+pub const UNFUNDED_EXPIRY_SECS: u64 = 7200; // 2 hours (matches Solidity UNFUNDED_TTL_SECS; prevents reverted expiry ROSE burn!)
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitLegExecState {
@@ -36,6 +37,8 @@ pub struct ExitLegExecState {
     pub not_before_unix: u64,
     pub is_final_drain: bool,
     pub exit_eoa_sol_addr: String,
+    #[serde(default)]
+    pub refund_u1_addr: String,
     pub oneclick_out_t1: String,
     pub oneclick_out_tex1: String,
     pub zec_tex_hop1_txid: String,
@@ -299,7 +302,10 @@ impl SealedZecCursorStore {
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ct);
         let tmp = self.path.with_extension("sealed.tmp");
-        fs::write(&tmp, &blob).map_err(|_| "cursor_write_err")?;
+        let mut f = File::create(&tmp).map_err(|_| "cursor_write_err")?;
+        f.write_all(&blob).map_err(|_| "cursor_write_err")?;
+        f.sync_all().map_err(|_| "cursor_fsync_err")?;
+        drop(f);
         fs::rename(&tmp, &self.path).map_err(|_| "cursor_rename_err")?;
         Ok(())
     }
@@ -332,7 +338,20 @@ pub trait ZecExecutionPort {
     fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, lamports: u64) -> Result<String, &'static str>;
 
     /// Creates/loads per-job isolated Zcash Ironwood wallet -> `(mnemonic_phrase, birthday_height, shielded_u1_addr)`.
-    fn ensure_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) -> Result<(String, u64, String), &'static str>;
+    fn ensure_per_job_ironwood_wallet(
+        &mut self,
+        job_id: &[u8; 32],
+        job_created_at: u64,
+    ) -> Result<(String, u64, String), &'static str>;
+
+    /// Generates a fresh, cryptographically unlinkable diversified Ironwood `u1` address inside the
+    /// same per-job wallet for egress `refundTo` (NEVER reuses `ingress_u1_addr` — closes P0-1!).
+    fn derive_diversified_refund_u1(
+        &mut self,
+        job_id: &[u8; 32],
+        leg_index: u8,
+        ingress_u1_addr: &str,
+    ) -> Result<String, &'static str>;
 
     /// Executes 3-way `0.30%` SOL fee split + Hybrid (`Jupiter SOL->Omni-ZEC` + `1Click 1:1`) or Direct 1Click RFQ
     /// into `target_u1_addr`. Returns `(fee_split_sig, rail, oneclick_in_deposit_addr)`.
@@ -390,6 +409,7 @@ pub trait ZecExecutionPort {
 pub struct ZecStepContext<'a> {
     pub pq_keypair: &'a HybridPqKeypair,
     pub now_unix: u64,
+    pub job_created_at: u64,
     pub lease_duration_secs: u64,
     pub dwell_min_secs: u64,
     pub dwell_max_secs: u64,
@@ -400,6 +420,7 @@ impl<'a> ZecStepContext<'a> {
         Self {
             pq_keypair,
             now_unix,
+            job_created_at: now_unix,
             lease_duration_secs: DEFAULT_LEASE_SECS,
             dwell_min_secs: MIN_DWELL_SECS,
             dwell_max_secs: MAX_DWELL_SECS,
@@ -435,7 +456,8 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
             }
             let lease_epoch =
                 sapphire.claim_lease(&job_id, on_chain_lease_epoch, ctx.lease_duration_secs)?;
-            if !dep.compliance_passed {
+            let quote_expired = job.quote_expires_unix > 0 && ctx.now_unix > job.quote_expires_unix;
+            if !dep.compliance_passed || quote_expired {
                 let _ = exec.refund_solana_to_origin(&job_id, &dep.origin_solana_addr, dep.lamports)?;
                 finalizer.push(job_id, lease_epoch, XMR_STATUS_ABORTED_TO_ORIGIN, ctx.now_unix);
                 return Ok(ZecStepOutcome::ReadyToFinalize {
@@ -468,7 +490,8 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     (u1, 0u64, [0u8; 32])
                 }
                 ZecRouteMode::SolZecSol => {
-                    let (mnemonic, bday, u1) = exec.ensure_per_job_ironwood_wallet(&job_id)?;
+                    let (mnemonic, bday, u1) =
+                        exec.ensure_per_job_ironwood_wallet(&job_id, ctx.job_created_at)?;
                     // Checkpoint self-custodial PQ WAL strictly BEFORE bridging funds!
                     let wal = ZecIronwoodWalTranscript {
                         schema: "neat_zec_ironwood_wal_v1".to_string(),
@@ -557,6 +580,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                             not_before_unix: pl.not_before_unix,
                             is_final_drain: pl.is_final_drain,
                             exit_eoa_sol_addr: eoa,
+                            refund_u1_addr: String::new(),
                             oneclick_out_t1: String::new(),
                             oneclick_out_tex1: String::new(),
                             zec_tex_hop1_txid: String::new(),
@@ -604,12 +628,25 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                 if ctx.now_unix < leg.not_before_unix {
                     break;
                 }
-                // Step 1: Request 1Click 1:1 egress quote + TEX address if not yet requested
+                // Step 1: Derive a FRESH unlinkable diversified Ironwood `u1` address for `refundTo`
+                //         (NEVER reuse `per_job_u1_addr` — closes P0-1 1Click recipient==refundTo leak!)
+                //         then request 1Click 1:1 egress quote + TEX address.
                 if leg.oneclick_out_t1.is_empty() {
+                    if leg.refund_u1_addr.is_empty() {
+                        let div_u1 = exec.derive_diversified_refund_u1(
+                            &job_id,
+                            leg.leg_index,
+                            &per_job_u1_addr,
+                        )?;
+                        if div_u1 == per_job_u1_addr {
+                            return Err("diversified_refund_u1_reused_ingress");
+                        }
+                        leg.refund_u1_addr = div_u1;
+                    }
                     let (t1, tex1) = exec.request_oneclick_egress_leg(
                         leg.amount_zats,
                         &leg.exit_eoa_sol_addr,
-                        &per_job_u1_addr,
+                        &leg.refund_u1_addr,
                     )?;
                     leg.oneclick_out_t1 = t1;
                     leg.oneclick_out_tex1 = tex1;
@@ -637,18 +674,33 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     progressed = true;
                     break;
                 }
-                // Step 3: Poll Omni-ZEC arrival on fresh exit EOA -> Jupiter swap -> SOL payout + ATA close
-                if let Some((rec_zats, sol_sig)) = exec.settle_solana_exit_leg_if_arrived(
+                // Step 3: Poll 1Click SUCCESS + Omni-ZEC arrival on fresh exit EOA -> Jupiter swap -> SOL payout + ATA close
+                match exec.settle_solana_exit_leg_if_arrived(
                     &job_id,
                     leg.leg_index,
                     &leg.oneclick_out_t1,
                     dest_sol,
-                )? {
-                    leg.omni_zec_received_zats = rec_zats;
-                    leg.sol_out_sig = sol_sig;
-                    leg.completed = true;
-                    progressed = true;
-                    break;
+                ) {
+                    Ok(Some((rec_zats, sol_sig))) => {
+                        leg.omni_zec_received_zats = rec_zats;
+                        leg.sol_out_sig = sol_sig;
+                        leg.completed = true;
+                        progressed = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err("oneclick_egress_refunded") => {
+                        // 1Click refunded ZEC back to our diversified `refund_u1_addr` inside the same
+                        // per-job Ironwood wallet: reset leg quote/txids so it re-quotes cleanly once spendable!
+                        leg.refund_u1_addr.clear();
+                        leg.oneclick_out_t1.clear();
+                        leg.oneclick_out_tex1.clear();
+                        leg.zec_tex_hop1_txid.clear();
+                        leg.zec_tex_hop2_txid.clear();
+                        progressed = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
                 // Wait for this leg's ZEC/Omni Bridge settlement before moving on
                 break;

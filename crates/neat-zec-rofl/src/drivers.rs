@@ -3,7 +3,9 @@
 //! 2. `LiveZecExecutionDriver`: Solana RPC + Jupiter v1 + SPL `TransferChecked`/`CloseAccount` +
 //!    NEAR Intents 1Click 1:1 Omni Bridge + Per-Job Isolated `zingolib-cli` (NU8 Ironwood + ZIP-320 TEX).
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,6 +16,7 @@ use base64::Engine as _;
 use bip0039::{Count, English, Mnemonic};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -38,14 +41,17 @@ use crate::sol_splitter::{
     build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx, build_signed_sol_origin_refund_tx,
     EnclaveSolIngressSeed, JobSolIngressKey, SOLANA_BASE_TX_FEE_LAMPORTS,
 };
-use crate::worker::{SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort};
+use crate::worker::{
+    SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort, ZEC_MIN_DEPOSIT_LAMPORTS,
+};
 use crate::zcash_addr::{t1_to_tex1, validate_shielded_ironwood_u1};
 
 const TOKEN_PROGRAM_ID_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const ATA_PROGRAM_ID_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
-const EXIT_EOA_GAS_SPONSOR_LAMPORTS: u64 = 4_000_000; // 0.004 SOL micro-gas float (reclaimed via ATA close + repay)
-const ATA_RENT_ESTIMATE_LAMPORTS: u64 = 2_039_280;
+const EXIT_EOA_GAS_SPONSOR_LAMPORTS: u64 = 4_000_000; // 0.004 SOL micro-gas float (repaid exact +10k after ATA close!)
+const EXIT_EOA_GAS_REPAY_LAMPORTS: u64 = EXIT_EOA_GAS_SPONSOR_LAMPORTS + 10_000; // net +5k lamports/leg self-sustaining forever!
+const ZINGO_CMD_TIMEOUT_SECS: u64 = 120; // Hard subprocess timeout preventing single-threaded supervisor hang (P1-4)
 
 /// Verified baseline U.S. Treasury OFAC SDN Solana addresses (always enforced fail-closed).
 const SEED_OFAC_SOLANA_ADDRESSES: &[&str] = &[
@@ -708,8 +714,16 @@ impl LiveZecExecutionDriver {
         extra_env: Option<(&str, &str)>,
     ) -> Result<String, &'static str> {
         fs::create_dir_all(wallet_dir).map_err(|_| "zingo_dir_err")?;
+        // Randomize Zcash lightwalletd server order per invocation so we don't always pin index 0!
+        let mut servers = self.zcash_indexer_urls.clone();
+        for i in (1..servers.len()).rev() {
+            let mut r = [0u8; 8];
+            OsRng.fill_bytes(&mut r);
+            let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+            servers.swap(i, j);
+        }
         let mut last_err = "zingo_all_indexers_failed";
-        for srv in &self.zcash_indexer_urls {
+        for srv in &servers {
             let mut cmd = Command::new(&self.zingo_cli_bin);
             cmd.arg("--data-dir")
                 .arg(wallet_dir)
@@ -743,12 +757,34 @@ impl LiveZecExecutionDriver {
                     let _ = st.write_all(inp.as_bytes());
                 }
             }
-            let Ok(out) = child.wait_with_output() else {
-                last_err = "zingo_wait_err";
-                continue;
+            // Enforce hard 120s timeout so a hung gRPC indexer can NEVER freeze the supervisor thread (P1-4!)
+            let deadline = Instant::now() + Duration::from_secs(ZINGO_CMD_TIMEOUT_SECS);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            last_err = "zingo_timeout";
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        last_err = "zingo_wait_err";
+                        break None;
+                    }
+                }
             };
-            if out.status.success() {
-                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+            let Some(st) = status else { continue };
+            if st.success() {
+                let mut stdout_buf = Vec::new();
+                if let Some(mut out_pipe) = child.stdout.take() {
+                    let _ = out_pipe.read_to_end(&mut stdout_buf);
+                }
+                return Ok(String::from_utf8_lossy(&stdout_buf).to_string());
             }
             last_err = "zingo_nonzero_exit";
         }
@@ -826,20 +862,36 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let key = self.ingress_sol_seed.derive_job_key(job_id)?;
         let addr = key.address_base58();
         let bal = self.get_sol_balance(&addr)?;
-        if bal == 0 {
+        if bal < ZEC_MIN_DEPOSIT_LAMPORTS {
             return Ok(None);
         }
-        // Inspect finalized signatures to locate origin payer
+        // Inspect finalized signatures and aggregate EXACT lamports per sender across BOTH
+        // top-level instructions AND inner CPI instructions (fixes P0-2 dust-poisoning theft & CPI deposits!).
         let sigs = json_rpc_post(
             &self.solana_rpc_urls,
             "getSignaturesForAddress",
-            json!([addr, {"limit": 10, "commitment": "finalized"}]),
+            json!([addr, {"limit": 20, "commitment": "finalized"}]),
             12,
         )?;
         let Some(arr) = sigs.as_array() else {
             return Ok(None);
         };
-        let mut origin_addr = String::new();
+        let mut per_sender: HashMap<String, u64> = HashMap::new();
+        let mut record_ix = |ix: &Value| {
+            if ix.get("program").and_then(|s| s.as_str()) == Some("system")
+                && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
+                && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
+            {
+                if let (Some(src), Some(amt)) = (
+                    ix.pointer("/parsed/info/source").and_then(|s| s.as_str()),
+                    ix.pointer("/parsed/info/lamports").and_then(|v| v.as_u64()),
+                ) {
+                    if amt > 0 {
+                        *per_sender.entry(src.to_string()).or_insert(0) += amt;
+                    }
+                }
+            }
+        };
         for item in arr {
             if !item.get("err").is_none_or(Value::is_null) {
                 continue;
@@ -855,29 +907,35 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             ) {
                 if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
                     for ix in ixs {
-                        if ix.get("program").and_then(|s| s.as_str()) == Some("system")
-                            && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
-                            && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
-                        {
-                            if let Some(src) = ix.pointer("/parsed/info/source").and_then(|s| s.as_str()) {
-                                origin_addr = src.to_string();
-                                break;
+                        record_ix(ix);
+                    }
+                }
+                if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
+                    for grp in inners {
+                        if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
+                            for ix in ixs {
+                                record_ix(ix);
                             }
                         }
                     }
                 }
             }
-            if !origin_addr.is_empty() {
-                break;
-            }
         }
-        if origin_addr.is_empty() {
+        // Strictly ignore sub-threshold dust senders (< ZEC_MIN_DEPOSIT_LAMPORTS) so a 1-lamport
+        // OFAC/GoPlus dust attack can NEVER hijack a victim's deposit refund!
+        let Some((origin_addr, sender_lamports)) = per_sender
+            .into_iter()
+            .filter(|(_, amt)| *amt >= ZEC_MIN_DEPOSIT_LAMPORTS)
+            .max_by_key(|(_, amt)| *amt)
+        else {
             return Ok(None);
-        }
-        // Fail-closed Solana OFAC SDN + GoPlus compliance screening!
+        };
+        // Fail-closed Solana OFAC SDN + GoPlus compliance screening strictly on the real depositor!
         let compliance_passed = screen_solana_origin_clean(&origin_addr)?;
+        // Never attribute/refund more lamports than this depositor actually sent!
+        let attributed_lamports = sender_lamports.min(bal);
         Ok(Some(SolanaIngressDeposit {
-            lamports: bal,
+            lamports: attributed_lamports,
             origin_solana_addr: origin_addr,
             compliance_passed,
         }))
@@ -890,22 +948,32 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         self.send_and_confirm_sol_tx(&raw)
     }
 
-    fn ensure_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]) -> Result<(String, u64, String), &'static str> {
+    fn ensure_per_job_ironwood_wallet(
+        &mut self,
+        job_id: &[u8; 32],
+        job_created_at: u64,
+    ) -> Result<(String, u64, String), &'static str> {
         let wdir = self.derive_job_wallet_dir(job_id);
         let det_mnemonic = derive_deterministic_job_zec_mnemonic(&self.zec_master_seed, job_id)?;
         let wallet_dat = wdir.join("zingo-wallet.dat");
-        // If wallet does not exist yet, initialize deterministically via ZINGO_SEED env var (never argv!)
+        // If wallet does not exist yet, initialize deterministically via ZINGO_SEED env var (never argv!).
+        // Compute birthday from `job_created_at` (NU7 25s blocks + 120-block safety margin) so replica
+        // failover after 30+ min NEVER sets birthday after the ingress ZEC tx (fixes P0-5!).
         let addr_out = if !wallet_dat.exists() {
-            // Probe current chain tip first so birthday is strictly recent (~20 blocks back, <1s sync!)
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(job_created_at);
+            let age_secs = now_s.saturating_sub(job_created_at);
+            let lookback_blocks = (age_secs / 25).saturating_add(120).min(10_000);
             let tip_bday = self
                 .run_zingo_cmd(&wdir, false, &["info"], None)
                 .ok()
                 .and_then(|s| extract_json_block(&s))
                 .and_then(|v| v.get("latest_block_height").and_then(|n| n.as_u64()))
-                .map(|h| h.saturating_sub(25))
+                .map(|h| h.saturating_sub(lookback_blocks))
                 .unwrap_or(3_731_400);
             let bday_s = tip_bday.to_string();
-            // Clear any temp dir created during info probe before deterministic seed init
             let _ = fs::remove_dir_all(&wdir);
             self.run_zingo_cmd_with_env(
                 &wdir,
@@ -937,6 +1005,29 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         Ok((final_seed, bday, u1))
     }
 
+    fn derive_diversified_refund_u1(
+        &mut self,
+        job_id: &[u8; 32],
+        _leg_index: u8,
+        ingress_u1_addr: &str,
+    ) -> Result<String, &'static str> {
+        // Generate a fresh, cryptographically unlinkable diversified Ironwood-only `u1` address
+        // inside the same per-job wallet (`new_address o`), closing P0-1 1Click `recipient == refundTo`!
+        let wdir = self.derive_job_wallet_dir(job_id);
+        let out = self.run_zingo_cmd(&wdir, false, &["new_address", "o"], None)?;
+        let v = extract_json_block(&out).ok_or("zingo_new_addr_parse_err")?;
+        let u1 = v
+            .get("encoded_address")
+            .and_then(|s| s.as_str())
+            .ok_or("zingo_new_addr_missing")?
+            .to_string();
+        validate_shielded_ironwood_u1(&u1)?;
+        if u1 == ingress_u1_addr {
+            return Err("zingo_diversified_addr_collision");
+        }
+        Ok(u1)
+    }
+
     fn execute_sol_ingress_to_ironwood(
         &mut self,
         job_id: &[u8; 32],
@@ -950,12 +1041,23 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let ingress_pk = ingress_sk.verifying_key().to_bytes();
         let ingress_addr = ingress_key.address_base58();
 
-        // Reserve 0.008 SOL for ATA rent + Jupiter priority fees + SPL transfer tx
-        let fee_split_reserve = 8_000_000u64;
+        // Tightened reserve: 0.004 SOL for ATA rent + Jupiter priority fees + SPL transfer + ATA close (reclaimed!)
+        let fee_split_reserve = 4_000_000u64;
         if deposit_lamports <= fee_split_reserve + 50_000_000 {
             return Err("sol_deposit_below_bridge_floor");
         }
-        let swap_budget = deposit_lamports - fee_split_reserve;
+        // CSPRNG 5..18s jitter between Sapphire checkpointTranscript and Solana fee-split broadcast
+        // (breaks exact deterministic +7s Sapphire->Solana correlation!).
+        let mut jr = [0u8; 4];
+        OsRng.fill_bytes(&mut jr);
+        let jitter_secs = 5 + (u32::from_le_bytes(jr) as u64 % 14);
+        std::thread::sleep(Duration::from_secs(jitter_secs));
+
+        let fee_30bps = (deposit_lamports * 30) / 10_000;
+        let swap_budget = deposit_lamports
+            .saturating_sub(fee_30bps)
+            .saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
+            .saturating_sub(fee_split_reserve);
         let quote_res = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, swap_budget, 100);
         let jup_impact_bps = quote_res.as_ref().ok().and_then(|q| {
             q.get("priceImpactPct")
@@ -1014,13 +1116,20 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                 let (fee_sig, exact_zats) = if existing_zats >= 100_000 {
                     ("resumed_post_jupiter".to_string(), existing_zats)
                 } else {
-                    // Step 1: Deduct 0.30% SOL fee (0.15% Treasury + 0.15% Buyback), retaining 99.70% for Jupiter
+                    // Enforce user's `min_zec_out_zats` slippage floor BEFORE executing fee-split or Jupiter swap (fixes P0-6!)
+                    let quote = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, swap_budget, 100)?;
+                    let est_zats = quote
+                        .get("outAmount")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if min_zec_out_zats > 0 && est_zats < min_zec_out_zats {
+                        return Err("slippage_floor_exceeded");
+                    }
+                    // Step 1: Deduct 0.30% SOL fee (0.15% Treasury + 0.15% Buyback), retaining exact deterministic `swap_budget`
                     let bh0 = self.latest_sol_blockhash()?;
                     let (fee_tx, _) = build_signed_sol_fee_only_tx(&ingress_key, &bh0, deposit_lamports)?;
                     let fsig = self.send_and_confirm_sol_tx(&fee_tx)?;
-                    let post_bal = self.get_sol_balance(&ingress_addr)?;
-                    let jup_lamports = post_bal.saturating_sub(fee_split_reserve);
-                    let quote = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, jup_lamports, 100)?;
                     let _jup_sig = self.jupiter_execute_swap(&quote, &ingress_sk)?;
                     let z = self.get_spl_balance_zats(&ingress_pk, &mint_pk)?;
                     (fsig, z)
@@ -1059,6 +1168,12 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     .post(&format!("{}/v0/deposit/submit", self.oneclick_api_base.trim_end_matches('/')))
                     .set("Content-Type", "application/json")
                     .send_json(json!({ "txHash": xfer_sig, "depositAddress": dep_addr }));
+                // Best-effort close empty ingress Omni-ZEC ATA so rent isn't stranded (P1-3)
+                if let Ok(bh_cl) = self.latest_sol_blockhash() {
+                    if let Ok(cl_tx) = build_spl_close_ata_tx(&ingress_sk, &mint_pk, &ingress_pk, &bh_cl) {
+                        let _ = self.send_and_confirm_sol_tx(&cl_tx);
+                    }
+                }
                 Ok((fee_sig, rail, dep_addr))
             }
         }
@@ -1167,12 +1282,17 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             format!("quicksend {tex1_addr} {amount_zats}\nquit\n")
         };
         let out = self.run_zingo_cmd(&wdir, true, &[], Some(&script))?;
-        // Find JSON containing `"txids": [...]`
+        // Strictly parse JSON `{"txids": [...]}` rather than scraping arbitrary 64-hex lines (fixes P1-4!)
         let mut txids: Vec<String> = Vec::new();
-        for line in out.lines() {
-            let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',');
-            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                txids.push(trimmed.to_string());
+        if let Some(v) = extract_json_block(&out) {
+            if let Some(arr) = v.get("txids").and_then(|t| t.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            txids.push(s.to_string());
+                        }
+                    }
+                }
             }
         }
         if txids.is_empty() {
@@ -1190,8 +1310,26 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         oneclick_out_t1: &str,
         dest_sol_addr: &str,
     ) -> Result<Option<(u64, String)>, &'static str> {
-        // 1. Check if 1Click released Omni-ZEC to fresh exit EOA (or if Jupiter already swapped
-        //    on a prior pre-crash attempt and SOL is waiting on exit_eoa for final sweep!).
+        // 0. Gate settlement strictly on 1Click egress `status == "SUCCESS"` (closes P0-3 `0.01 SOL`
+        //    pre-delivery stranding grief AND P0-6 unhandled egress refund hang!).
+        let st_url = format!(
+            "{}/v0/status?depositAddress={}",
+            self.oneclick_api_base.trim_end_matches('/'),
+            oneclick_out_t1
+        );
+        let st_resp = http_agent(15)
+            .get(&st_url)
+            .call()
+            .map_err(|_| "oneclick_egress_status_http_err")?
+            .into_json::<Value>()
+            .map_err(|_| "oneclick_egress_status_json_err")?;
+        match st_resp.get("status").and_then(|s| s.as_str()) {
+            Some("SUCCESS") => {}
+            Some("REFUNDED") | Some("FAILED") => return Err("oneclick_egress_refunded"),
+            _ => return Ok(None),
+        }
+
+        // 1. Check Omni-ZEC balance on fresh exit EOA (or post-Jupiter SOL if resuming after a crash!)
         let exit_sk = self.derive_exit_signing_key(job_id, leg_index)?;
         let exit_pk = exit_sk.verifying_key().to_bytes();
         let exit_addr = bs58::encode(exit_pk).into_string();
@@ -1221,30 +1359,25 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             // 3. Execute Jupiter Omni-ZEC SPL -> SOL (zero Neat fee/referrer tag!)
             let quote = self.jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, zats, 100)?;
             let _jup_sig = self.jupiter_execute_swap(&quote, &exit_sk)?;
-        } else if cur_exit_sol <= EXIT_EOA_GAS_SPONSOR_LAMPORTS + 5_000_000 {
-            // Neither Omni-ZEC nor post-swap SOL is present yet; still waiting on 1Click egress.
-            let _ = oneclick_out_t1;
+        } else if cur_exit_sol <= EXIT_EOA_GAS_SPONSOR_LAMPORTS {
+            // 1Click reports SUCCESS, waiting a few seconds for Solana Omni-ZEC SPL credit to land
             return Ok(None);
         }
 
-        // 4. Close empty Omni-ZEC ATA returning ~0.002039 SOL rent back to shared sponsor,
-        //    then repay remaining micro-gas advance (~0.00196 SOL) so sponsor stays 100% self-sustaining
-        //    WITHOUT putting any sponsor address in the user's final payout tx!
-        let mut rent_returned = 0u64;
+        // 4. Close empty Omni-ZEC ATA directly into `exit_pk` (reclaiming exact actual Solana rent,
+        //    whether 754k or 2.04M lamports!), then repay EXACT `EXIT_EOA_GAS_REPAY_LAMPORTS` (4,010,000)
+        //    to `sponsor_pk` so sponsor delta is net >= +5,000 lamports/leg FOREVER (fixes P0-4!).
         if let Ok(bh_c) = self.latest_sol_blockhash() {
-            if let Ok(close_tx) = build_spl_close_ata_tx(&exit_sk, &mint_pk, &sponsor_pk, &bh_c) {
-                if self.send_and_confirm_sol_tx(&close_tx).is_ok() {
-                    rent_returned = ATA_RENT_ESTIMATE_LAMPORTS;
-                }
+            if let Ok(close_tx) = build_spl_close_ata_tx(&exit_sk, &mint_pk, &exit_pk, &bh_c) {
+                let _ = self.send_and_confirm_sol_tx(&close_tx);
             }
         }
-        let repay_rem = EXIT_EOA_GAS_SPONSOR_LAMPORTS.saturating_sub(rent_returned);
         let mid_bal = self.get_sol_balance(&exit_addr).unwrap_or(0);
-        if repay_rem > 0 && mid_bal > repay_rem + 2_000_000 {
+        if mid_bal > EXIT_EOA_GAS_REPAY_LAMPORTS + 1_000_000 {
             if let Ok(bh_r) = self.latest_sol_blockhash() {
                 let mut r_data = Vec::with_capacity(12);
                 r_data.extend_from_slice(&2u32.to_le_bytes());
-                r_data.extend_from_slice(&repay_rem.to_le_bytes());
+                r_data.extend_from_slice(&EXIT_EOA_GAS_REPAY_LAMPORTS.to_le_bytes());
                 let r_keys = vec![
                     (exit_pk, true, true),
                     (sponsor_pk, false, true),
