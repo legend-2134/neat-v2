@@ -225,16 +225,42 @@ pub fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-/// Deterministic EIP-3009 authorization nonce for extra split leg `leg_index >= 1`.
-pub fn derive_split_leg_auth_nonce(job_id_hex: &str, leg_index: usize) -> [u8; 32] {
-    let preimage = format!("neat-v2-auth:{}:{leg_index}", job_id_hex.to_lowercase());
-    neat_coprover::merkle::keccak256(preimage.as_bytes())
+/// Cryptographically domain-separated EIP-3009 authorization nonce for split leg `leg_index`
+/// derived via HKDF-SHA256 from the enclave-sealed secret `split_seed`.
+/// Because `split_seed` never leaves the encrypted payload, knowing `job_id` alone
+/// (from relay logs, RPC polling, or receipts) cannot recompute any on-chain nonce.
+pub fn derive_split_leg_auth_nonce(
+    split_seed: &[u8; 32],
+    job_id_hex: &str,
+    leg_index: usize,
+) -> Result<[u8; 32], &'static str> {
+    if *split_seed == [0u8; 32] {
+        return Err("invalid_split_seed");
+    }
+    let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), split_seed);
+    let mut out = [0u8; 32];
+    let info = format!("auth-nonce-v26:{}:{leg_index}", job_id_hex.to_lowercase());
+    hk.expand(info.as_bytes(), &mut out)
+        .map_err(|_| "hkdf_expand_err")?;
+    Ok(out)
 }
 
-/// Deterministic EIP-712 `ExitIntent` salt for extra split leg `leg_index >= 1`.
-pub fn derive_split_leg_intent_salt(job_id_hex: &str, leg_index: usize) -> [u8; 32] {
-    let preimage = format!("neat-v2-salt:{}:{leg_index}", job_id_hex.to_lowercase());
-    neat_coprover::merkle::keccak256(preimage.as_bytes())
+/// Cryptographically domain-separated EIP-712 `ExitIntent` salt for split leg `leg_index`
+/// derived via HKDF-SHA256 from the enclave-sealed secret `split_seed`.
+pub fn derive_split_leg_intent_salt(
+    split_seed: &[u8; 32],
+    job_id_hex: &str,
+    leg_index: usize,
+) -> Result<[u8; 32], &'static str> {
+    if *split_seed == [0u8; 32] {
+        return Err("invalid_split_seed");
+    }
+    let hk = Hkdf::<Sha256>::new(Some(b"neat-v2-compact-split-v1"), split_seed);
+    let mut out = [0u8; 32];
+    let info = format!("intent-salt-v26:{}:{leg_index}", job_id_hex.to_lowercase());
+    hk.expand(info.as_bytes(), &mut out)
+        .map_err(|_| "hkdf_expand_err")?;
+    Ok(out)
 }
 
 /// Pack extra split legs (`1..=MAX_SPLIT_LEGS-1`) into compact standard base64.
@@ -596,8 +622,10 @@ impl RoflJobPayload {
                         .map_err(|_| "hkdf_expand_err")?;
                     let rand_u128 = u128::from_be_bytes(rand_bytes).max(1);
 
-                    let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
-                    let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
+                    let auth_nonce =
+                        derive_split_leg_auth_nonce(&split_seed, &self.job_id, leg_index)?;
+                    let intent_salt =
+                        derive_split_leg_intent_salt(&split_seed, &self.job_id, leg_index)?;
                     let (router_not_before, auth_valid_before) =
                         quantize_router_timestamps(cursor_ts);
 
@@ -666,29 +694,45 @@ impl RoflJobPayload {
             if !extra.is_empty() && self.track_b_exit.is_none() {
                 return Err("split_legs_require_track_b_exit");
             }
-            for (idx0, ex) in extra.into_iter().enumerate() {
-                let leg_index = idx0 + 1;
-                legs.push(ResolvedExitLeg {
-                    leg_index,
-                    dest_solana_wallet: ex.dest_solana_wallet,
-                    tranche_usdc: ex.tranche_usdc,
-                    gross_unshield_usdc: None,
-                    min_out_lamports: ex.min_out_lamports,
-                    not_before: ex.not_before,
-                    router_not_before: ex.not_before,
-                    exit_jitter_secs: ex.exit_jitter_secs,
-                    exit_eoa: ex.exit_eoa,
-                    exit_recovery_eoa: leg0_recovery_eoa,
-                    random_change_dec: ex.random_change.to_string(),
-                    auth_valid_after: 0,
-                    auth_valid_before: ex.not_before.saturating_add(86_400),
-                    auth_nonce: derive_split_leg_auth_nonce(&self.job_id, leg_index),
-                    auth_v: ex.eip3009_v,
-                    auth_r: ex.eip3009_r,
-                    auth_s: ex.eip3009_s,
-                    intent_salt: derive_split_leg_intent_salt(&self.job_id, leg_index),
-                    exit_intent_sig: ex.exit_intent_sig.to_vec(),
-                });
+            if !extra.is_empty() {
+                let seed_hex = self
+                    .split_seed_hex
+                    .as_deref()
+                    .ok_or("split_legs_require_split_seed")?;
+                let mut split_seed = neat_coprover::config::parse_bytes32(seed_hex)
+                    .map_err(|_| "invalid_split_seed")?;
+                if split_seed == [0u8; 32] {
+                    return Err("invalid_split_seed");
+                }
+                for (idx0, ex) in extra.into_iter().enumerate() {
+                    let leg_index = idx0 + 1;
+                    let auth_nonce =
+                        derive_split_leg_auth_nonce(&split_seed, &self.job_id, leg_index)?;
+                    let intent_salt =
+                        derive_split_leg_intent_salt(&split_seed, &self.job_id, leg_index)?;
+                    legs.push(ResolvedExitLeg {
+                        leg_index,
+                        dest_solana_wallet: ex.dest_solana_wallet,
+                        tranche_usdc: ex.tranche_usdc,
+                        gross_unshield_usdc: None,
+                        min_out_lamports: ex.min_out_lamports,
+                        not_before: ex.not_before,
+                        router_not_before: ex.not_before,
+                        exit_jitter_secs: ex.exit_jitter_secs,
+                        exit_eoa: ex.exit_eoa,
+                        exit_recovery_eoa: leg0_recovery_eoa,
+                        random_change_dec: ex.random_change.to_string(),
+                        auth_valid_after: 0,
+                        auth_valid_before: ex.not_before.saturating_add(86_400),
+                        auth_nonce,
+                        auth_v: ex.eip3009_v,
+                        auth_r: ex.eip3009_r,
+                        auth_s: ex.eip3009_s,
+                        intent_salt,
+                        exit_intent_sig: ex.exit_intent_sig.to_vec(),
+                    });
+                }
+                split_seed.zeroize();
             }
         }
         Ok(legs)
@@ -710,6 +754,9 @@ impl RoflJobPayload {
         actual_shielded_usdc: u128,
         live_unshield_fee_bps: u64,
     ) -> Result<Vec<ResolvedExitLeg>, &'static str> {
+        if self.split_legs_b64.is_some() && self.compact_legs_b64.is_none() {
+            return self.resolve_exit_legs();
+        }
         let Some(seed_hex) = self.split_seed_hex.as_deref() else {
             return self.resolve_exit_legs();
         };
@@ -862,8 +909,8 @@ impl RoflJobPayload {
                 .map_err(|_| "hkdf_expand_err")?;
             let rand_u128 = u128::from_be_bytes(rand_bytes).max(1);
 
-            let auth_nonce = derive_split_leg_auth_nonce(&self.job_id, leg_index);
-            let intent_salt = derive_split_leg_intent_salt(&self.job_id, leg_index);
+            let auth_nonce = derive_split_leg_auth_nonce(&split_seed, &self.job_id, leg_index)?;
+            let intent_salt = derive_split_leg_intent_salt(&split_seed, &self.job_id, leg_index)?;
             let (router_not_before, auth_valid_before) = quantize_router_timestamps(not_before);
 
             let auth_digest = crate::router::hash_usdc_transfer_with_authorization(

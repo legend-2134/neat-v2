@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { Wallet, getBytes, hexlify, toUtf8Bytes, toUtf8String, verifyMessage } from "ethers";
+import { Wallet, getBytes, hexlify, keccak256, toUtf8Bytes, toUtf8String, verifyMessage } from "ethers";
 import {
   MLKEM768_CIPHERTEXT_BYTES,
   MLKEM768_PUBLIC_KEY_BYTES,
@@ -931,12 +931,18 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(eoaSet.has(eph.keys.unshieldToOriginEoa.address.toLowerCase())).toBe(false);
 
     const jobIdHex = "0x" + "ab".repeat(32);
+    const otherSeedHex = "0x" + "cd".repeat(32);
     const extra: CompactSplitLegInput[] = [];
     for (let i = 1; i < 8; i++) {
       const k = eph.keys.splitLegKeys[i];
-      const nonce = deriveSplitLegAuthNonce(jobIdHex, i);
-      const salt = deriveSplitLegIntentSalt(jobIdHex, i);
+      const nonce = deriveSplitLegAuthNonce(eph.keys.splitSeedHex, jobIdHex, i);
+      const salt = deriveSplitLegIntentSalt(eph.keys.splitSeedHex, jobIdHex, i);
       expect(nonce).not.toBe(salt);
+      // Must depend on secret splitSeedHex (never derivable from jobIdHex alone)
+      expect(nonce).not.toBe(deriveSplitLegAuthNonce(otherSeedHex, jobIdHex, i));
+      expect(salt).not.toBe(deriveSplitLegIntentSalt(otherSeedHex, jobIdHex, i));
+      expect(nonce).not.toBe(keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex}:${i}`)));
+      expect(salt).not.toBe(keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex}:${i}`)));
       extra.push({
         destSolanaWalletHex: "0x" + String(i).padStart(2, "0").repeat(32),
         trancheUsdc: allocs[i],

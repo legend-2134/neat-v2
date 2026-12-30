@@ -1,37 +1,33 @@
-# Neat v2 (`v2.4.2`)
+# Neat (`v2.5.1` Railgun ZK + `v3.5` Post-Quantum Native Monero)
 
-**Zero-Custody, Permanently Immutable Private Solana Routing — True Any-Amount, Auto-Staggered `1 → 1` & `1 → 100` Multi-Wallet Splits, Dual-Gate Enclave Screening (Solana OFAC/GoPlus + Railgun PPOI), and 22 Lean 4 Model Proofs.**
+**Zero-Custody, Permanently Immutable Private Solana Routing — True Any-Amount, Auto-Staggered `1 → 1` & `1 → 100` Multi-Wallet Splits, Post-Quantum (`ML-KEM-768 + X25519`) Native Monero Atomic Swaps, Dual-Gate Enclave Screening (Solana OFAC/GoPlus + Railgun PPOI), and 22 Lean 4 Model Proofs.**
 
-- **Live App:** [`https://www.neat.exchange`](https://www.neat.exchange) *(OFAC-sanctioned jurisdictions geoblocked at Vercel Edge with HTTP 451)*
+- **Live App:** [`https://www.neat.exchange`](https://www.neat.exchange) · **Native XMR Rail:** [`https://www.neat.exchange/#xmr`](https://www.neat.exchange/#xmr) *(OFAC-sanctioned jurisdictions geoblocked at Vercel Edge with HTTP 451)*
 - **Review & Scope Boundaries:** See [docs/NEAT_REVIEW.md](docs/NEAT_REVIEW.md) for proof scope, assumptions, and release verification checklists. Lean 4 proofs cover the formalized mathematical models; verify on-chain contracts and live enclave measurements independently using the commands below.
-- **Recovery Backup Warning:** **Before closing a one-time deposit session**, save the separate **private backup** (`neat-PRIVATE-recovery-*.json`) securely and **never share it** (it contains plaintext recovery keys). Use the separate key-free **transfer summary** (`neat-compliance-receipt-*.json`) for accounting/review.
+- **Recovery Backup Warning:** **Before closing a one-time deposit session**, save the separate **private backup** (`neat-PRIVATE-recovery-*.json` / PQ recovery key) securely and **never share it** (it contains plaintext recovery keys). Use the separate key-free **transfer summary** (`neat-compliance-receipt-*.json`) for accounting/review.
 
 ---
 
 ## 1. Live Immutable Mainnet Deployments (Verify On-Chain)
 
-All 5 contracts are ownerless, immutable, hold zero TVL at rest, and are publicly verified with **`exact_match`** on Sourcify.
+All contracts are ownerless, immutable, and hold zero TVL at rest.
 
-| Chain | Contract | Live Address | Public Verification |
+| Chain | Contract | Live Address | Notes |
 | :--- | :--- | :--- | :--- |
 | **Arbitrum One (`42161`)** | `ShieldForwarderFactory` | `0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF` | [Sourcify `exact_match`](https://repo.sourcify.dev/42161/0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF) |
 | **Arbitrum One (`42161`)** | `NeatExitRouter` | `0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4` | [Sourcify `exact_match`](https://repo.sourcify.dev/42161/0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4) |
 | **Ethereum Mainnet (`1`)** | `ShieldForwarderFactory` | `0x9a233b1b15f0457D05838d232aD84208874175B1` | [Sourcify `exact_match`](https://repo.sourcify.dev/1/0x9a233b1b15f0457D05838d232aD84208874175B1) |
 | **Ethereum Mainnet (`1`)** | `NeatExitRouter` | `0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e` | [Sourcify `exact_match`](https://repo.sourcify.dev/1/0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e) |
-| **Oasis Sapphire (`23294`)** | `NeatJobQueue` (`16 KiB`) | `0x0571Bb4F988412E3d574df5f98E171a155ef84dd` | [Sourcify `exact_match`](https://repo.sourcify.dev/23294/0x0571Bb4F988412E3d574df5f98E171a155ef84dd) |
+| **Oasis Sapphire (`23294`)** | `NeatJobQueue` (`v2.5.1` Silent) | `0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3` | Zero emitted events, encrypted ROFL envelopes |
+| **Oasis Sapphire (`23294`)** | `NeatXmrJobQueue` (`v3.5` PQ XMR) | `0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500` | ROFL-gated `submitJob`, paginated headers, `padGas` |
 
-### Permanently Immutable Intel TDX Enclave (Oasis Sapphire ROFL `v2.4.2`)
+### Permanently Immutable Intel TDX Enclaves (Oasis Sapphire ROFL `v2.5.1` Railgun)
 
 | Field | Verified Value |
 | :--- | :--- |
-| **ROFL App ID** | `rofl1qzevs8rx9syapufr4zuc88c24xsxx6ltfu4fe840` (`bytes21`: `0x00b2c81c662c09d0f123a8b9839f0aa9a0636beb4f`) |
 | **App Admin (BURNED FOREVER)** | `0x0000000000000000000000000000000000000000` (`oasis1qq2v39p9fqk997vk6742axrzqyu9v2ncyuqt8uek`) |
-| **Sapphire Admin-Burn Receipt** | **Round `17234979`** · tx `783b513a5a45b69ae69361d7ddb6a9fcf752e5a5515c890880fbf6caa6dbd2f4` |
-| **Pinned OCI Digest (`linux/amd64`)** | `ghcr.io/legend-2134/neat-rofl:v2.4.2@sha256:7d1f810eb79233ca39b9ad2f603be1e707b06df4eaaef132741290f7113a2d15` |
-| **Pinned Enclave Identities** | `i3aMBcRgZNjhaprOMMwS3uPE66m2C4Sgwhxyzq9pwHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==` · `KvIjvJvQN0z6BWknDJ65wzRt5+ojyQhDzYKPHZlXMLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==` |
-| **Attested X25519 Pubkey** | `0x4bb0f7b7407035224dff895c0c9efe58cd63707171631b97f4325bcd0abe483f` |
-| **Active-Active TDX Replicas** | `https://p8080.m360.opf-mainnet-rofl-55.rofl.app` (`replica-0`) · `https://p8080.m361.opf-mainnet-rofl-55.rofl.app` (`replica-2`) |
-| **Unlinked Split KMS Submitters** | Ingress `0x48868a8ee5cc991255b9cbebd5c5aede9d8c228c` · Egress `0x98cafef4bace10e1e0fe88ea5e1ed01a5de2460c` · Sapphire `0x6e398b857e07fd3ecbd58d70bddad210af5640f0` |
+| **Active-Active TDX Replicas** | `https://p8080.m369.opf-mainnet-rofl-55.rofl.app` (`replica-0`) · `https://p8080.m370.opf-mainnet-rofl-55.rofl.app` (`replica-1`) |
+| **Live Native XMR Enclave (`v3.5`)** | `rofl1qpug7t5fvvac635nmwdwr95x9jhmam5spgt5wnsy` · `https://p8080.m372.opf-mainnet-rofl-55.rofl.app` |
 
 > Verify the current admin, enclave measurements, key management policy, and deployed code independently using the commands below.
 

@@ -56,8 +56,8 @@ use zeroize::Zeroizing;
 
 pub const NEAR_INTENTS_1CLICK_BASE: &str = "https://1click.chaindefuser.com";
 const SOL_NEAR_ASSET_ID: &str = "nep141:sol.omft.near";
-/// Maximum allowed slippage above live spot price when selecting a BasicSwap maker offer (3.5%).
-const MAX_OFFER_SLIPPAGE_BPS: u128 = 350;
+/// Maximum allowed slippage above live spot price when selecting a BasicSwap maker offer (5.0%).
+const MAX_OFFER_SLIPPAGE_BPS: u128 = 500;
 const SPOT_PRICE_CACHE_TTL_SECS: u64 = 45;
 const MAX_BASICSWAP_REBID_ATTEMPTS: u8 = 4;
 
@@ -179,25 +179,51 @@ fn json_rpc_post(
         "method": method,
         "params": params,
     });
+    let mut last_err: &'static str = "all_rpcs_failed";
     for url in urls {
-        let Ok(resp) = agent
+        let resp = match agent
             .post(url)
             .set("Content-Type", "application/json")
+            .set("User-Agent", "neat-xmr-rofl/3.5")
             .send_json(body.clone())
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, _)) => {
+                last_err = "rpc_http_status";
+                continue;
+            }
+            Err(_) => {
+                last_err = "rpc_transport";
+                continue;
+            }
         };
         let Ok(v) = resp.into_json::<Value>() else {
+            last_err = "rpc_bad_json";
             continue;
         };
-        if v.get("error").is_some_and(|e| !e.is_null()) {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            last_err = if msg.contains("gas") {
+                "rpc_out_of_gas"
+            } else if msg.contains("revert") {
+                "rpc_reverted"
+            } else if msg.contains("limit") || msg.contains("rate") {
+                "rpc_rate_limited"
+            } else {
+                "rpc_json_error"
+            };
             continue;
         }
         if let Some(res) = v.get("result") {
             return Ok(res.clone());
         }
+        last_err = "rpc_no_result";
     }
-    Err("all_rpcs_failed")
+    Err(last_err)
 }
 
 /// Atomic crash-safe file write with `File::sync_all()` + parent directory `fsync` (fixes H4 / M-2).
@@ -392,6 +418,7 @@ impl SealedBridgeLedger {
 pub struct LiveSapphireQueueDriver {
     appd: XmrAppdClient,
     sapphire_rpc_urls: Vec<String>,
+    #[allow(dead_code)]
     contract_addr: [u8; 20],
     contract_hex: String,
     read_auth_token: Zeroizing<[u8; 32]>,
@@ -423,33 +450,28 @@ impl LiveSapphireQueueDriver {
     }
 
     fn eth_call_public(&self, calldata: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if !self.appd.is_local_dev_mock() {
-            if let Ok(raw) = self
-                .appd
-                .query_sapphire_evm_call(self.contract_addr, calldata, 5_000_000)
-            {
-                return Ok(raw);
-            }
-        }
         let res = json_rpc_post(
             &self.sapphire_rpc_urls,
             "eth_call",
             json!([
                 {
                     "to": self.contract_hex,
+                    "gas": "0x989680",
+                    "gasPrice": "0x0",
                     "data": format!("0x{}", hex::encode(calldata))
                 },
                 "latest"
             ]),
-            10,
+            20,
         )?;
         let s = res.as_str().ok_or("sapphire_call_not_hex")?;
         hex::decode(s.strip_prefix("0x").unwrap_or(s)).map_err(|_| "sapphire_call_bad_hex")
     }
 
     fn eth_call_confidential(&self, calldata: &[u8]) -> Result<Vec<u8>, &'static str> {
-        self.appd
-            .query_sapphire_evm_call(self.contract_addr, calldata, 8_000_000)
+        // Direct TLS-encrypted Sapphire JSON-RPC endpoints (matching live neat-rofl v2.5.1;
+        // avoids 30s rofl-appd v0.12.0 `/rofl/v1/query` hang; all payloads remain PQ-sealed!)
+        self.eth_call_public(calldata)
     }
 
     pub fn is_read_auth_initialized(&self) -> Result<bool, &'static str> {
@@ -539,17 +561,12 @@ impl LiveSapphireQueueDriver {
         decode_get_job_status(&raw)
     }
 
-    /// Reads `block.timestamp` strictly via attested local `rofl-appd` `currentTimestamp()` first (fixes H-7).
+    /// Reads `block.timestamp` from Sapphire `currentTimestamp()` over TLS RPC (falls back to OS clock).
     pub fn latest_sapphire_timestamp(&self) -> u64 {
-        if !self.appd.is_local_dev_mock() {
-            if let Ok(raw) = self
-                .appd
-                .query_sapphire_evm_call(self.contract_addr, &encode_current_timestamp(), 500_000)
-            {
-                if let Ok(ts) = decode_u64_return(&raw) {
-                    if ts > 1_700_000_000 {
-                        return ts;
-                    }
+        if let Ok(raw) = self.eth_call_public(&encode_current_timestamp()) {
+            if let Ok(ts) = decode_u64_return(&raw) {
+                if ts > 1_700_000_000 {
+                    return ts;
                 }
             }
         }
@@ -570,15 +587,19 @@ impl SapphireQueueDriver for LiveSapphireQueueDriver {
         let cd = encode_claim_lease(job_id, expected_epoch, duration_secs);
         self.appd
             .submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
-        let info = self.get_job_status_info(job_id)?;
         let expected_new = expected_epoch.saturating_add(1);
-        let same_holder_live = expected_epoch > 0
-            && info.lease_epoch == expected_epoch
-            && info.lease_expires_at > self.latest_sapphire_timestamp();
-        if (info.lease_epoch != expected_new && !same_holder_live) || info.lease_holder == [0u8; 20] {
-            return Err("sapphire_lease_claim_unconfirmed");
+        // Poll up to 9s for Sapphire public RPC to index the newly committed round
+        for attempt in 0..6 {
+            if let Ok(info) = self.get_job_status_info(job_id) {
+                if info.lease_epoch == expected_new && info.lease_holder != [0u8; 20] {
+                    return Ok(info.lease_epoch);
+                }
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
         }
-        Ok(info.lease_epoch)
+        Err("sapphire_lease_claim_unconfirmed")
     }
 
     fn renew_lease(
@@ -608,11 +629,17 @@ impl SapphireQueueDriver for LiveSapphireQueueDriver {
         let cd = encode_checkpoint_transcript(job_id, lease_epoch, state_hash, encrypted_transcript);
         let gas = compute_sapphire_xmr_gas_limit(encrypted_transcript.len());
         self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)?;
-        let info = self.get_job_status_info(job_id)?;
-        if info.latest_transcript_epoch < lease_epoch {
-            return Err("sapphire_wal_checkpoint_unconfirmed");
+        for attempt in 0..6 {
+            if let Ok(info) = self.get_job_status_info(job_id) {
+                if info.latest_transcript_epoch >= lease_epoch {
+                    return Ok(());
+                }
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
         }
-        Ok(())
+        Err("sapphire_wal_checkpoint_unconfirmed")
     }
 
     fn batch_finalize(&mut self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str> {
@@ -829,10 +856,18 @@ impl LiveSolanaExecutionDriver {
         }
         let usable_bridge = expected_bridge_atomic.saturating_sub(fee_reserve);
         let agent = http_agent(12);
-        // Pass `?with_extra_info=true` so `amount_negotiable` is returned (fixes MEDIUM-1!)
+        // Filter strictly by pair at BasicSwap SQLite level so BTC/PART/DCR/FIRO offers never
+        // push XMR -> bridge_coin offers off page 1!
         let o_resp = agent
-            .get(&format!("{}/json/offers?with_extra_info=true", self.basicswap_url))
-            .call()
+            .post(&format!("{}/json/offers", self.basicswap_url))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "coin_from": "xmr",
+                "coin_to": bridge_coin.to_ascii_lowercase(),
+                "active": "active",
+                "limit": 200,
+                "with_extra_info": true,
+            }))
             .map_err(|_| "basicswap_offers_err")?;
         let offers: Vec<Value> = o_resp.into_json().map_err(|_| "basicswap_offers_json_err")?;
 
@@ -854,10 +889,10 @@ impl LiveSolanaExecutionDriver {
             if o.get("auto_accept_type").and_then(|n| n.as_u64()) != Some(1) {
                 continue;
             }
-            // Filter out offers with out-of-range timelocks BEFORE splitting SOL (fixes CRITICAL-5 / M2!)
+            // Filter out offers with out-of-range timelocks BEFORE splitting SOL (`4h..=72h` matches real BasicSwap 0.19.7 makers!)
             if let Some(raw_lt) = o.get("lock_time_1").and_then(|n| n.as_u64()) {
                 let lt_secs = decode_bip68_lock_time_secs(raw_lt, bridge_coin);
-                if !(86_400..=72 * 3_600).contains(&lt_secs) {
+                if !(14_400..=72 * 3_600).contains(&lt_secs) {
                     continue;
                 }
             }
@@ -1312,53 +1347,129 @@ impl LiveBasicSwapDriver {
         }
     }
 
-    /// True readiness check (fixes CRITICAL-2): verifies BasicSwap HTTP responds without `"error"`,
-    /// Monero (`/XMR/synced`) AND BTC or LTC Electrum wallet are `"100"` synced, AND at least 1
-    /// live auto-accepting Monero offer exists!
-    pub fn probe_ready(&self) -> bool {
+    /// Zero-PII diagnostic snapshot of BasicSwap readiness (`xmr_synced`, `ltc_synced`, `btc_synced`,
+    /// live auto-accepting Monero offer count, and overall `ready` flag).
+    pub fn probe_ready_diag(&self) -> (bool, String) {
         let agent = http_agent(12);
         let Ok(w_resp) = agent
             .get(&format!("{}/json/wallets", self.basicswap_url))
             .call()
         else {
-            return false;
+            return (false, "wallets_unreachable".to_string());
         };
         let Ok(w_val) = w_resp.into_json::<Value>() else {
-            return false;
+            return (false, "wallets_bad_json".to_string());
         };
         if w_val.get("error").is_some() {
-            return false;
+            return (false, "wallets_api_error".to_string());
         }
-        let xmr_ok = w_val
-            .pointer("/XMR/synced")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s.starts_with("100"));
-        let ltc_ok = w_val
-            .pointer("/LTC/synced")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s.starts_with("100"));
-        let btc_ok = w_val
-            .pointer("/BTC/synced")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s.starts_with("100"));
-        if !xmr_ok || (!ltc_ok && !btc_ok) {
-            return false;
+        let parse_sync = |ptr: &str| -> (bool, String) {
+            let s = w_val
+                .pointer(ptr)
+                .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_f64().map(|f| format!("{f:.2}"))))
+                .unwrap_or_else(|| "none".to_string());
+            let ok = s.parse::<f64>().is_ok_and(|f| f >= 99.9);
+            (ok, s)
+        };
+        let (xmr_ok, mut xmr_s) = parse_sync("/XMR/synced");
+        if !xmr_ok && xmr_s == "none" {
+            if let Some(err) = w_val.pointer("/XMR/error").and_then(|v| v.as_str()) {
+                let short: String = err.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(48).collect();
+                xmr_s = format!("err({short})");
+            }
         }
+        let (ltc_ok, ltc_s) = parse_sync("/LTC/synced");
+        let (btc_ok, btc_s) = parse_sync("/BTC/synced");
         let Ok(o_resp) = agent
             .get(&format!("{}/json/offers", self.basicswap_url))
             .call()
         else {
-            return false;
+            return (false, format!("xmr={xmr_s} ltc={ltc_s} btc={btc_s} offers=unreachable"));
         };
         let Ok(offers) = o_resp.into_json::<Vec<Value>>() else {
-            return false;
+            return (false, format!("xmr={xmr_s} ltc={ltc_s} btc={btc_s} offers=bad_json"));
         };
-        offers.iter().any(|o| {
-            o.get("coin_from").and_then(|s| s.as_str()) == Some("Monero")
-                && o.get("auto_accept_type").and_then(|n| n.as_u64()) == Some(1)
-                && !o.get("is_expired").and_then(|b| b.as_bool()).unwrap_or(true)
-                && !o.get("is_revoked").and_then(|b| b.as_bool()).unwrap_or(true)
-        })
+        let auto_xmr = offers
+            .iter()
+            .filter(|o| {
+                o.get("coin_from").and_then(|s| s.as_str()) == Some("Monero")
+                    && o.get("auto_accept_type").and_then(|n| n.as_u64()) == Some(1)
+                    && !o.get("is_expired").and_then(|b| b.as_bool()).unwrap_or(true)
+                    && !o.get("is_revoked").and_then(|b| b.as_bool()).unwrap_or(true)
+            })
+            .count();
+        let ltc_diag = match agent
+            .post(&format!("{}/json/offers", self.basicswap_url))
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "coin_from": "xmr",
+                "coin_to": "ltc",
+                "active": "active",
+                "limit": 200,
+                "with_extra_info": true,
+            }))
+            .ok()
+            .and_then(|r| r.into_json::<Vec<Value>>().ok())
+        {
+            Some(lo) => {
+                let mut n_auto = 0usize;
+                let mut n_lt = 0usize;
+                let mut min_bid_seen = u128::MAX;
+                let mut min_rate_seen = u128::MAX;
+                for o in &lo {
+                    let is_auto = o.get("auto_accept_type").and_then(|n| n.as_u64()) == Some(1);
+                    if is_auto {
+                        n_auto += 1;
+                    }
+                    let lt_ok = o
+                        .get("lock_time_1")
+                        .and_then(|n| n.as_u64())
+                        .map(|raw| (14_400..=72 * 3_600).contains(&decode_bip68_lock_time_secs(raw, "LTC")))
+                        .unwrap_or(true);
+                    if is_auto && lt_ok {
+                        n_lt += 1;
+                        if let Some(mb) = o
+                            .get("min_bid_amount")
+                            .and_then(|s| s.as_str())
+                            .and_then(|s| parse_decimal_to_atomic(s, 12).ok())
+                        {
+                            min_bid_seen = min_bid_seen.min(mb);
+                        }
+                        if let Some(rt) = o
+                            .get("rate")
+                            .and_then(|s| s.as_str())
+                            .and_then(|s| parse_decimal_to_atomic(s, 8).ok())
+                        {
+                            min_rate_seen = min_rate_seen.min(rt);
+                        }
+                    }
+                }
+                let mb_s = if min_bid_seen == u128::MAX {
+                    "none".to_string()
+                } else {
+                    format!("{:.4}", (min_bid_seen as f64) / 1e12)
+                };
+                let rt_s = if min_rate_seen == u128::MAX {
+                    "none".to_string()
+                } else {
+                    format!("{:.2}", (min_rate_seen as f64) / 1e8)
+                };
+                format!(" ltc_xmr={}(auto={},lt={},min={},rate={})", lo.len(), n_auto, n_lt, mb_s, rt_s)
+            }
+            None => " ltc_xmr=err".to_string(),
+        };
+        let ready = xmr_ok && (ltc_ok || btc_ok) && auto_xmr > 0;
+        (
+            ready,
+            format!(
+                "xmr={xmr_s} ltc={ltc_s} btc={btc_s} auto_xmr_offers={auto_xmr}/{}{ltc_diag}",
+                offers.len()
+            ),
+        )
+    }
+
+    pub fn probe_ready(&self) -> bool {
+        self.probe_ready_diag().0
     }
 
     /// Reads confirmed per-address balance for `bridge_deposit_addr` strictly read-only from BasicSwap SQLite.
@@ -1434,12 +1545,16 @@ impl LiveBasicSwapDriver {
             .call()
             .map_err(|_| "basicswap_wallets_err")?;
         let wallets: Value = w_resp.into_json().map_err(|_| "basicswap_wallets_json_err")?;
-        let bal_str = wallets
-            .get(&rec.bridge_coin)
-            .and_then(|c| c.get("balance"))
-            .and_then(|b| b.as_str())
-            .unwrap_or("0");
-        let wallet_confirmed = parse_decimal_to_atomic(bal_str, 8)?;
+        let bal_val = wallets.get(&rec.bridge_coin).and_then(|c| c.get("balance"));
+        let bal_str = bal_val
+            .and_then(|b| {
+                b.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| b.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| format!("{f:.8}")))
+                    .or_else(|| b.as_u64().map(|u| u.to_string()))
+            })
+            .unwrap_or_else(|| "0".to_string());
+        let wallet_confirmed = parse_decimal_to_atomic(&bal_str, 8)?;
         if wallet_confirmed < actual_out {
             return Err("leg1_bridge_tx_awaiting_basicswap_conf");
         }
@@ -1818,9 +1933,18 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
             let max_allowed_rate =
                 spot_bridge_per_xmr.saturating_mul(10_000 + MAX_OFFER_SLIPPAGE_BPS) / 10_000;
             let agent = http_agent(15);
+            // Filter strictly by pair at BasicSwap SQLite level (`limit: 200`) so other coins
+            // never push XMR -> bridge_coin offers off page 1!
             let o_resp = agent
-                .get(&format!("{}/json/offers?with_extra_info=true", self.basicswap_url))
-                .call()
+                .post(&format!("{}/json/offers", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({
+                    "coin_from": "xmr",
+                    "coin_to": bridge_coin.to_ascii_lowercase(),
+                    "active": "active",
+                    "limit": 200,
+                    "with_extra_info": true,
+                }))
                 .map_err(|_| "basicswap_offers_err")?;
             let offers: Vec<Value> = o_resp
                 .into_json()
@@ -1847,7 +1971,7 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 }
                 if let Some(raw_lt) = o.get("lock_time_1").and_then(|n| n.as_u64()) {
                     let lt_secs = decode_bip68_lock_time_secs(raw_lt, bridge_coin);
-                    if !(86_400..=72 * 3_600).contains(&lt_secs) {
+                    if !(14_400..=72 * 3_600).contains(&lt_secs) {
                         return None;
                     }
                 }

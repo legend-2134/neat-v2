@@ -592,45 +592,78 @@ async fn fetch_pending_jobs_resilient(
     let auth_token = keys.queue_read_auth_token();
     let mut fetched_from_chain = false;
 
-    // 1. Primary: direct local TDX host node query via `rofl-appd` POST /rofl/v1/query (`evm.SimulateCall`)
+    // 1. Primary: paginated direct local TDX host node query via `rofl-appd` POST /rofl/v1/query (`evm.SimulateCall`)
+    const PAGE_SIZE: u64 = 50;
+    const MAX_PAGES: u64 = 16;
     if let Ok(q_addr) = parse_evm_address(&cfg.sapphire_job_queue) {
-        let cd = encode_get_pending_jobs_calldata(&auth_token, 0, 50);
-        match appd.query_sapphire_evm_call(q_addr, &cd, 10_000_000).await {
-            Ok(raw) => match decode_pending_jobs_return(&raw) {
-                Ok(list) => {
-                    for j in list {
-                        by_id.insert(j.job_id, j);
+        let mut offset = 0u64;
+        for _ in 0..MAX_PAGES {
+            let cd = encode_get_pending_jobs_calldata(&auth_token, offset, PAGE_SIZE);
+            match appd.query_sapphire_evm_call(q_addr, &cd, 10_000_000).await {
+                Ok(raw) => match decode_pending_jobs_return(&raw) {
+                    Ok(list) => {
+                        let count = list.len() as u64;
+                        for j in list {
+                            by_id.insert(j.job_id, j);
+                        }
+                        fetched_from_chain = true;
+                        if count < PAGE_SIZE {
+                            break;
+                        }
+                        offset += count;
                     }
-                    fetched_from_chain = true;
+                    Err(e) => {
+                        logger.log("0x00000000", 0, "sapphire_appd_decode", &e);
+                        break;
+                    }
+                },
+                Err(e) if e != "appd_query_mock_unavailable" => {
+                    logger.log("0x00000000", 0, "sapphire_appd_query", &e);
+                    break;
                 }
-                Err(e) => logger.log("0x00000000", 0, "sapphire_appd_decode", &e),
-            },
-            Err(e) if e != "appd_query_mock_unavailable" => {
-                logger.log("0x00000000", 0, "sapphire_appd_query", &e);
+                Err(_) => break,
             }
-            Err(_) => {}
         }
     }
 
-    // 2. Fallback: resilient TLS-encrypted Sapphire JSON-RPC endpoints (`eth_call` is off-chain/ephemeral)
+    // 2. Fallback: paginated resilient TLS-encrypted Sapphire JSON-RPC endpoints (`eth_call` is off-chain/ephemeral)
     if !fetched_from_chain {
         let rpcs = sapphire_rpc_candidates(&cfg.sapphire_rpc_url);
         let qaddr = cfg.sapphire_job_queue.clone();
-        for rpc in rpcs {
-            let q = qaddr.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                poll_sapphire_pending_jobs(&rpc, &q, &auth_token, 0, 50)
-            })
-            .await;
-            match res {
-                Ok(Ok(list)) => {
-                    for j in list {
-                        by_id.insert(j.job_id, j);
+        'rpc_loop: for rpc in rpcs {
+            let mut offset = 0u64;
+            let mut any_ok = false;
+            for _ in 0..MAX_PAGES {
+                let q = qaddr.clone();
+                let rpc_c = rpc.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    poll_sapphire_pending_jobs(&rpc_c, &q, &auth_token, offset, PAGE_SIZE)
+                })
+                .await;
+                match res {
+                    Ok(Ok(list)) => {
+                        any_ok = true;
+                        let count = list.len() as u64;
+                        for j in list {
+                            by_id.insert(j.job_id, j);
+                        }
+                        if count < PAGE_SIZE {
+                            break 'rpc_loop;
+                        }
+                        offset += count;
                     }
-                    break;
+                    Ok(Err(e)) => {
+                        logger.log("0x00000000", 0, "sapphire_poll", &e);
+                        if any_ok {
+                            break 'rpc_loop;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        logger.log("0x00000000", 0, "sapphire_poll", "join_error");
+                        break;
+                    }
                 }
-                Ok(Err(e)) => logger.log("0x00000000", 0, "sapphire_poll", &e),
-                Err(_) => logger.log("0x00000000", 0, "sapphire_poll", "join_error"),
             }
         }
     }

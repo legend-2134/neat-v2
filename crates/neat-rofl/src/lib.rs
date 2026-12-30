@@ -868,6 +868,7 @@ mod tests {
                 exit_intent_sig: [0x33; 65],
             });
         }
+        p.split_seed_hex = Some(format!("0x{}", "5a".repeat(32)));
         p.split_legs_b64 = Some(encode_split_legs_b64(&extra).unwrap());
 
         // 1. Validate 8-wallet sealed payload fits strictly within NeatJobQueue.MAX_PAYLOAD_BYTES (4096)
@@ -881,6 +882,27 @@ mod tests {
         validate_enclave_job_policy(&opened, EnclavePolicy::default()).unwrap();
         let resolved = opened.resolve_exit_legs().unwrap();
         assert_eq!(resolved.len(), 8);
+
+        // 1b. Verify auth_nonce & intent_salt depend on secret split_seed (never derivable from job_id alone)
+        let seed_a = [0x5au8; 32];
+        let seed_b = [0xa5u8; 32];
+        let n_a = crate::crypto::derive_split_leg_auth_nonce(&seed_a, &p.job_id, 1).unwrap();
+        let n_b = crate::crypto::derive_split_leg_auth_nonce(&seed_b, &p.job_id, 1).unwrap();
+        let s_a = crate::crypto::derive_split_leg_intent_salt(&seed_a, &p.job_id, 1).unwrap();
+        let s_b = crate::crypto::derive_split_leg_intent_salt(&seed_b, &p.job_id, 1).unwrap();
+        assert_eq!(resolved[1].auth_nonce, n_a);
+        assert_eq!(resolved[1].intent_salt, s_a);
+        assert_ne!(n_a, n_b, "auth_nonce must change when split_seed changes");
+        assert_ne!(s_a, s_b, "intent_salt must change when split_seed changes");
+        assert_ne!(n_a, s_a, "auth_nonce and intent_salt must be domain-separated");
+        let legacy_nonce = neat_coprover::merkle::keccak256(
+            format!("neat-v2-auth:{}:1", p.job_id.to_lowercase()).as_bytes(),
+        );
+        let legacy_salt = neat_coprover::merkle::keccak256(
+            format!("neat-v2-salt:{}:1", p.job_id.to_lowercase()).as_bytes(),
+        );
+        assert_ne!(n_a, legacy_nonce);
+        assert_ne!(s_a, legacy_salt);
 
         // 2. Reject duplicate exit_eoa across legs (Lean Theorem 17)
         let mut dup_extra = extra.clone();
@@ -996,6 +1018,7 @@ mod tests {
                 exit_intent_sig: [0x33; 65],
             },
         ];
+        payload.split_seed_hex = Some(format!("0x{}", "6b".repeat(32)));
         payload.split_legs_b64 = Some(encode_split_legs_b64(&extra).unwrap());
 
         let all_legs = payload.resolve_exit_legs().unwrap();

@@ -31,7 +31,7 @@ export const DEFAULT_SAPPHIRE_RPC_URL = "https://sapphire.oasis.io";
 /** Verified live Oasis Sapphire Mainnet silent zero-leak `NeatJobQueue` (`v2.5.1`, 0 events, auth-gated reads). */
 export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3";
 /** Verified live Oasis Sapphire Mainnet silent Post-Quantum `NeatXmrJobQueue` (`v3.4`, ML-KEM-768 + X25519). */
-export const DEFAULT_SAPPHIRE_XMR_JOB_QUEUE = "0x0844Be0C6B3535AeE1Dd11ff2380058D53Cdc4C4";
+export const DEFAULT_SAPPHIRE_XMR_JOB_QUEUE = "0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500";
 export const DEFAULT_XMR_ROFL_APP_ID = "rofl1qpug7t5fvvac635nmwdwr95x9jhmam5spgt5wnsy";
 export const DEFAULT_XMR_ROFL_RELAY_URL = "https://p8080.m372.opf-mainnet-rofl-55.rofl.app";
 export const DEFAULT_LEG1_APP_FEE_BPS = 30;

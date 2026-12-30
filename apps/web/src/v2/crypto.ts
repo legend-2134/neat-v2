@@ -230,14 +230,59 @@ export interface CompactSplitLegInput {
   exitIntentSigHex: string; // 65-byte sig hex
 }
 
-/** Deterministic EIP-3009 nonce for extra split leg `legIndex >= 1` (matches Rust `derive_split_leg_auth_nonce`). */
-export function deriveSplitLegAuthNonce(jobIdHex: string, legIndex: number): string {
-  return keccak256(toUtf8Bytes(`neat-v2-auth:${jobIdHex.toLowerCase()}:${legIndex}`));
+/**
+ * Secret-keyed EIP-3009 authorization nonce for split leg `legIndex` derived via HKDF-SHA256
+ * from `splitSeedHex` (matches Rust `derive_split_leg_auth_nonce` bit-for-bit).
+ * Knowing `jobIdHex` alone cannot recompute any on-chain nonce.
+ */
+export function deriveSplitLegAuthNonce(
+  splitSeedHex: string,
+  jobIdHex: string,
+  legIndex: number,
+): string {
+  if (!Number.isInteger(legIndex) || legIndex < 0) {
+    throw new Error("legIndex must be a non-negative integer");
+  }
+  const seedBytes = getBytes(splitSeedHex);
+  if (seedBytes.length !== 32 || seedBytes.every((b) => b === 0)) {
+    throw new Error("splitSeedHex must be a non-zero 32-byte secret");
+  }
+  const info = `auth-nonce-v26:${jobIdHex.toLowerCase()}:${legIndex}`;
+  const derived = hkdf(
+    sha256,
+    seedBytes,
+    toUtf8Bytes("neat-v2-compact-split-v1"),
+    toUtf8Bytes(info),
+    32,
+  );
+  return hexlify(derived);
 }
 
-/** Deterministic EIP-712 salt for extra split leg `legIndex >= 1` (matches Rust `derive_split_leg_intent_salt`). */
-export function deriveSplitLegIntentSalt(jobIdHex: string, legIndex: number): string {
-  return keccak256(toUtf8Bytes(`neat-v2-salt:${jobIdHex.toLowerCase()}:${legIndex}`));
+/**
+ * Secret-keyed EIP-712 `ExitIntent` salt for split leg `legIndex` derived via HKDF-SHA256
+ * from `splitSeedHex` (matches Rust `derive_split_leg_intent_salt` bit-for-bit).
+ */
+export function deriveSplitLegIntentSalt(
+  splitSeedHex: string,
+  jobIdHex: string,
+  legIndex: number,
+): string {
+  if (!Number.isInteger(legIndex) || legIndex < 0) {
+    throw new Error("legIndex must be a non-negative integer");
+  }
+  const seedBytes = getBytes(splitSeedHex);
+  if (seedBytes.length !== 32 || seedBytes.every((b) => b === 0)) {
+    throw new Error("splitSeedHex must be a non-zero 32-byte secret");
+  }
+  const info = `intent-salt-v26:${jobIdHex.toLowerCase()}:${legIndex}`;
+  const derived = hkdf(
+    sha256,
+    seedBytes,
+    toUtf8Bytes("neat-v2-compact-split-v1"),
+    toUtf8Bytes(info),
+    32,
+  );
+  return hexlify(derived);
 }
 
 function writeBigUint64BE(buf: Uint8Array, offset: number, val: bigint): void {

@@ -5,7 +5,7 @@ DATADIR="${DATADIRS:-/coindata}"
 STATE_DIR="${STATE_DIR:-/data}"
 APPD_SOCK="${ROFL_APPD_SOCKET:-/run/rofl-appd.sock}"
 BINDIR="/opt/bs-bin"
-INIT_MARKER="$DATADIR/.neat_init_complete_v35"
+INIT_MARKER="$DATADIR/.neat_init_complete_v354"
 
 mkdir -p "$DATADIR" "$STATE_DIR"
 chown -R swap_user:swap_user "$DATADIR"
@@ -117,9 +117,32 @@ cfg["max_delay_event"] = 120
 cc = cfg.setdefault("chainclients", {})
 if "monero" in cc:
     cc["monero"]["manage_daemon"] = False
-    # BasicSwap 0.19.7 rpc_xmr.py parses scheme from rpchost (rpcssl does not exist!)
-    cc["monero"]["rpchost"] = "https://node.sethforprivacy.com"
-    cc["monero"]["rpcport"] = 443
+    # Probe live HTTPS Monero remote nodes (BasicSwap 0.19.7 rpc_xmr.py parses scheme from rpchost!)
+    import urllib.request
+    xmr_candidates = [
+        ("https://xmr-node.cakewallet.com", 18081),
+        ("https://monero.stackwallet.com", 18081),
+        ("https://node2.monerodevs.org", 18089),
+        ("https://node.monerodevs.org", 18089),
+        ("https://node.sethforprivacy.com", 443),
+    ]
+    chosen_host, chosen_port = xmr_candidates[0]
+    for cand_host, cand_port in xmr_candidates:
+        try:
+            req = urllib.request.Request(
+                f"{cand_host}:{cand_port}/get_height",
+                headers={"User-Agent": "neat-xmr-rofl/3.5"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", "ignore"))
+                    if data.get("status") == "OK" and int(data.get("height", 0)) > 3500000:
+                        chosen_host, chosen_port = cand_host, cand_port
+                        break
+        except Exception:
+            continue
+    cc["monero"]["rpchost"] = chosen_host
+    cc["monero"]["rpcport"] = chosen_port
     cc["monero"].pop("rpcssl", None)
     cc["monero"]["trusted_daemon"] = False
 if "ethereum" in cc:

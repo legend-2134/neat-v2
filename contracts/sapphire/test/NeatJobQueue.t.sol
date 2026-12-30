@@ -85,8 +85,14 @@ contract NeatJobQueueTest {
         bytes memory ct1 = hex"deadbeef01020304";
         bytes memory ct2 = hex"cafebabe05060708";
 
+        // Permissionless submitJob MUST revert (blocks queue flooding & jobId squatting — M-1)
+        vm.expectRevert(SapphireSubcall.RoflUnauthorizedOrigin.selector);
+        queue.submitJob(j1, 0, ct1);
+
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         queue.submitJob(j1, 1_800_000_000, ct1);
         queue.submitJob(j2, 1_800_003_600, ct2);
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, false);
 
         require(queue.pendingCount(AUTH_TOKEN) == 2, "expected 2 pending");
         (uint8 st1, uint64 nb1) = queue.getJobStatus(j1);
@@ -103,6 +109,7 @@ contract NeatJobQueueTest {
     }
 
     function testRejectDuplicateJobId() public {
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32 j1 = keccak256("dup-job");
         queue.submitJob(j1, 0, hex"abcd");
         vm.expectRevert(abi.encodeWithSelector(NeatJobQueue.DuplicateJob.selector, j1));
@@ -110,6 +117,7 @@ contract NeatJobQueueTest {
     }
 
     function testRejectEmptyAndOversizedPayload() public {
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32 j0 = keccak256("empty");
         vm.expectRevert(NeatJobQueue.EmptyPayload.selector);
         queue.submitJob(j0, 0, "");
@@ -128,6 +136,7 @@ contract NeatJobQueueTest {
     }
 
     function testUnauthorizedOriginRevertsClaimAndBatch() public {
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32 j1 = keccak256("auth-test");
         queue.submitJob(j1, 0, hex"1234");
 
@@ -152,6 +161,7 @@ contract NeatJobQueueTest {
     }
 
     function testAuthorizedRoflEnclaveCompletesAbortsAndBatches() public {
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32 jClean = keccak256("clean");
         bytes32 jFlagged = keccak256("flagged");
         bytes32 jBatch1 = keccak256("batch-1");
@@ -160,8 +170,6 @@ contract NeatJobQueueTest {
         queue.submitJob(jFlagged, 0, hex"2222");
         queue.submitJob(jBatch1, 0, hex"3333");
         queue.submitJob(jBatch2, 0, hex"4444");
-
-        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
 
         // Invalid status (1 = PENDING) rejected even for authorized ROFL
         vm.expectRevert(
@@ -203,6 +211,7 @@ contract NeatJobQueueTest {
 
     /// @notice Measures gas cost of batch-finalizing 8 realistic 4,568-byte confidential payloads.
     function testBatchClaimAndCompleteGas8x4568BytePayloads() public {
+        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         bytes32[] memory ids = new bytes32[](8);
         uint8[] memory sts = new uint8[](8);
         bytes memory ct = new bytes(4568);
@@ -215,8 +224,6 @@ contract NeatJobQueueTest {
             queue.submitJob(ids[i], 0, ct);
         }
         require(queue.pendingCount(AUTH_TOKEN) == 8, "expected 8 pending");
-
-        MockRoflSubcallPrecompile(PRECOMPILE).configure(APP_ID, true);
         uint256 gasBefore = gasleft();
         queue.batchClaimAndComplete(ids, sts);
         uint256 gasUsed = gasBefore - gasleft();

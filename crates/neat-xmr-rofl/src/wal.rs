@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Minimum required Chain A lock timelock (`24 hours`) so user self-custodial refund always wins.
-pub const MIN_LOCK_A_TIMELOCK_SECS: u64 = 86_400;
+/// Minimum required Chain A lock timelock (`4 hours` = `14,400s`, matching BasicSwap 0.19.7 mainnet
+/// `lock_time_1` defaults `4.12h / 12.09h / 24.04h`) so user self-custodial refund always wins.
+pub const MIN_LOCK_A_TIMELOCK_SECS: u64 = 4 * 3_600;
 /// Maximum permitted Chain A lock timelock (`72 hours`) blocking malicious multi-year maker locks (Neon M3).
 pub const MAX_LOCK_A_TIMELOCK_SECS: u64 = 72 * 3_600;
 /// Minimum concurrent Mode B anonymity-set gate (`k >= 8`, Claude C4 / Gemini CRITICAL-3).

@@ -124,25 +124,26 @@ contract NeatXmrJobQueueTest {
             require(holder == WORKER_A && le == 1 && exp == 1_800_000_600, "getJobStatus fields mismatch");
         }
 
-        // Worker B CANNOT hijack active lease or renew Worker A's lease
+        // Active lease CANNOT be hijacked via claimLease (even by same or rotated ephemeral sender)
         vm.prank(WORKER_B);
         vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.LeaseActive.selector, uint64(1_800_000_600)));
         queue.claimLease(j1, ep1, 600);
 
+        // Stale epoch renewLease rejected
         vm.prank(WORKER_B);
-        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.NotLeaseHolder.selector, WORKER_A, WORKER_B));
-        queue.renewLease(j1, ep1, 600);
+        vm.expectRevert(abi.encodeWithSelector(NeatXmrJobQueue.StaleLeaseEpoch.selector, uint64(1), uint64(2)));
+        queue.renewLease(j1, 2, 600);
 
-        // Worker A renews active lease via dedicated renewLease -> keeps epoch 1 and extends expiry
+        // Authorized ROFL enclave with rotated ephemeral msg.sender renews active lease via renewLease -> keeps epoch 1
         vm.warp(1_800_000_300);
-        vm.prank(WORKER_A);
+        vm.prank(WORKER_B);
         queue.renewLease(j1, ep1, 600);
         {
             (, , uint64 leAfter, uint64 expAfter, , , ) = queue.getJobStatus(j1);
             require(leAfter == 1 && expAfter == 1_800_000_900, "renewLease must keep epoch 1 and extend");
         }
 
-        // Worker A checkpoints epoch 1 WAL transcript
+        // Authorized ROFL enclave checkpoints epoch 1 WAL transcript with rotated ephemeral msg.sender
         vm.prank(WORKER_A);
         queue.checkpointTranscript(j1, ep1, keccak256("lock-tx-a-1"), hex"aabbccddeeff00112233445566778899");
 

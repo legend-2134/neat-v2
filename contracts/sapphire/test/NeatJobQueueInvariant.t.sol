@@ -58,6 +58,13 @@ contract NeatJobQueueHandler {
         bytes memory payload = new bytes(len);
         payload[0] = bytes1(uint8(seed));
 
+        // Unauthorized submitJob MUST revert (blocks permissionless queue flooding — M-1)
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, false);
+        try queue.submitJob(jobId, notBefore, payload) {
+            unauthorizedTransitionObserved = true;
+        } catch {}
+
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, true);
         queue.submitJob(jobId, notBefore, payload);
         submittedIds.push(jobId);
         ghostStatus[jobId] = 1;
@@ -67,10 +74,12 @@ contract NeatJobQueueHandler {
         try queue.submitJob(jobId, notBefore, payload) {
             duplicateOrBoundsBypassObserved = true;
         } catch {}
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, false);
     }
 
     function actSubmitInvalidBounds(uint256 seed) external {
         seq++;
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, true);
         bytes32 jEmpty = keccak256(abi.encode("empty", seed, seq));
         try queue.submitJob(jEmpty, 0, "") {
             duplicateOrBoundsBypassObserved = true;
@@ -81,6 +90,7 @@ contract NeatJobQueueHandler {
         try queue.submitJob(jBig, 0, oversized) {
             duplicateOrBoundsBypassObserved = true;
         } catch {}
+        InvMockRoflPrecompile(PRECOMPILE).configure(appId, false);
     }
 
     function actAuthorizedComplete(uint256 rawIdx, bool abortToOrigin) external {

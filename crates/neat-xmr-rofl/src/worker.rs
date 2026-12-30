@@ -703,8 +703,17 @@ pub fn advance_xmr_job_step<
             }
             // Persist `LeaseClaimed` immediately after claimLease so ANY transient NEAR/BasicSwap/RPC
             // error never hits the claimLease self-lockout + infinite ROSE drain loop (CRITICAL-3 / C1)!
-            let lease_epoch =
-                sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?;
+            // If a prior claimLease landed on Sapphire before cursor save (RPC lag / restart), recover
+            // the active lease via renew_lease instead of waiting 30m for lease expiry.
+            let lease_epoch = if expected_initial_epoch > 0
+                && sapphire
+                    .renew_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)
+                    .is_ok()
+            {
+                expected_initial_epoch
+            } else {
+                sapphire.claim_lease(&job_id, expected_initial_epoch, ctx.lease_duration_secs)?
+            };
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::LeaseClaimed {
                     lease_epoch,

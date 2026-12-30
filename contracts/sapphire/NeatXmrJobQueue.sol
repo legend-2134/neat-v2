@@ -170,11 +170,7 @@ contract NeatXmrJobQueue {
         }
 
         if (block.timestamp < rec.leaseExpiresAt) {
-            if (msg.sender != rec.leaseHolder) {
-                revert LeaseActive(rec.leaseExpiresAt);
-            }
-            rec.leaseExpiresAt = uint64(block.timestamp) + leaseDurationSecs;
-            return rec.leaseEpoch;
+            revert LeaseActive(rec.leaseExpiresAt);
         }
 
         unchecked {
@@ -186,6 +182,8 @@ contract NeatXmrJobQueue {
     }
 
     /// @notice Dedicated lease renewal without ever bumping `leaseEpoch` (reverts `LeaseExpired` if expired — fixes H1/C-6).
+    /// @dev Oasis ROFL `rofl-appd` rotates an ephemeral `msg.sender` on every encrypted `/rofl/v1/tx/sign-submit` call,
+    ///      so authorization is cryptographically enforced via `roflEnsureAuthorizedOrigin(ROFL_APP_ID)` + monotonic `leaseEpoch`.
     function renewLease(bytes32 jobId, uint64 activeEpoch, uint64 leaseDurationSecs) external {
         SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
         if (leaseDurationSecs < MIN_LEASE_SECS || leaseDurationSecs > MAX_LEASE_SECS) {
@@ -196,12 +194,10 @@ contract NeatXmrJobQueue {
         if (activeEpoch == 0 || activeEpoch != rec.leaseEpoch) {
             revert StaleLeaseEpoch(rec.leaseEpoch, activeEpoch);
         }
-        if (msg.sender != rec.leaseHolder) {
-            revert NotLeaseHolder(rec.leaseHolder, msg.sender);
-        }
         if (block.timestamp >= rec.leaseExpiresAt) {
             revert LeaseExpired(rec.leaseExpiresAt);
         }
+        rec.leaseHolder = msg.sender;
         rec.leaseExpiresAt = uint64(block.timestamp) + leaseDurationSecs;
     }
 
@@ -217,9 +213,6 @@ contract NeatXmrJobQueue {
         if (rec.status != STATUS_PENDING) revert JobNotPending(jobId, rec.status);
         if (leaseEpoch == 0 || leaseEpoch != rec.leaseEpoch) {
             revert StaleLeaseEpoch(rec.leaseEpoch, leaseEpoch);
-        }
-        if (msg.sender != rec.leaseHolder) {
-            revert NotLeaseHolder(rec.leaseHolder, msg.sender);
         }
         if (block.timestamp >= rec.leaseExpiresAt) {
             revert LeaseExpired(rec.leaseExpiresAt);

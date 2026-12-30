@@ -253,7 +253,7 @@ mod tests {
             basicswap_bid_id: "bid-001".to_string(),
             lock_a_txid_hex: "aa".repeat(32),
             lock_a_vout: 0,
-            lock_a_timelock_secs: 43_200,
+            lock_a_timelock_secs: 3_600,
             lock_a_script_hex: "51".repeat(20),
             cosigned_lock_a_refund_tx_hex: "02".repeat(80),
             taker_refund_privkey_hex: "11".repeat(32),

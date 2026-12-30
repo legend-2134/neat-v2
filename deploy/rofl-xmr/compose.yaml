@@ -4,7 +4,7 @@
 
 services:
   neat-xmr-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:029fd094af88d8d51dbd60e6f2edb26dda720b760808195e56324fa3e6f5e835"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:e3b868bcfc600543508bc454eec0ded1c34759e9d22d2226bc4159179a823507"
     platform: linux/amd64
     user: "0:0"
     restart: always
@@ -25,10 +25,10 @@ services:
       - POW_DIFFICULTY_BITS=20
       - BASICSWAP_URL=http://127.0.0.1:12700
       - BASICSWAP_DB_PATH=/coindata/db.sqlite
-      - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
-      - SAPPHIRE_XMR_JOB_QUEUE=0x0844Be0C6B3535AeE1Dd11ff2380058D53Cdc4C4
+      - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://sapphire.oasis.dev
+      - SAPPHIRE_XMR_JOB_QUEUE=0x75d4b4B35f306fa7C995C58Ba3e2dA9C76E8B500
       - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
-      - MONERO_RPC_URLS=https://node.sethforprivacy.com:443,https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node.monerodevs.org:18089
+      - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node2.monerodevs.org:18089,https://node.monerodevs.org:18089,https://node.sethforprivacy.com:443
       - STATE_DIR=/data
       - DATADIRS=/coindata
       - POLL_INTERVAL_SECS=15

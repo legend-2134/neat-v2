@@ -88,7 +88,7 @@ struct Cli {
     #[arg(
         long,
         env = "MONERO_RPC_URLS",
-        default_value = "https://node.sethforprivacy.com:443,https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node.monerodevs.org:18089"
+        default_value = "https://xmr-node.cakewallet.com:18081,https://monero.stackwallet.com:18081,https://node2.monerodevs.org:18089,https://node.monerodevs.org:18089,https://node.sethforprivacy.com:443"
     )]
     monero_rpc_urls: String,
 
@@ -105,6 +105,21 @@ struct Cli {
     /// Local dev mock mode ONLY (hard-rejected if `/run/rofl-appd.sock` exists).
     #[arg(long)]
     local_dev_mock: bool,
+}
+
+fn cursor_diag_tag(cur: &JobStepCursor) -> &'static str {
+    match cur {
+        JobStepCursor::AwaitingDeposit => "await",
+        JobStepCursor::LeaseClaimed { .. } => "lease",
+        JobStepCursor::SplitBroadcast { .. } => "split",
+        JobStepCursor::WalCheckpointed { .. } => "wal",
+        JobStepCursor::LockABroadcast { .. } => "lock_a",
+        JobStepCursor::ModeBChurning { .. }
+        | JobStepCursor::ModeBExitWalCheckpointed { .. }
+        | JobStepCursor::ModeBExitSwapped { .. }
+        | JobStepCursor::ModeBResidualHandled { .. } => "mode_b",
+        JobStepCursor::PendingFinalize { .. } => "finalize",
+    }
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -306,6 +321,8 @@ async fn main() -> ExitCode {
 
     let job_cursors = Arc::new(Mutex::new(initial_cursors));
     let basicswap_ready = Arc::new(AtomicBool::new(false));
+    let basicswap_diag = Arc::new(Mutex::new("starting".to_string()));
+    let last_worker_code = Arc::new(Mutex::new("idle".to_string()));
 
     // Dedicated OS supervisor thread so blocking RPC/SQLite/confirmation waits NEVER stall Tokio (fixes H-6/M4!)
     {
@@ -316,6 +333,8 @@ async fn main() -> ExitCode {
         let ledger_for_bg = bridge_ledger.clone();
         let sapphire_for_bg = sapphire_driver.clone();
         let bs_ready_for_bg = Arc::clone(&basicswap_ready);
+        let bs_diag_for_bg = Arc::clone(&basicswap_diag);
+        let worker_code_for_bg = Arc::clone(&last_worker_code);
         let bs_url_for_bg = cli.basicswap_url.clone();
         let bs_db_for_bg = cli.basicswap_db_path.clone();
         let poll_secs = cli.poll_interval_secs.max(5);
@@ -326,9 +345,9 @@ async fn main() -> ExitCode {
             let mut gateways = MultiGatewayBroadcastRotator::new(monero_rpcs.clone())
                 .unwrap_or_else(|_| {
                     MultiGatewayBroadcastRotator::new(vec![
-                        "https://node.sethforprivacy.com:443".to_string(),
                         "https://xmr-node.cakewallet.com:18081".to_string(),
                         "https://monero.stackwallet.com:18081".to_string(),
+                        "https://node2.monerodevs.org:18089".to_string(),
                         "https://node.monerodevs.org:18089".to_string(),
                     ])
                     .expect("static gateway list")
@@ -345,8 +364,11 @@ async fn main() -> ExitCode {
                     ledger_for_bg.clone(),
                     0,
                 );
-                let ready = probe_bs.probe_ready();
+                let (ready, diag_s) = probe_bs.probe_ready_diag();
                 bs_ready_for_bg.store(ready, Ordering::Relaxed);
+                if let Ok(mut d) = bs_diag_for_bg.lock() {
+                    *d = diag_s;
+                }
 
                 if let Some(ref sapphire_arc) = sapphire_for_bg {
                     if !config_synced
@@ -405,6 +427,8 @@ async fn main() -> ExitCode {
 
                             let min_refund_lamports = SOLANA_RENT_EXEMPT_MIN_LAMPORTS
                                 .saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+
+                            let mut tick_codes: Vec<String> = Vec::new();
 
                             for hdr in headers {
                                 let mut cur = cursors_for_bg
@@ -487,7 +511,14 @@ async fn main() -> ExitCode {
                                             payload_cache.insert(hdr.job_id, p.clone());
                                             p
                                         }
-                                        _ => continue,
+                                        Ok(_) => {
+                                            tick_codes.push(format!("{}:payload_empty", cursor_diag_tag(&cur)));
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            tick_codes.push(format!("{}:payload_err:{e}", cursor_diag_tag(&cur)));
+                                            continue;
+                                        }
                                     }
                                 };
 
@@ -535,6 +566,7 @@ async fn main() -> ExitCode {
                                     expected_min_lock_confs: 2,
                                 };
 
+                                let cur_tag = cursor_diag_tag(&cur);
                                 // Persist immediately after EVERY single Progressed OR ReadyToFinalize (fixes C1/C-3/H4!)
                                 match advance_xmr_job_step(
                                     &exec_ctx,
@@ -550,6 +582,8 @@ async fn main() -> ExitCode {
                                     &mut finalizer,
                                 ) {
                                     Ok(JobStepOutcome::Progressed { next_cursor }) => {
+                                        let next_tag = cursor_diag_tag(&next_cursor);
+                                        tick_codes.push(format!("{cur_tag}->{next_tag}"));
                                         if let Ok(mut m) = cursors_for_bg.lock() {
                                             m.insert(hdr.job_id, next_cursor);
                                             if let Err(e) = store_for_bg.save(&m) {
@@ -563,6 +597,7 @@ async fn main() -> ExitCode {
                                         final_status,
                                         ..
                                     }) => {
+                                        tick_codes.push(format!("{cur_tag}->finalize({final_status})"));
                                         if !matches!(cur, JobStepCursor::PendingFinalize { .. }) {
                                             let pf = JobStepCursor::PendingFinalize {
                                                 lease_epoch,
@@ -579,11 +614,27 @@ async fn main() -> ExitCode {
                                             }
                                         }
                                     }
-                                    Ok(_) | Err(_) => {}
+                                    Ok(_) => {
+                                        tick_codes.push(format!("{cur_tag}:wait"));
+                                    }
+                                    Err(e) => {
+                                        tick_codes.push(format!("{cur_tag}:err:{e}"));
+                                    }
                                 }
+                            }
+                            if let Ok(mut c) = worker_code_for_bg.lock() {
+                                *c = if tick_codes.is_empty() {
+                                    "headers=0".to_string()
+                                } else {
+                                    let joined = tick_codes.join(",");
+                                    joined.chars().take(160).collect()
+                                };
                             }
                         }
                         Err(e) => {
+                            if let Ok(mut c) = worker_code_for_bg.lock() {
+                                *c = format!("headers_err:{e}");
+                            }
                             eprintln!("neat-xmr-rofl: fetch_all_pending_headers error ({e})");
                         }
                     }
@@ -607,6 +658,8 @@ async fn main() -> ExitCode {
         sapphire: sapphire_driver,
         status_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
         basicswap_ready,
+        basicswap_diag,
+        last_worker_code,
         require_basicswap_ready: !cli.local_dev_mock,
         mode_b_enabled: false,
         quantum_shield_enabled: false,

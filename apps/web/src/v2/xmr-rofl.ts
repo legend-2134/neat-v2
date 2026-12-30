@@ -9,7 +9,7 @@
 
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha256";
-import { keccak256, toUtf8Bytes } from "ethers";
+import { concat, keccak256, toUtf8Bytes } from "ethers";
 import {
   generateHybridPqKeypair,
   openHybridPqBytes,
@@ -607,6 +607,7 @@ export async function fetchAndOpenXmrWalRecovery(params: {
     throw new Error("Truncated or oversized Sapphire recovery transcript payload");
   }
   const ctHex = rawHex.slice(bytesOff + 64, bytesOff + 64 + bytesLen * 2);
+  const ctBytes = hexToBytes(ctHex);
   const plain = openHybridPqBytes(
     {
       x25519SecretKey: hexToBytes(params.recovery.userRecoveryX25519SecretHex),
@@ -617,11 +618,14 @@ export async function fetchAndOpenXmrWalRecovery(params: {
       mlKem768PublicKey: hexToBytes(params.recovery.userRecoveryMlKem768PublicHex),
     },
     hexToBytes(params.recovery.jobId),
-    hexToBytes(ctHex),
+    ctBytes,
     "wal",
   );
-  // Verify on-chain Sapphire `stateHash == keccak256(plain)` (fixes MEDIUM-5!)
-  if (keccak256(plain).toLowerCase() !== onChainStateHash) {
+  // Verify on-chain Sapphire bound hash:
+  // `NeatXmrJobQueue.checkpointTranscript` stores `keccak256(abi.encodePacked(stateHash, keccak256(encryptedTranscript)))`
+  // where `stateHash = keccak256(plain)` (fixes MEDIUM-5 + verified on live Sapphire mainnet!).
+  const expectedBoundHash = keccak256(concat([keccak256(plain), keccak256(ctBytes)])).toLowerCase();
+  if (expectedBoundHash !== onChainStateHash) {
     throw new Error("SECURITY ALERT: Decrypted Sapphire WAL transcript hash mismatch!");
   }
   const transcript = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;

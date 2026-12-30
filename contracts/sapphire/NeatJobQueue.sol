@@ -74,8 +74,10 @@ contract NeatJobQueue {
         return _readAuthHash != bytes32(0);
     }
 
-    /// @notice Permissionlessly enqueue an X25519-sealed job ciphertext (emits ZERO events, stores ZERO `notBefore`).
+    /// @notice Enqueue an X25519-sealed job ciphertext strictly from an attested ROFL enclave
+    ///         (emits ZERO events, stores ZERO `notBefore`, eliminates permissionless queue flooding & jobId squatting!).
     function submitJob(bytes32 jobId, uint64, bytes calldata encryptedPayload) external {
+        SapphireSubcall.roflEnsureAuthorizedOrigin(ROFL_APP_ID);
         if (jobId == bytes32(0)) revert InvalidJobId();
         if (_jobs[jobId].status != STATUS_NONE) revert DuplicateJob(jobId);
         uint256 len = encryptedPayload.length;

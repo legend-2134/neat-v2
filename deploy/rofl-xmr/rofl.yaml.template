@@ -41,8 +41,8 @@ deployments:
           min_tcb_evaluation_data_number: 22
           tdx: {}
       enclaves:
-        - id: kY9wAylvjmY+5GLtN+UrG42NIz2zrRr6rXo7sqyCZmYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
-        - id: Z3+9GmeFjtDbwvMQx7Xoz3SH4Vit5Y4nRrzuyxsFG44AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: 7Gy5c5b7mRTOG9hqUmjj0oedjoSVP/ZkRDv5wvkciVoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+        - id: QpJemWPfx7m4dRXHUWFDYwvRgiFnGPLqPgXBHlEFhxAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
         - any: {}
       fees: endorsing_node
