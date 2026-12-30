@@ -116,6 +116,8 @@ pub enum JobStepCursor {
         lock_a_txid_hex: String,
         expected_lock_script: String,
         expected_min_lock_amount: u128,
+        #[serde(default)]
+        post_lock_b_wal_checkpointed: bool,
     },
     ModeBChurning {
         lease_epoch: u64,
@@ -227,6 +229,7 @@ impl JobStepCursor {
                 lock_a_txid_hex,
                 expected_lock_script,
                 expected_min_lock_amount,
+                post_lock_b_wal_checkpointed,
                 ..
             } => Self::LockABroadcast {
                 lease_epoch: new_epoch,
@@ -236,6 +239,7 @@ impl JobStepCursor {
                 lock_a_txid_hex,
                 expected_lock_script,
                 expected_min_lock_amount,
+                post_lock_b_wal_checkpointed,
             },
             Self::ModeBChurning {
                 wal_state_hash,
@@ -1065,6 +1069,7 @@ pub fn advance_xmr_job_step<
                     lock_a_txid_hex,
                     expected_lock_script,
                     expected_min_lock_amount,
+                    post_lock_b_wal_checkpointed: false,
                 },
             })
         }
@@ -1074,9 +1079,10 @@ pub fn advance_xmr_job_step<
             deposit_sapphire_unix,
             bid_id,
             mut wal_state_hash,
+            lock_a_txid_hex,
             expected_lock_script,
             expected_min_lock_amount,
-            ..
+            post_lock_b_wal_checkpointed,
         } => {
             // Release per-coin concurrency lock as soon as Lock Tx A reaches >= 1 confirmation (P1-8)
             if basicswap.is_lock_a_confirmed_on_chain(&bid_id) {
@@ -1108,30 +1114,49 @@ pub fn advance_xmr_job_step<
                 return Ok(JobStepOutcome::WaitingForCounterpartyLock);
             }
 
-            // Append a non-destructive post-Lock-B WAL checkpoint once `al_lock_spend_tx_esig` (row[9])
-            // populates, so user can self-custodially extract Maker's `kbsf` if enclave dies mid-redeem (fixes P0-1!)
-            if let Some(updated_wal) = basicswap.extract_post_lock_b_wal_update(
-                &job_id,
-                lease_epoch,
-                &job.preferred_bridge_coin,
-                &bid_id,
-            ) {
-                if !updated_wal.lock_spend_adaptor_sig_hex.is_empty() {
-                    if let Ok((new_hash, new_ct)) = build_verified_pre_lock_wal_checkpoint(
-                        &job_id,
-                        lease_epoch,
-                        &job.preferred_bridge_coin,
-                        &user_recovery_pk,
-                        &updated_wal,
-                    ) {
-                        if new_hash != wal_state_hash {
-                            let _ = sapphire.checkpoint_transcript(
-                                &job_id,
-                                lease_epoch,
-                                &new_hash,
-                                &new_ct,
-                            );
-                            wal_state_hash = new_hash;
+            // Append a non-destructive post-Lock-B WAL checkpoint ONCE when `al_lock_spend_tx_esig` (row[9])
+            // populates, persisting `post_lock_b_wal_checkpointed = true` so subsequent 15s sweeps never
+            // re-checkpoint redundant Sapphire WAL epochs (fixes P0-1 + Canary #3 gas finding!).
+            if !post_lock_b_wal_checkpointed {
+                if let Some(updated_wal) = basicswap.extract_post_lock_b_wal_update(
+                    &job_id,
+                    lease_epoch,
+                    &job.preferred_bridge_coin,
+                    &bid_id,
+                ) {
+                    if !updated_wal.lock_spend_adaptor_sig_hex.is_empty() {
+                        if let Ok((new_hash, new_ct)) = build_verified_pre_lock_wal_checkpoint(
+                            &job_id,
+                            lease_epoch,
+                            &job.preferred_bridge_coin,
+                            &user_recovery_pk,
+                            &updated_wal,
+                        ) {
+                            if new_hash != wal_state_hash {
+                                if sapphire
+                                    .checkpoint_transcript(&job_id, lease_epoch, &new_hash, &new_ct)
+                                    .is_ok()
+                                {
+                                    wal_state_hash = new_hash;
+                                    // Persist immediately if Mode A is still waiting on BasicSwap's 10-conf sweep
+                                    if job.mode == XmrRouteMode::SolToXmr
+                                        && !basicswap.is_swap_completed(&bid_id)
+                                    {
+                                        return Ok(JobStepOutcome::Progressed {
+                                            next_cursor: JobStepCursor::LockABroadcast {
+                                                lease_epoch,
+                                                deposit_sapphire_unix,
+                                                bid_id,
+                                                wal_state_hash,
+                                                lock_a_txid_hex,
+                                                expected_lock_script,
+                                                expected_min_lock_amount,
+                                                post_lock_b_wal_checkpointed: true,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -2139,9 +2139,10 @@ def to_monero_le_hex(raw_bytes):
 coin_from = int(row[17] or 6)
 coin_to = int(row[18] or 3)
 is_reverse = (coin_from == 6)
-# FIX P0-4: in BasicSwap `bids`, `b.amount` (row[13]) is ALWAYS in `offer.coin_from` (XMR piconero when coin_from == 6)
-# and `b.amount_to` (row[14]) is in `offer.coin_to` (LTC litoshis / BTC satoshis)!
-amount_piconero = int(row[13] if is_reverse else row[14]) or 0
+# Verified empirically on live Mainnet Canary #3: in BasicSwap `bids` for reverse offers
+# (`offer.coin_from == 6` XMR, `offer.coin_to == 3` LTC), `b.amount` (row[13]) holds Chain-A
+# LTC litoshis (`39135398`) while `b.amount_to` (row[14]) holds Chain-B XMR piconeros!
+amount_piconero = int(row[14] if is_reverse else row[13]) or 0
 chain_a_coin = coin_to if is_reverse else coin_from
 chain_b_coin = coin_from if is_reverse else coin_to
 created_at = int(row[15] or 0)
