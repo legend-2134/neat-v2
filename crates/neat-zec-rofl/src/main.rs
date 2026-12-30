@@ -270,6 +270,14 @@ async fn main() -> ExitCode {
                             }
                         }
 
+                        // CSPRNG Fisher-Yates shuffle BEFORE active-lease scheduling so concurrent
+                        // jobs sharing a poll tick / dwell epoch NEVER leak Sapphire `_pendingIds` order!
+                        for i in (1..headers.len()).rev() {
+                            let mut r = [0u8; 8];
+                            OsRng.fill_bytes(&mut r);
+                            let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+                            headers.swap(i, j);
+                        }
                         // Active-lease priority scheduling (prevents unfunded spam starving active swaps)
                         headers.sort_by_key(|h| if h.lease_epoch > 0 { 0u8 } else { 1u8 });
 

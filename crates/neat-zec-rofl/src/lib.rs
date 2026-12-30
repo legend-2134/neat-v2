@@ -83,14 +83,25 @@ mod tests {
         let legs = plan_csprng_ironwood_exit_legs(spendable, 100_000.0, 1_800_000_000, 180, 600, None).unwrap();
         assert_eq!(legs.len(), 3);
         let sum_zats: u64 = legs.iter().map(|l| l.amount_zats).sum();
-        assert_eq!(
-            sum_zats + (legs.len() as u64) * ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG,
-            spendable
-        );
-        assert!(legs[0].not_before_unix >= 1_800_000_180);
+        // Quantized to exact 0.05 ZEC (5_000_000 zats) total grid & 0.01 ZEC (1_000_000 zats) leg step!
+        assert_eq!(sum_zats % 5_000_000, 0);
+        assert!(sum_zats <= spendable - (legs.len() as u64) * ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG);
+        for leg in &legs {
+            assert_eq!(leg.amount_zats % 1_000_000, 0);
+            assert!(!leg.is_final_drain); // NEVER drain unquantized 8-decimal residual!
+        }
+        // Two users with slightly different Jupiter fills (~$100 swap) MUST exit the EXACT SAME quantized total!
+        let u1_legs = plan_csprng_ironwood_exit_legs(10_214_388, 98.0, 1_800_000_100, 0, 1800, None).unwrap();
+        let u2_legs = plan_csprng_ironwood_exit_legs(10_298_120, 98.0, 1_800_000_900, 0, 1800, None).unwrap();
+        assert_eq!(u1_legs.len(), 3);
+        assert_eq!(u2_legs.len(), 3);
+        let u1_sum: u64 = u1_legs.iter().map(|l| l.amount_zats).sum();
+        let u2_sum: u64 = u2_legs.iter().map(|l| l.amount_zats).sum();
+        assert_eq!(u1_sum, u2_sum); // Both exit exact 0.10000000 ZEC across 3 quantized legs!
+        // Shared 30-min UTC epoch base (next boundary after 1_800_000_000 is 1_800_001_800)
+        assert!(legs[0].not_before_unix >= 1_800_001_800);
         assert!(legs[1].not_before_unix > legs[0].not_before_unix);
         assert!(legs[2].not_before_unix > legs[1].not_before_unix);
-        assert!(legs[2].is_final_drain);
 
         assert_eq!(select_ingress_rail(Some(12)), ZecIngressRail::HybridJupiterOmni);
         assert_eq!(select_ingress_rail(Some(85)), ZecIngressRail::DirectOneClickRfq);

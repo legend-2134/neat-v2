@@ -26,9 +26,20 @@ pub const ZEC_MIN_EXIT_LEG_ZATS: u64 = 500_000;
 /// Target max USD per Jupiter exit leg so Orca/Meteora impact stays <15 bps.
 pub const MAX_EXIT_LEG_USD: f64 = 95_000.0;
 
-/// Privacy dwell window bounds (seconds after Ironwood 10-block finality before Leg 0 exits).
-pub const MIN_DWELL_SECS: u64 = 180; // 3 min minimum
-pub const MAX_DWELL_SECS: u64 = 1_800; // 30 min max base dwell
+/// Discrete exit quantization steps eliminating 8-decimal zatoshi ingress<->egress correlation
+/// (exact Zcash Ironwood equivalent of Railgun v2.5.1 whole-dollar exit quantization!).
+/// - For swaps >= 0.02 ZEC (~$19+): every exit leg is an exact integer multiple of `0.001 ZEC` (`100_000` zats ≈ `$0.95`)
+///   and total exited ZEC is floored to a coarse batch grid (`0.005 ZEC` for < 0.25 ZEC, `0.01 ZEC` for >= 0.25 ZEC).
+/// - For tiny sub-$19 canary swaps: `0.0005 ZEC` (`50_000` zats ≈ `$0.47`) step.
+pub const QUANT_LEG_STEP_STANDARD_ZATS: u64 = 100_000; // 0.001 ZEC
+pub const QUANT_LEG_STEP_MICRO_ZATS: u64 = 50_000; // 0.0005 ZEC
+
+/// Shared 30-minute UTC dwell epoch base eliminating FIFO arrival-time correlation (identical to Railgun v2.5.1!).
+pub const DWELL_EPOCH_GRID_SECS: u64 = 1_800;
+
+/// Privacy dwell window bounds (uniform CSPRNG offset AFTER the shared 30-min UTC dwell epoch base).
+pub const MIN_DWELL_SECS: u64 = 0;
+pub const MAX_DWELL_SECS: u64 = 1_800; // uniform [0..30m] after shared epoch boundary
 /// Inter-leg stagger bounds (seconds between consecutive multi-leg exits).
 pub const MIN_STAGGER_SECS: u64 = 180; // 3 min
 pub const MAX_STAGGER_SECS: u64 = 900; // 15 min
@@ -77,9 +88,9 @@ pub fn csprng_inclusive(lo: u64, hi: u64) -> u64 {
 }
 
 /// Determines privacy exit leg count `N` from total USD value & spendable zatoshi balance:
-/// - `< $500` -> `1` leg (still uses ZIP-320 TEX + randomized dwell + fresh exit EOA)
-/// - `$500 .. $3,000` -> `2` legs
-/// - `$3,000 .. $190,000` -> `3` legs
+/// - `< $30` -> `1` leg (micro canary; still uses ZIP-320 TEX + quantized exit + shared dwell + fresh EOA)
+/// - `$30 .. $90` -> `2` legs (`~$0.12` total ZEC + 1Click fees)
+/// - `$90 .. $190,000` -> `3` legs (`~$0.17` total — matches Railgun v2.5.1 multi-leg decorrelation!)
 /// - `> $190,000` -> `ceil(usd / $95,000)` capped at `12` legs (keeps every Jupiter swap `<= $95k`!)
 pub fn choose_exit_leg_count(spendable_zats: u64, approx_usd: f64, requested_max_legs: Option<u8>) -> u8 {
     let cap = requested_max_legs.unwrap_or(12).clamp(1, 12);
@@ -88,9 +99,9 @@ pub fn choose_exit_leg_count(spendable_zats: u64, approx_usd: f64, requested_max
     if max_by_dust <= 1 {
         return 1;
     }
-    let target = if approx_usd < 500.0 {
+    let target = if approx_usd < 30.0 {
         1
-    } else if approx_usd < 3_000.0 {
+    } else if approx_usd < 90.0 {
         2
     } else if approx_usd <= 190_000.0 {
         3
@@ -100,9 +111,34 @@ pub fn choose_exit_leg_count(spendable_zats: u64, approx_usd: f64, requested_max
     target.min(max_by_dust).max(1)
 }
 
-/// Generates CSPRNG non-uniform randomized split weights (`0.65x..1.35x` of mean) + randomized dwell/stagger.
-/// Exact conservation invariant: `sum(leg.amount_zats) + N * fee_reserve == spendable_zats` (and the final
-/// leg uses `send_all_shielded_funds` so zero shielded dust is ever stranded!).
+/// Returns `(leg_step_zats, total_grid_zats)` for discrete exit quantization.
+/// Flooring total exited ZEC to `total_grid_zats` guarantees that equal-deposit users whose
+/// Jupiter SOL->Omni-ZEC fills differed by ±0.3% ALL exit the EXACT SAME quantized ZEC total
+/// (leaving the tiny sub-grid residual safely unspent inside Ironwood — zero 8-decimal correlation!).
+pub fn quantization_grid_for_zats(distributable_zats: u64) -> (u64, u64) {
+    if distributable_zats < 2_000_000 {
+        // < 0.02 ZEC (~$19 canary): 0.0005 ZEC leg & total step
+        (QUANT_LEG_STEP_MICRO_ZATS, QUANT_LEG_STEP_MICRO_ZATS)
+    } else if distributable_zats < 25_000_000 {
+        // 0.02 .. 0.25 ZEC (~$19 .. $240): 0.001 ZEC leg step, 0.005 ZEC total bucket
+        (QUANT_LEG_STEP_STANDARD_ZATS, 500_000)
+    } else if distributable_zats < 250_000_000 {
+        // 0.25 .. 2.5 ZEC (~$240 .. $2,400): 0.001 ZEC leg step, 0.01 ZEC total bucket
+        (QUANT_LEG_STEP_STANDARD_ZATS, 1_000_000)
+    } else {
+        // >= 2.5 ZEC ($2,400+): 0.01 ZEC leg step, 0.05 ZEC total bucket
+        (1_000_000, 5_000_000)
+    }
+}
+
+/// Generates CSPRNG non-uniform, discretely QUANTIZED exit legs anchored to a shared 30-minute
+/// UTC dwell epoch (`((finalized_unix / 1800) + 1) * 1800 + CSPRNG[dwell_min..dwell_max]`).
+///
+/// Privacy invariants (matching Railgun v2.5.1):
+/// 1. Every leg `amount_zats` is an exact multiple of `leg_step_zats` (`is_final_drain = false` so
+///    the sub-grid 8-decimal residual NEVER exits during the batch window and NEVER leaks ingress amount!).
+/// 2. `sum(leg.amount_zats) == floor((spendable_zats - N*reserve) / total_grid_zats) * total_grid_zats`.
+/// 3. Shared 30-minute UTC epoch base eliminates FIFO arrival-time correlation across concurrent users.
 pub fn plan_csprng_ironwood_exit_legs(
     spendable_zats: u64,
     approx_usd: f64,
@@ -119,53 +155,64 @@ pub fn plan_csprng_ironwood_exit_legs(
     if spendable_zats <= total_fee_reserve {
         return Err("zec_spendable_below_multi_leg_fee_floor");
     }
-    let distributable = spendable_zats - total_fee_reserve;
+    let raw_distributable = spendable_zats - total_fee_reserve;
+    let (leg_step, total_grid) = quantization_grid_for_zats(raw_distributable);
+    let quantized_total = (raw_distributable / total_grid) * total_grid;
+    if quantized_total < ZEC_MIN_EXIT_LEG_ZATS {
+        return Err("zec_quantized_total_below_min_leg");
+    }
 
+    // Shared 30-minute UTC epoch boundary (identical to Railgun v2.5.1 coarse epoch-floored dwell!)
+    let shared_epoch_base = ((finalized_unix / DWELL_EPOCH_GRID_SECS) + 1) * DWELL_EPOCH_GRID_SECS;
     let d_lo = dwell_min_secs.min(dwell_max_secs);
     let d_hi = dwell_max_secs.max(d_lo);
-    let mut cursor_unix = finalized_unix.saturating_add(csprng_inclusive(d_lo, d_hi));
+    let mut cursor_unix = shared_epoch_base.saturating_add(csprng_inclusive(d_lo, d_hi));
 
-    if n == 1 {
+    let total_units = quantized_total / leg_step;
+    let min_leg_units = ZEC_MIN_EXIT_LEG_ZATS.div_ceil(leg_step).max(1);
+    let effective_n = n.min((total_units / min_leg_units).max(1) as u8).max(1);
+
+    if effective_n == 1 {
         return Ok(vec![PlannedZecExitLeg {
             leg_index: 0,
-            amount_zats: distributable,
+            amount_zats: quantized_total,
             not_before_unix: cursor_unix,
-            is_final_drain: true,
+            is_final_drain: false, // NEVER drain unquantized 8-decimal residual!
         }]);
     }
 
-    // Generate CSPRNG weights in [650, 1350] (0.65x..1.35x) so no two splits look uniform
-    let mut weights = Vec::with_capacity(n as usize);
+    // Generate CSPRNG weights in [650, 1350] (0.65x..1.35x) in discrete `leg_step` units
+    let mut weights = Vec::with_capacity(effective_n as usize);
     let mut w_sum: u128 = 0;
-    for _ in 0..n {
+    for _ in 0..effective_n {
         let w = csprng_inclusive(650, 1_350);
         weights.push(w);
         w_sum += u128::from(w);
     }
 
-    let mut legs = Vec::with_capacity(n as usize);
-    let mut allocated: u64 = 0;
-    for i in 0..n {
-        let is_last = i == n - 1;
-        let amt = if is_last {
-            distributable.saturating_sub(allocated)
+    let mut legs = Vec::with_capacity(effective_n as usize);
+    let mut allocated_units: u64 = 0;
+    for i in 0..effective_n {
+        let is_last = i == effective_n - 1;
+        let units = if is_last {
+            total_units.saturating_sub(allocated_units)
         } else {
-            let raw = (u128::from(distributable) * u128::from(weights[i as usize]) / w_sum) as u64;
-            let remaining_legs = u64::from(n - 1 - i);
-            let max_allowed = distributable
-                .saturating_sub(allocated)
-                .saturating_sub(remaining_legs * ZEC_MIN_EXIT_LEG_ZATS);
-            raw.clamp(ZEC_MIN_EXIT_LEG_ZATS, max_allowed.max(ZEC_MIN_EXIT_LEG_ZATS))
+            let raw_u = (u128::from(total_units) * u128::from(weights[i as usize]) / w_sum) as u64;
+            let rem_legs = u64::from(effective_n - 1 - i);
+            let max_u = total_units
+                .saturating_sub(allocated_units)
+                .saturating_sub(rem_legs * min_leg_units);
+            raw_u.clamp(min_leg_units, max_u.max(min_leg_units))
         };
-        allocated = allocated.saturating_add(amt);
+        allocated_units = allocated_units.saturating_add(units);
         if i > 0 {
             cursor_unix = cursor_unix.saturating_add(csprng_inclusive(MIN_STAGGER_SECS, MAX_STAGGER_SECS));
         }
         legs.push(PlannedZecExitLeg {
             leg_index: i,
-            amount_zats: amt,
+            amount_zats: units * leg_step,
             not_before_unix: cursor_unix,
-            is_final_drain: is_last,
+            is_final_drain: false, // Quantized discrete leg — residual stays shielded!
         });
     }
     Ok(legs)

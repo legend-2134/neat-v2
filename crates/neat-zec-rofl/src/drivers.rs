@@ -1091,8 +1091,24 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let spendable = extract_json_block(&spend_out)
             .and_then(|v| v.get("spendable_balance").and_then(|n| n.as_u64()))
             .unwrap_or(0);
-        // Live ZEC USD spot via 1Click tokens (cached/fallback 950.0)
-        let spot_zec = 950.0f64;
+        // Live ZEC USD spot via 1Click tokens catalog (fallback 950.0)
+        let spot_zec = http_agent(8)
+            .get(&format!("{}/v0/tokens", self.oneclick_api_base.trim_end_matches('/')))
+            .call()
+            .ok()
+            .and_then(|r| r.into_json::<Value>().ok())
+            .and_then(|v| {
+                v.as_array().and_then(|arr| {
+                    arr.iter().find_map(|t| {
+                        if t.get("assetId").and_then(|s| s.as_str()) == Some(ONE_CLICK_NATIVE_ZEC_ASSET) {
+                            t.get("price").and_then(|p| p.as_f64()).filter(|&p| p > 10.0)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
+            .unwrap_or(950.0f64);
         Ok((confirmed, spendable, spot_zec))
     }
 
@@ -1174,40 +1190,42 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         oneclick_out_t1: &str,
         dest_sol_addr: &str,
     ) -> Result<Option<(u64, String)>, &'static str> {
-        // 1. Check if 1Click released Omni-ZEC to fresh exit EOA
+        // 1. Check if 1Click released Omni-ZEC to fresh exit EOA (or if Jupiter already swapped
+        //    on a prior pre-crash attempt and SOL is waiting on exit_eoa for final sweep!).
         let exit_sk = self.derive_exit_signing_key(job_id, leg_index)?;
         let exit_pk = exit_sk.verifying_key().to_bytes();
         let exit_addr = bs58::encode(exit_pk).into_string();
         let mint_pk = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
         let zats = self.get_spl_balance_zats(&exit_pk, &mint_pk).unwrap_or(0);
-        if zats == 0 {
-            // Also check 1Click status to detect refund/failure
-            let _ = oneclick_out_t1;
-            return Ok(None);
-        }
-
-        // 2. Sponsor micro-gas from shared enclave gas sponsor (0.004 SOL, completely unlinked to ingress!)
         let sponsor_sk = SigningKey::from_bytes(&self.exit_gas_sponsor_sk);
         let sponsor_pk = sponsor_sk.verifying_key().to_bytes();
         let cur_exit_sol = self.get_sol_balance(&exit_addr).unwrap_or(0);
-        if cur_exit_sol < EXIT_EOA_GAS_SPONSOR_LAMPORTS {
-            let need = EXIT_EOA_GAS_SPONSOR_LAMPORTS - cur_exit_sol;
-            let bh = self.latest_sol_blockhash()?;
-            let mut ix_data = Vec::with_capacity(12);
-            ix_data.extend_from_slice(&2u32.to_le_bytes()); // System Transfer
-            ix_data.extend_from_slice(&need.to_le_bytes());
-            let keys = vec![
-                (sponsor_pk, true, true),
-                (exit_pk, false, true),
-                (SYSTEM_PROGRAM_ID, false, false),
-            ];
-            let fund_tx = build_and_sign_sol_legacy_tx(&sponsor_sk, &bh, keys, vec![(2, vec![0, 1], ix_data)])?;
-            let _ = self.send_and_confirm_sol_tx(&fund_tx)?;
-        }
 
-        // 3. Execute Jupiter Omni-ZEC SPL -> SOL (zero Neat fee/referrer tag!)
-        let quote = self.jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, zats, 100)?;
-        let _jup_sig = self.jupiter_execute_swap(&quote, &exit_sk)?;
+        if zats > 0 {
+            // 2. Sponsor micro-gas from shared enclave gas sponsor (0.004 SOL, completely unlinked to ingress!)
+            if cur_exit_sol < EXIT_EOA_GAS_SPONSOR_LAMPORTS {
+                let need = EXIT_EOA_GAS_SPONSOR_LAMPORTS - cur_exit_sol;
+                let bh = self.latest_sol_blockhash()?;
+                let mut ix_data = Vec::with_capacity(12);
+                ix_data.extend_from_slice(&2u32.to_le_bytes()); // System Transfer
+                ix_data.extend_from_slice(&need.to_le_bytes());
+                let keys = vec![
+                    (sponsor_pk, true, true),
+                    (exit_pk, false, true),
+                    (SYSTEM_PROGRAM_ID, false, false),
+                ];
+                let fund_tx = build_and_sign_sol_legacy_tx(&sponsor_sk, &bh, keys, vec![(2, vec![0, 1], ix_data)])?;
+                let _ = self.send_and_confirm_sol_tx(&fund_tx)?;
+            }
+
+            // 3. Execute Jupiter Omni-ZEC SPL -> SOL (zero Neat fee/referrer tag!)
+            let quote = self.jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, zats, 100)?;
+            let _jup_sig = self.jupiter_execute_swap(&quote, &exit_sk)?;
+        } else if cur_exit_sol <= EXIT_EOA_GAS_SPONSOR_LAMPORTS + 5_000_000 {
+            // Neither Omni-ZEC nor post-swap SOL is present yet; still waiting on 1Click egress.
+            let _ = oneclick_out_t1;
+            return Ok(None);
+        }
 
         // 4. Close empty Omni-ZEC ATA returning ~0.002039 SOL rent back to shared sponsor,
         //    then repay remaining micro-gas advance (~0.00196 SOL) so sponsor stays 100% self-sustaining
