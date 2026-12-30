@@ -445,7 +445,7 @@ export async function submitSealedXmrSwapJob(params: {
     }),
     cache: "no-store",
     credentials: "omit",
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(60_000),
   });
 
   const body = (await res.json()) as {

@@ -333,7 +333,9 @@ mod live_tests {
                 "id": 2,
                 "method": "eth_call",
                 "params": [{
-                    "to": "0x88744299A8d166Fb4D0273bEc8c4182C56241fd8",
+                    "to": "0xa92DE118F1740e5F3b1E908637b0488c247a0883",
+                    "gas": "0x989680",
+                    "gasPrice": "0x0",
                     "data": format!("0x{}", hex::encode(&sealed.envelope_cbor))
                 }, "latest"]
             }))
@@ -347,5 +349,31 @@ mod live_tests {
         let ts = decode_u64_return(&opened).unwrap();
         println!("DECRYPTED SAPPHIRE currentTimestamp() = {ts}");
         assert!(ts > 1_700_000_000);
+
+        // Also test 36-byte calldata (`verifyReadAuth(bytes32)`) returning 32 zero bytes (`false`)!
+        let cd2 = crate::sapphire_queue::encode_verify_read_auth(&[0u8; 32]);
+        let sealed2 = SapphireEncryptedCall::seal(&pk, &cd2).unwrap();
+        let call_resp2: serde_json::Value = agent
+            .post("https://sapphire.oasis.io")
+            .send_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "eth_call",
+                "params": [{
+                    "to": "0xa92DE118F1740e5F3b1E908637b0488c247a0883",
+                    "gas": "0x989680",
+                    "gasPrice": "0x0",
+                    "data": format!("0x{}", hex::encode(&sealed2.envelope_cbor))
+                }, "latest"]
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        println!("SAPPHIRE ENCRYPTED verifyReadAuth RAW RESP: {call_resp2}");
+        let res_hex2 = call_resp2["result"].as_str().unwrap();
+        let res_bytes2 = hex::decode(res_hex2.strip_prefix("0x").unwrap_or(res_hex2)).unwrap();
+        let opened2 = sealed2.open_response(&res_bytes2).unwrap();
+        println!("DECRYPTED verifyReadAuth = {:?}", opened2);
+        assert_eq!(opened2.len(), 32);
     }
 }
