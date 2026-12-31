@@ -1,0 +1,6 @@
+Contact: https://github.com/legend-2134/neat-v2/security/advisories/new
+Contact: https://x.com/NEATSTRAT
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://www.neat.exchange/.well-known/security.txt
+Policy: https://github.com/legend-2134/neat-v2/blob/feat/v2-one-click/SECURITY.md

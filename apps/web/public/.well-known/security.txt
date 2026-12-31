@@ -1,0 +1,20 @@
+Contact: https://github.com/legend-2134/neat-v2/security/advisories/new
+Contact: https://x.com/NEATSTRAT
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://www.neat.exchange/.well-known/security.txt
+Policy: https://github.com/legend-2134/neat-v2/blob/feat/v2-one-click/SECURITY.md
+
+# Neat Protocol — Verified Production Addresses (Dec 2026)
+# Immutable Solana SBF Fee Router (Authority: none, 0.25% Treasury + 0.25% $Neat Burn):
+#   FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR
+# $Neat SPL Token Mint (Mint/Freeze revoked):
+#   62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX
+# $Neat Autonomous Buyback & Burn Collector:
+#   4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k
+# Oasis Sapphire Mainnet Zcash Ironwood Queue (v4.3):
+#   0x0643D4De15c50cd92FB2DdB0504e76E7EFc85Bbc
+# Oasis Sapphire Mainnet Monero Queue (v3.6):
+#   0xa92DE118F1740e5F3b1E908637b0488c247a0883
+# Oasis Sapphire Mainnet Railgun Queue (v2.5.1, burned ROFL admin):
+#   0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3
