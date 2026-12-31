@@ -103,11 +103,11 @@ function iconBox(className: string, icon: string, monogram: string): HTMLSpanEle
 }
 
 function status(pool: PrivacyPoolSpec, text: string): HTMLSpanElement {
-  return el("span", `st st-${pool.status}`, el("span", "sdot"), text);
+  return el("span", `st st-${pool.status}`, text);
 }
 
 function chip(state: ChipState, text: string): HTMLSpanElement {
-  return el("span", `chip chip-${state}`, el("span", "sdot"), text);
+  return el("span", `chip chip-${state}`, text);
 }
 
 function rc(k: string, ...v: (Node | string)[]): HTMLDivElement {

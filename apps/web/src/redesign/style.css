@@ -1684,31 +1684,13 @@ html:has(dialog[open]) {
 .trust-pill {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
   height: 32px;
-  padding: 0 13px 0 11px;
+  padding: 0 13px;
   margin-bottom: 18px;
   border-radius: calc(11px * var(--k));
   font-size: 13.5px;
   color: #d3ddee;
   background: rgba(6, 9, 22, 0.58);
-}
-.trust-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: #f5b544;
-  box-shadow: 0 0 0 3px rgba(245, 181, 68, 0.16);
-  flex: none;
-}
-.trust-dot.ok {
-  background: #4fd8a4;
-  box-shadow: 0 0 0 3px rgba(79, 216, 164, 0.16);
-}
-.trust-dot.err {
-  background: #ff8f9f;
-  box-shadow: 0 0 0 3px rgba(255, 143, 159, 0.16);
 }
 /* fee / burn: a quiet footnote under the send button, not another bar */
 .burn-note {
@@ -2199,15 +2181,6 @@ html:has(dialog[open]) {
   font-weight: 600;
   white-space: nowrap;
 }
-.sdot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: currentColor;
-  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
-  flex: none;
-}
 .st-live,
 .chip-ok {
   color: #4fd8a4;
@@ -2224,10 +2197,6 @@ html:has(dialog[open]) {
 }
 .st-soon {
   color: var(--s);
-}
-.st-soon .sdot {
-  background: transparent;
-  box-shadow: inset 0 0 0 1.5px currentColor;
 }
 /* workbench */
 .adv-bench {

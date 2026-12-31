@@ -564,7 +564,6 @@ async function refreshSpotPrices() {
 
 // Verify live Intel TDX enclaves on Oasis Sapphire 2-RPC quorum
 async function verifyEnclaves() {
-  const dot = $("#enclave-dot");
   const txt = $("#enclave-text");
   try {
     zecHealth = await fetchAndVerifyZecEnclaveHealth({
@@ -573,14 +572,11 @@ async function verifyEnclaves() {
       sapphireZecJobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
     });
     if (zecHealth.zingoReady && zecHealth.workerHealthy) {
-      dot.className = "trust-dot ok";
       txt.textContent = "Intel TDX Attested · Zcash Ironwood v4.3 Live";
     } else {
-      dot.className = "trust-dot";
       txt.textContent = "Intel TDX Enclave Syncing...";
     }
   } catch {
-    dot.className = "trust-dot err";
     txt.textContent = "Enclave check retrying on submit";
   }
   adv?.healthChanged();
