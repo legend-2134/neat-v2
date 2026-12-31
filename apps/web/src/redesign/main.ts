@@ -1269,8 +1269,8 @@ async function handleSubmit() {
         });
         adv?.healthChanged();
       }
-      if (mode === "helius-unlink" && !zecHealth.heliusRingExitEnabled) {
-        setErr("Enclave Helius Privacy Ring exit is updating — please retry in a moment.");
+      if (mode === "helius-unlink" && (!zecHealth.heliusRingExitEnabled || !zecHealth.heliusRingTdxQuorum)) {
+        setErr("Enclave Helius Privacy Ring exit (v4.4.2+ TDX quorum) is updating — please retry in a moment.");
         return;
       }
 

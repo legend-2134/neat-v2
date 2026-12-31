@@ -703,7 +703,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                 .dest_sol_address
                 .as_deref()
                 .ok_or("missing_dest_sol_address")?;
-            let exit_to_helius_ring = job.exit_to_helius_ring;
+            let exit_to_helius_ring = job.exit_to_helius_ring || job.helius_ring_owner_hash_hex.is_some();
             let mut progressed = false;
 
             let incomplete_count = legs.iter().filter(|l| !l.completed).count();

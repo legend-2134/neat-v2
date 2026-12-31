@@ -1,6 +1,8 @@
 //! In-TDX Helius Solana Privacy Rings (Zolana SPP) User Registry verification & BN254 Poseidon
 //! `owner_hash` derivation — zero client trust, 2-RPC Solana quorum, zero browser IP→dest leak.
 
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -10,6 +12,75 @@ use sha2::{Digest, Sha256};
 
 use crate::pq_crypto::BN254_SCALAR_ORDER_BE;
 use crate::sol_splitter::decode_solana_pubkey;
+
+/// Oblivious in-TDX snapshot of all registered Helius Privacy Ring owner pubkeys (`~13k * 32B = ~420 KB`).
+/// Checked strictly in RAM on `POST /v1/zec/jobs` — ZERO per-destination outbound RPC at submit time,
+/// completely killing submit-time RPC timing correlation (`P1-5`) and PoW replay RPC amplification (`P1-4`)!
+pub type HeliusRegistrySnapshot = Arc<RwLock<Option<HashSet<[u8; 32]>>>>;
+
+pub fn new_helius_registry_snapshot() -> HeliusRegistrySnapshot {
+    Arc::new(RwLock::new(None))
+}
+
+/// Fetches all registered `UserRecord` owner pubkeys in ONE bulk `getProgramAccounts` call
+/// (`dataSize: 100`, `dataSlice: { offset: 1, length: 32 }`) across configured Solana RPCs.
+pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSet<[u8; 32]>, &'static str> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(25))
+        .user_agent("neat-zec-rofl/4.4")
+        .build();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getProgramAccounts",
+        "params": [
+            HELIUS_USER_REGISTRY_PROGRAM_ID,
+            {
+                "encoding": "base64",
+                "commitment": "finalized",
+                "filters": [{"dataSize": HELIUS_USER_RECORD_SIZE}],
+                "dataSlice": {"offset": 1, "length": 32}
+            }
+        ]
+    });
+    // Prefer endpoints that allow getProgramAccounts (e.g. api.mainnet-beta.solana.com) by trying all URLs
+    for url in rpc_urls.iter().rev() {
+        let Ok(resp) = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .send_json(body.clone())
+        else {
+            continue;
+        };
+        let Ok(v) = resp.into_json::<Value>() else {
+            continue;
+        };
+        if v.get("error").is_some() {
+            continue;
+        }
+        let Some(arr) = v.get("result").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        let mut owners = HashSet::with_capacity(arr.len());
+        for item in arr {
+            let Some(b64) = item.pointer("/account/data/0").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                continue;
+            };
+            if raw.len() == 32 {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&raw);
+                owners.insert(pk);
+            }
+        }
+        if !owners.is_empty() {
+            return Ok(owners);
+        }
+    }
+    Err("helius_bulk_snapshot_unavailable")
+}
 
 /// Helius User Registry Program on Solana Mainnet.
 pub const HELIUS_USER_REGISTRY_PROGRAM_ID: &str = "regy3WAeRXMYuMYxr5iK3Bf9Arr3PcxGxyzAddbiqDQ";

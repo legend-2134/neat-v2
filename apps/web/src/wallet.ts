@@ -653,11 +653,15 @@ export async function signAndSend(
       const [out] = await sendFeat.signAndSendTransaction({ account, transaction: tx, chain });
       if (out?.signature) return new Uint8Array(out.signature as Uint8Array);
     } catch (e) {
-      // If user explicitly rejected, do not retry via signTransaction.
+      // Only fall back to signTransaction + RPC send if signAndSendTransaction itself is unsupported.
+      // Never re-prompt on user rejection, timeout, or post-broadcast error (prevents double-send P2-9!).
       const msg = e instanceof Error ? e.message.toLowerCase() : String(e).toLowerCase();
-      if (msg.includes("reject") || msg.includes("cancel") || msg.includes("denied")) throw e;
-      // Otherwise fall through to signTransaction + RPC send if available.
-      if (!w.features["solana:signTransaction"]) throw e;
+      const unsupported =
+        msg.includes("not supported") ||
+        msg.includes("unsupported") ||
+        msg.includes("not implemented") ||
+        msg.includes("method not found");
+      if (!unsupported || !w.features["solana:signTransaction"]) throw e;
     }
   }
 

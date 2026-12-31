@@ -412,6 +412,11 @@ pub struct ZecJobPayload {
     /// and computes canonical BN254 `owner_hash` strictly inside Intel TDX (zero client trust!).
     #[serde(default)]
     pub exit_to_helius_ring: bool,
+    /// Legacy compatibility field from `v4.4.0` (`5f798c9`): kept solely so pre-existing in-flight
+    /// Sapphire jobs deserialize cleanly under `deny_unknown_fields`. Rejected if `Some` on new submits;
+    /// if `Some` on a legacy in-flight job, `worker.rs` ignores its value and re-derives inside TDX!
+    #[serde(default)]
+    pub helius_ring_owner_hash_hex: Option<String>,
     /// User's PQ recovery X25519 public key (32B hex) for self-custodial per-job ZEC wallet WAL!
     pub user_recovery_x25519_pubkey_hex: String,
     /// User's PQ recovery ML-KEM-768 public key (1184B hex).
@@ -489,7 +494,7 @@ pub fn parse_helius_owner_hash_hex(hex_str: &str) -> Result<[u8; 32], &'static s
 }
 
 pub fn validate_zec_job_payload(job_id: &[u8; 32], job: &ZecJobPayload) -> Result<(), &'static str> {
-    if job.version != 1 {
+    if job.version != 1 && job.version != 2 {
         return Err("unsupported_zec_job_version");
     }
     let want_id = format!("0x{}", hex::encode(job_id));
@@ -497,9 +502,10 @@ pub fn validate_zec_job_payload(job_id: &[u8; 32], job: &ZecJobPayload) -> Resul
         return Err("job_id_mismatch");
     }
     let _ = parse_user_recovery_pk(job)?;
+    let wants_helius = job.exit_to_helius_ring || job.helius_ring_owner_hash_hex.is_some();
     match job.mode {
         ZecRouteMode::SolToZec => {
-            if job.exit_to_helius_ring {
+            if wants_helius {
                 return Err("helius_ring_requires_sol_zec_sol");
             }
             let u1 = job

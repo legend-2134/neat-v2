@@ -48,6 +48,7 @@ pub struct ZecRelayState {
     pub exit_gas_sponsor_sol: String,
     pub mode_b_enabled: bool,
     pub solana_rpc_urls: Vec<String>,
+    pub helius_registry_snapshot: crate::helius_ring::HeliusRegistrySnapshot,
 }
 
 #[derive(Serialize)]
@@ -71,6 +72,7 @@ struct ZecHealthResp {
     exit_gas_sponsor_sol: String,
     fee_bps_total: u64,
     helius_ring_exit_enabled: bool,
+    helius_ring_tdx_quorum: bool,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +144,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.4.1-ironwood-helius",
+            version: "v4.4.2-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
@@ -160,6 +162,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
             exit_gas_sponsor_sol: st.exit_gas_sponsor_sol.clone(),
             fee_bps_total: NEAT_TOTAL_FEE_BPS,
             helius_ring_exit_enabled: st.mode_b_enabled,
+            helius_ring_tdx_quorum: st.mode_b_enabled,
         })
         .into_response(),
     )
@@ -214,27 +217,12 @@ async fn submit_job(
     if job.mode == crate::planner::ZecRouteMode::SolZecSol && !st.mode_b_enabled {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "mode_b_disabled" })).into_response());
     }
-    if job.exit_to_helius_ring {
-        let Some(dest_sol) = job.dest_sol_address.clone() else {
-            return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "missing_dest_sol_address" })).into_response());
-        };
-        let rpc_urls = st.solana_rpc_urls.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::helius_ring::fetch_verified_helius_owner_hash_quorum(&rpc_urls, &dest_sol)
-        })
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err("helius_recipient_not_registered")) => {
-                return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "helius_recipient_not_registered" })).into_response());
-            }
-            Ok(Err(e)) => {
-                return with_cors((StatusCode::SERVICE_UNAVAILABLE, Json(ErrResp { error: e })).into_response());
-            }
-            Err(_) => {
-                return with_cors((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrResp { error: "helius_registry_check_panic" })).into_response());
-            }
-        }
+    // Reject legacy client-supplied owner_hash on NEW submissions (P0-1) and require payload v2 for Helius (P1-3)
+    if job.helius_ring_owner_hash_hex.is_some() {
+        return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "client_owner_hash_forbidden" })).into_response());
+    }
+    if job.exit_to_helius_ring && job.version < 2 {
+        return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "helius_requires_payload_v2" })).into_response());
     }
 
     // Replay guard
@@ -276,6 +264,30 @@ async fn submit_job(
         map: Arc::clone(&st.inflight_submits),
         job_id: id_raw,
     };
+
+    // Oblivious in-RAM Helius registry check AFTER replay/capacity/inflight guards:
+    // ZERO outbound per-destination Solana RPC at submit time (kills P1-4 DoS & P1-5 RPC timing oracle!).
+    if job.exit_to_helius_ring {
+        let Some(dest_sol) = job.dest_sol_address.as_deref() else {
+            return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "missing_dest_sol_address" })).into_response());
+        };
+        let Ok(dest_pk) = crate::sol_splitter::decode_solana_pubkey(dest_sol) else {
+            return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "invalid_dest_sol_address" })).into_response());
+        };
+        let snap_guard = st
+            .helius_registry_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match snap_guard.as_ref() {
+            None => {
+                return with_cors((StatusCode::SERVICE_UNAVAILABLE, Json(ErrResp { error: "helius_registry_syncing" })).into_response());
+            }
+            Some(set) if !set.contains(&dest_pk) => {
+                return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "helius_recipient_not_registered" })).into_response());
+            }
+            Some(_) => {}
+        }
+    }
 
     let Ok(sol_key) = st.enclave_sol_seed.derive_job_key(&id_raw) else {
         return with_cors((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrResp { error: "ingress_key_derive_failed" })).into_response());

@@ -522,7 +522,13 @@ async fn main() -> ExitCode {
                                             .ok()
                                             .and_then(|g| g.get(&jid).cloned())
                                             .unwrap_or(ZecJobCursor::AwaitingDeposit);
-                                        let mut step_ctx = ZecStepContext::default_with(&pq_c, sapphire_now);
+                                        // Use fresh wall-clock time per Phase C thread so Helius jitter & 95s pending window
+                                        // are never shortened by stale `sapphire_now` from before Phase A/B (fixes P2-7!).
+                                        let thread_now = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(sapphire_now);
+                                        let mut step_ctx = ZecStepContext::default_with(&pq_c, thread_now);
                                         step_ctx.job_created_at = hdr_c.created_at;
                                         let mut local_fin = CoarseFinalizeBatcher::default();
                                         let ready = match advance_zec_job_step(
@@ -610,6 +616,22 @@ async fn main() -> ExitCode {
         });
     }
 
+    // Background oblivious Helius UserRegistry snapshot refresher (bulk getProgramAccounts every 120s,
+    // ~420 KB RAM) — kills P1-4 RPC amplification & P1-5 submit-time RPC timing oracle!
+    let helius_registry_snapshot = neat_zec_rofl::helius_ring::new_helius_registry_snapshot();
+    {
+        let snap_bg = Arc::clone(&helius_registry_snapshot);
+        let urls_bg = sol_urls.clone();
+        std::thread::spawn(move || loop {
+            if let Ok(owners) = neat_zec_rofl::helius_ring::fetch_bulk_helius_registered_owners(&urls_bg) {
+                if let Ok(mut w) = snap_bg.write() {
+                    *w = Some(owners);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(120));
+        });
+    }
+
     let state = ZecRelayState {
         pq_keypair: pq_kp,
         enclave_sol_seed: sol_ingress_seed,
@@ -623,6 +645,7 @@ async fn main() -> ExitCode {
         exit_gas_sponsor_sol,
         mode_b_enabled: cli.mode_b_enabled,
         solana_rpc_urls: sol_urls,
+        helius_registry_snapshot,
     };
 
     let router = build_zec_relay_router(state);

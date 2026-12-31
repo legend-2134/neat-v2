@@ -93,6 +93,7 @@ export interface ZecEnclaveHealth {
   supportedModes: ZecRouteMode[];
   feeBpsTotal: number;
   heliusRingExitEnabled: boolean;
+  heliusRingTdxQuorum: boolean;
   onChainCommitmentVerified: boolean;
 }
 
@@ -222,6 +223,7 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
     supported_modes: ZecRouteMode[];
     fee_bps_total: number;
     helius_ring_exit_enabled?: boolean;
+    helius_ring_tdx_quorum?: boolean;
   };
 
   const enclavePqPublicKey: HybridPqPublicKey = {
@@ -257,6 +259,7 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
     supportedModes: h.supported_modes || ["sol_to_zec", "sol_zec_sol"],
     feeBpsTotal: h.fee_bps_total ?? NEAT_ZEC_FEE_BPS,
     heliusRingExitEnabled: Boolean(h.helius_ring_exit_enabled),
+    heliusRingTdxQuorum: Boolean(h.helius_ring_tdx_quorum),
     onChainCommitmentVerified: true,
   };
 }
@@ -355,8 +358,8 @@ export async function submitSealedZecSwapJob(params: {
     if (params.mode !== "sol_zec_sol") {
       throw new Error("Helius Privacy Ring exit requires sol_zec_sol mode");
     }
-    if (!params.health.heliusRingExitEnabled) {
-      throw new Error("Enclave Helius Privacy Ring exit is not active on this replica — please retry shortly.");
+    if (!params.health.heliusRingExitEnabled || !params.health.heliusRingTdxQuorum) {
+      throw new Error("Enclave Helius Privacy Ring exit (v4.4.2+ TDX quorum) is not active on this replica — please retry shortly.");
     }
   }
 
@@ -366,7 +369,7 @@ export async function submitSealedZecSwapJob(params: {
   const userRecoveryKp = generateHybridPqKeypair();
 
   const payloadObj = {
-    version: 1,
+    version: params.exitToHeliusRing ? 2 : 1,
     job_id_hex: jobIdHex,
     mode: params.mode,
     dest_zec_u1_address: params.mode === "sol_to_zec" ? params.destZecU1Address?.trim() : null,
@@ -411,6 +414,9 @@ export async function submitSealedZecSwapJob(params: {
       throw new Error(
         "This Solana address has not registered a Helius Privacy Ring yet — register once at privacy.helius.dev, or use Zcash Private Send → standard SOL.",
       );
+    }
+    if (body.error === "helius_registry_syncing") {
+      throw new Error("Enclave is syncing the Helius Privacy Ring registry snapshot — please retry in ~15 seconds.");
     }
     throw new Error(body.error || `ZEC job submit failed (HTTP ${res.status})`);
   }

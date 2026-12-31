@@ -125,6 +125,7 @@ mod tests {
             dest_zec_u1_address: Some(REAL_CANARY_IRONWOOD_U1.to_string()),
             dest_sol_address: None,
             exit_to_helius_ring: false,
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 900_000,
@@ -262,6 +263,7 @@ mod tests {
             dest_zec_u1_address: None,
             dest_sol_address: Some(REAL_SOL_DEST.to_string()),
             exit_to_helius_ring: false,
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 0,
@@ -338,6 +340,7 @@ mod tests {
             dest_zec_u1_address: None,
             dest_sol_address: Some(REAL_SOL_DEST.to_string()),
             exit_to_helius_ring: false,
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 0,
@@ -651,16 +654,17 @@ mod tests {
         assert_eq!(tx[tx.len() - 78], HELIUS_IX_TAG_DEPOSIT);
         assert_eq!(tx[tx.len() - 1], 0); // memo = None
 
-        // 3. Payload validation allows exit_to_helius_ring ONLY on SolZecSol & rejects unknown fields
+        // 3. Payload validation allows exit_to_helius_ring ONLY on SolZecSol (v2), keeps legacy v4.4.0 compat, & rejects unknown fields
         let rec_kp = derive_hybrid_pq_keypair(&[0x55u8; 32]).unwrap();
         let job_id = [0xaa; 32];
         let ok_payload = ZecJobPayload {
-            version: 1,
+            version: 2,
             job_id_hex: format!("0x{}", hex::encode(job_id)),
             mode: ZecRouteMode::SolZecSol,
             dest_zec_u1_address: None,
             dest_sol_address: Some(REAL_SOL_DEST.to_string()),
             exit_to_helius_ring: true,
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 0,
@@ -671,12 +675,21 @@ mod tests {
         };
         validate_zec_job_payload(&job_id, &ok_payload).unwrap();
 
-        // Unknown field (e.g. legacy client-supplied owner_hash) MUST be rejected by deny_unknown_fields!
-        let rogue_json = format!(
-            r#"{{"version":1,"job_id_hex":"0x{}","mode":"sol_zec_sol","dest_sol_address":"{}","exit_to_helius_ring":true,"helius_ring_owner_hash_hex":"0x{}","user_recovery_x25519_pubkey_hex":"0x{}","user_recovery_mlkem768_pubkey_hex":"0x{}"}}"#,
+        // Legacy 5f798c9 payload with `helius_ring_owner_hash_hex: null` MUST deserialize cleanly (fixes Round-2 P0-1!)
+        let legacy_json = format!(
+            r#"{{"version":1,"job_id_hex":"0x{}","mode":"sol_zec_sol","dest_sol_address":"{}","helius_ring_owner_hash_hex":null,"user_recovery_x25519_pubkey_hex":"0x{}","user_recovery_mlkem768_pubkey_hex":"0x{}"}}"#,
             hex::encode(job_id),
             REAL_SOL_DEST,
-            hex::encode(oh),
+            hex::encode(rec_kp.public_key.x25519_public_key),
+            hex::encode(&rec_kp.public_key.ml_kem768_public_key),
+        );
+        assert!(serde_json::from_str::<ZecJobPayload>(&legacy_json).is_ok());
+
+        // Truly unknown fields MUST still be rejected by deny_unknown_fields!
+        let rogue_json = format!(
+            r#"{{"version":2,"job_id_hex":"0x{}","mode":"sol_zec_sol","dest_sol_address":"{}","exit_to_helius_ring":true,"unknown_injected_field":123,"user_recovery_x25519_pubkey_hex":"0x{}","user_recovery_mlkem768_pubkey_hex":"0x{}"}}"#,
+            hex::encode(job_id),
+            REAL_SOL_DEST,
             hex::encode(rec_kp.public_key.x25519_public_key),
             hex::encode(&rec_kp.public_key.ml_kem768_public_key),
         );

@@ -616,22 +616,34 @@ impl LiveZecExecutionDriver {
         });
 
         let mut sent_sig: Option<String> = None;
-        let mut saw_preflight_err = false;
+        let mut helius_ix2_rejects = 0usize;
+        let mut transient_rpc_errs = 0usize;
         for url in &self.solana_rpc_urls {
             let Ok(resp) = agent
                 .post(url)
                 .set("Content-Type", "application/json")
                 .send_json(body.clone())
             else {
+                transient_rpc_errs += 1;
                 continue;
             };
             let Ok(v) = resp.into_json::<Value>() else {
+                transient_rpc_errs += 1;
                 continue;
             };
             if let Some(err_obj) = v.get("error") {
-                let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-                if code == -32002 || err_obj.pointer("/data/err").is_some() {
-                    saw_preflight_err = true;
+                // ONLY classify as a deterministic Helius program rejection when simulation specifically
+                // returns `InstructionError` on Ix 2 (the Helius SPP instruction itself!).
+                // NEVER treat transient `BlockhashNotFound`, `AccountNotFound`, `AlreadyProcessed`,
+                // `AccountInUse`, or `-32005` as a permanent Helius rejection (fixes Round-2 P0-2!).
+                let is_helius_ix2 = err_obj
+                    .pointer("/data/err/InstructionError/0")
+                    .and_then(|idx| idx.as_u64())
+                    == Some(2);
+                if is_helius_ix2 {
+                    helius_ix2_rejects += 1;
+                } else {
+                    transient_rpc_errs += 1;
                 }
                 continue;
             }
@@ -642,10 +654,11 @@ impl LiveZecExecutionDriver {
         }
 
         let Some(sig) = sent_sig else {
-            return Err(if saw_preflight_err {
-                "sol_tx_preflight_rejected"
+            // Require ALL configured RPCs to agree that Ix 2 (Helius SPP) deterministically failed!
+            return Err(if helius_ix2_rejects > 0 && transient_rpc_errs == 0 {
+                "sol_tx_helius_ix_rejected"
             } else {
-                "sol_rpc_unavailable"
+                "sol_tx_transient_retry"
             });
         };
 
@@ -1834,11 +1847,18 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                         lamports: net_shielded,
                         sig,
                     }),
-                    Err("sol_tx_confirm_timeout") => Ok(ExitLegSettleOutcome::PendingWithSig {
-                        sig: expected_sig,
-                        since_unix: now_unix,
-                    }),
-                    Err("sol_tx_preflight_rejected" | "sol_tx_failed_onchain") => {
+                    Err("sol_tx_confirm_timeout") => {
+                        let sent_now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(now_unix);
+                        Ok(ExitLegSettleOutcome::PendingWithSig {
+                            sig: expected_sig,
+                            since_unix: sent_now,
+                        })
+                    }
+                    Err("sol_tx_transient_retry") => Ok(ExitLegSettleOutcome::Pending),
+                    Err("sol_tx_helius_ix_rejected" | "sol_tx_failed_onchain") => {
                         let fresh_bal = self.get_sol_balance(&exit_addr)?;
                         if fresh_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
                             if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
