@@ -253,6 +253,30 @@ struct XmrJobStatusResp {
     status: &'static str,
     stage: &'static str,
     wal_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diag: Option<String>,
+}
+
+static JOB_LAST_DIAG: std::sync::OnceLock<Mutex<HashMap<[u8; 32], String>>> =
+    std::sync::OnceLock::new();
+
+/// Records a coarse non-PII worker diagnostic code keyed strictly by secret 256-bit `job_id`
+/// (exposed ONLY on `GET /v1/xmr/jobs/:job_id`, NEVER on public `/v1/xmr/health`).
+pub fn record_job_diag(job_id: [u8; 32], code: String) {
+    let map = JOB_LAST_DIAG.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        if g.len() >= 1024 && !g.contains_key(&job_id) {
+            g.clear();
+        }
+        g.insert(job_id, code);
+    }
+}
+
+fn lookup_job_diag(job_id: &[u8; 32]) -> Option<String> {
+    JOB_LAST_DIAG
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(job_id).cloned())
 }
 
 #[derive(Serialize)]
@@ -298,7 +322,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.8.1",
+            version: "v3.8.2",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -392,6 +416,7 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
                 status: status_str,
                 stage,
                 wal_epoch: info.latest_transcript_epoch,
+                diag: lookup_job_diag(&id_raw),
             })
             .into_response();
         }
@@ -411,6 +436,7 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
             "not_found"
         }),
         wal_epoch: 0,
+        diag: lookup_job_diag(&id_raw),
     })
     .into_response()
 }

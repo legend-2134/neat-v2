@@ -171,23 +171,33 @@ if "monero" in cc:
     cc["monero"]["trusted_daemon"] = False
 
 if "litecoin" in cc:
+    # BasicSwap 0.19.7 reads `electrum_clearnet_servers` (list), NOT `electrum_server`!
+    # Probe live Fulcrum/Electrum-LTC servers with actual headers.subscribe response check so flaky servers
+    # never stall LTC balance sync inside TDX!
     ltc_electrum_candidates = [
+        ("litecoin.stackwallet.com", 20063),
+        ("electrum.ltc.xurious.com", 50002),
         ("electrum-ltc.bysh.me", 50002),
-        ("backup.electrum-ltc.org", 50002),
-        ("ltc.rentonisk.com", 50002),
     ]
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    healthy_ltc = []
     for host, port in ltc_electrum_candidates:
         try:
             with socket.create_connection((host, port), timeout=5) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                    ssock.sendall(b'{"id":1,"method":"server.ping","params":[]}\n')
-                    cc["litecoin"]["electrum_server"] = f"{host}:{port}:s"
-                    break
+                    ssock.settimeout(5)
+                    ssock.sendall(b'{"id":1,"method":"blockchain.headers.subscribe","params":[]}\n')
+                    resp = ssock.recv(1024).decode("utf-8", "ignore")
+                    if '"height"' in resp:
+                        healthy_ltc.append(f"{host}:{port}:s")
         except Exception:
             continue
+    if not healthy_ltc:
+        healthy_ltc = ["litecoin.stackwallet.com:20063:s", "electrum.ltc.xurious.com:50002:s"]
+    cc["litecoin"]["electrum_clearnet_servers"] = healthy_ltc
+    cc["litecoin"].pop("electrum_server", None)
 tmp_cfg = cfg_path + ".tmp"
 with open(tmp_cfg, "w") as f:
     json.dump(cfg, f, indent=2)

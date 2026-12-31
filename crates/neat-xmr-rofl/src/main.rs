@@ -744,7 +744,9 @@ async fn main() -> ExitCode {
                                 ) {
                                     Ok(JobStepOutcome::Progressed { next_cursor }) => {
                                         let next_tag = cursor_diag_tag(&next_cursor);
-                                        tick_codes.push(format!("{cur_tag}->{next_tag}"));
+                                        let msg = format!("{cur_tag}->{next_tag}");
+                                        neat_xmr_rofl::http::record_job_diag(hdr.job_id, msg.clone());
+                                        tick_codes.push(msg);
                                         if let Ok(mut m) = cursors_for_bg.lock() {
                                             m.insert(hdr.job_id, next_cursor);
                                             if let Err(e) = store_for_bg.save(&m) {
@@ -758,7 +760,9 @@ async fn main() -> ExitCode {
                                         final_status,
                                         ..
                                     }) => {
-                                        tick_codes.push(format!("{cur_tag}->finalize({final_status})"));
+                                        let msg = format!("{cur_tag}->finalize({final_status})");
+                                        neat_xmr_rofl::http::record_job_diag(hdr.job_id, msg.clone());
+                                        tick_codes.push(msg);
                                         if !matches!(cur, JobStepCursor::PendingFinalize { .. }) {
                                             let pf = JobStepCursor::PendingFinalize {
                                                 lease_epoch,
@@ -776,10 +780,14 @@ async fn main() -> ExitCode {
                                         }
                                     }
                                     Ok(_) => {
-                                        tick_codes.push(format!("{cur_tag}:wait"));
+                                        let msg = format!("{cur_tag}:wait");
+                                        neat_xmr_rofl::http::record_job_diag(hdr.job_id, msg.clone());
+                                        tick_codes.push(msg);
                                     }
                                     Err(e) => {
-                                        tick_codes.push(format!("{cur_tag}:err:{e}"));
+                                        let msg = format!("{cur_tag}:err:{e}");
+                                        neat_xmr_rofl::http::record_job_diag(hdr.job_id, msg.clone());
+                                        tick_codes.push(msg);
                                     }
                                 }
                             }
