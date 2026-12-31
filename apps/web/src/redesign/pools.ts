@@ -219,11 +219,11 @@ export const PRIVACY_POOLS: readonly PrivacyPoolSpec[] = [
     fee: "0.50% immutable SBF fee",
     feeSplit: "0.25% Treasury + 0.25% $Neat auto\u2011burn",
     summary:
-      "Unlink + Shield routes through Zcash Ironwood to sever your wallet before shielding into a Helius Privacy Ring. Confidential Shield deposits directly in ~400ms (amounts hidden, deposit wallets visible).",
+      "Unlink + Shield routes through Zcash Ironwood (8–24h recommended dwell) to sever your wallet before shielding into a Helius Privacy Ring. Direct Shield deposits in ~400ms (deposit amount & wallets visible on entry; post-deposit balances & Ring transfers are confidential).",
     facts: [
-      "Unlink + Shield: Zcash Ironwood unlinking → Helius shielded balance",
-      "Confidential Shield: direct ~400ms atomic Solana tx (amounts hidden)",
-      "Verifies recipient Helius User Registry PDA on-chain (fail-closed)",
+      "Unlink + Shield: Zcash Ironwood unlinking + 2-RPC TDX registry verification",
+      "Direct Shield: ~400ms atomic Solana deposit (entry public, post-deposit transfers confidential)",
+      "Zero browser IP → destination RPC lookup on Unlink + Shield",
       "Immutable SBF fee router · 50% auto-burns $Neat",
     ],
     outputs: [
@@ -234,7 +234,7 @@ export const PRIVACY_POOLS: readonly PrivacyPoolSpec[] = [
         icon: "/i/sol.png",
         mode: "helius-unlink",
         multiWallet: false,
-        eta: "30–90 min",
+        eta: "8–24 hrs",
       },
       {
         id: "helius-direct-shield",

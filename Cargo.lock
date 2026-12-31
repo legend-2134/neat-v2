@@ -2810,6 +2810,7 @@ name = "neat-zec-rofl"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "ark-bn254 0.5.0",
  "axum 0.7.9",
  "base64",
  "bip0039",
@@ -2820,6 +2821,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hkdf",
+ "light-poseidon 0.4.1",
  "ml-kem",
  "rand_core 0.6.4",
  "serde",

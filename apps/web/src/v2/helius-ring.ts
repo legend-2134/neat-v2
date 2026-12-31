@@ -1,13 +1,18 @@
 // Helius Solana Privacy Rings (Zolana SPP) native mainnet integration.
 // Zero external API key, zero prover dependency for proofless deposits:
-// - Reads on-chain User Registry PDA (`regy3WAe...`) to verify registration & extract `nullifier_pubkey`
+// - Reads on-chain User Registry PDA (`regy3WAe...`) across a 2-RPC Solana quorum (byte-identical)
+// - Validates canonical discriminator, owner, PDA bump, non-zero BN254 nullifier_pubkey & merge scheme
 // - Computes canonical BN254 `owner_hash = Poseidon(solanaOwnerIdentity(pk), nullifier_pubkey)`
-//   (verified 100/100 bit-for-bit against `helius-labs/privacy-rings` `poseidon-parity-v1.json`)
-// - Builds atomic 2-instruction Solana tx:
-//     1) Neat verified SBF Fee Router (`4SwB5a...EzyY`, 0.25% Treasury + 0.25% $Neat auto-burn)
-//     2) Helius Privacy Ring proofless `deposit` (tag 15, 78 bytes -> `ring1Ga...XANW`)
+//   (verified 100/100 bit-for-bit against `helius-labs/privacy-rings` `poseidon-parity-v1.json` & Rust `light-poseidon`)
+// - Builds atomic 4-instruction Solana tx (ComputeBudget + Neat verified SBF Fee Router + Helius deposit)
 
-import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import { poseidon2 } from "poseidon-lite";
 import { NEAT_BURN_COLLECTOR_SOL, NEAT_SBF_FEE_ROUTER_PROGRAM } from "./config";
 
@@ -25,7 +30,7 @@ export const HELIUS_USER_RECORD_SEED = "zolana/registry/v0";
 export const HELIUS_USER_RECORD_SIZE = 100;
 /** Neat Treasury wallet enforced by immutable SBF Fee Router `4SwB5a...EzyY`. */
 export const NEAT_TREASURY_SOL = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
-/** BN254 scalar field order — every canonical `owner_hash` must be strictly below this. */
+/** BN254 scalar field order — every canonical `owner_hash` and `nullifier_pubkey` must be strictly below this. */
 export const BN254_SCALAR_ORDER =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 /** Helius `InstructionTag::Deposit` discriminant byte. */
@@ -34,7 +39,12 @@ export const HELIUS_IX_TAG_DEPOSIT = 15;
 export const NEAT_SBF_IX_SPLIT_AND_ROUTE = 1;
 /** Minimum gross SOL deposit enforced by `neat-fee-router` (0.01 SOL). */
 export const HELIUS_MIN_SHIELD_LAMPORTS = 10_000_000n;
-/** Public Solana RPC fallbacks (all in CSP `connect-src`). */
+/** Required SOL buffer above `grossLamports` on payer for base fee + priority fee + rent-exempt floor. */
+export const HELIUS_PAYER_FEE_RENT_BUFFER_LAMPORTS = 1_000_000n;
+/** Compute budget defaults matching Helius SDK + Neat SBF Fee Router (~41k CU actual). */
+export const HELIUS_ATOMIC_CU_LIMIT = 120_000;
+export const HELIUS_ATOMIC_CU_PRICE_MICRO_LAMPORTS = 25_000;
+/** Independent Solana Mainnet RPC endpoints for 2-RPC quorum & failover (all in CSP `connect-src`). */
 export const DEFAULT_SOLANA_RPC_URLS = [
   "https://solana-rpc.publicnode.com",
   "https://api.mainnet-beta.solana.com",
@@ -141,29 +151,34 @@ export function computeHeliusOwnerHash(
   if (nullifierPubkey32.length !== 32) throw new Error("nullifierPubkey must be 32 bytes");
   const ownerIdentity = heliusSolanaOwnerIdentity(ownerPubkey32);
   const nullifierField = bytesToBigIntBE(nullifierPubkey32);
-  if (nullifierField >= BN254_SCALAR_ORDER) {
-    throw new Error("nullifierPubkey outside BN254 scalar field");
+  if (nullifierField === 0n || nullifierField >= BN254_SCALAR_ORDER) {
+    throw new Error("nullifierPubkey must be a non-zero canonical BN254 scalar");
   }
   const digest = poseidon2([ownerIdentity, nullifierField]);
   return bigIntToBytes32BE(digest);
 }
 
-/** Derives the canonical Helius User Registry PDA for a Solana wallet address. */
-export function deriveHeliusUserRecordPda(ownerAddress: string): PublicKey {
+/** Derives the canonical Helius User Registry PDA + canonical bump for a Solana wallet address. */
+export function deriveHeliusUserRecordPdaWithBump(ownerAddress: string): { pda: PublicKey; bump: number } {
   const owner = new PublicKey(ownerAddress.trim());
   const seedBytes = new TextEncoder().encode(HELIUS_USER_RECORD_SEED);
-  const [pda] = PublicKey.findProgramAddressSync(
+  const [pda, bump] = PublicKey.findProgramAddressSync(
     [seedBytes, owner.toBytes()],
     new PublicKey(HELIUS_USER_REGISTRY_PROGRAM_ID),
   );
-  return pda;
+  return { pda, bump };
 }
 
-/** Parses and validates a 100-byte on-chain Helius `UserRecord` account buffer. */
+export function deriveHeliusUserRecordPda(ownerAddress: string): PublicKey {
+  return deriveHeliusUserRecordPdaWithBump(ownerAddress).pda;
+}
+
+/** Parses and strictly validates a 100-byte on-chain Helius `UserRecord` account buffer. */
 export function parseHeliusUserRecord(
   data: Uint8Array,
   expectedOwner: string,
   pdaAddress: string,
+  expectedBump?: number,
 ): HeliusUserRecord {
   if (data.length !== HELIUS_USER_RECORD_SIZE) {
     throw new Error(`Invalid Helius UserRecord length: ${data.length}`);
@@ -177,9 +192,15 @@ export function parseHeliusUserRecord(
     throw new Error("Helius UserRecord owner mismatch");
   }
   const bump = data[33]!;
+  if (expectedBump !== undefined && bump !== expectedBump) {
+    throw new Error(`Helius UserRecord bump mismatch: got ${bump}, expected ${expectedBump}`);
+  }
   const nullifierPubkey = new Uint8Array(data.subarray(34, 66));
   const viewingPubkey = new Uint8Array(data.subarray(66, 99));
   const mergeEncryption = data[99]!;
+  if (mergeEncryption !== 0 && mergeEncryption !== 1) {
+    throw new Error(`Invalid Helius mergeEncryption scheme: ${mergeEncryption}`);
+  }
   const ownerHash = computeHeliusOwnerHash(ownerPk.toBytes(), nullifierPubkey);
   return {
     owner: ownerPk.toBase58(),
@@ -200,6 +221,33 @@ function decodeBase64(b64: string): Uint8Array {
   return out;
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
+
+async function singleSolanaRpcCall<T>(
+  url: string,
+  method: string,
+  params: unknown[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<T> {
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`RPC ${url} HTTP ${res.status}`);
+  const json = (await res.json()) as { result?: T; error?: { message?: string } };
+  if (json.error) throw new Error(json.error.message || "Solana RPC error");
+  return json.result as T;
+}
+
 async function solanaRpcCall<T>(
   method: string,
   params: unknown[],
@@ -209,24 +257,7 @@ async function solanaRpcCall<T>(
   let lastErr: unknown = new Error("Solana RPC unavailable");
   for (const url of rpcUrls) {
     try {
-      const res = await fetchImpl(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-        cache: "no-store",
-        credentials: "omit",
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) {
-        lastErr = new Error(`RPC ${url} HTTP ${res.status}`);
-        continue;
-      }
-      const json = (await res.json()) as { result?: T; error?: { message?: string } };
-      if (json.error) {
-        lastErr = new Error(json.error.message || "Solana RPC error");
-        continue;
-      }
-      return json.result as T;
+      return await singleSolanaRpcCall<T>(url, method, params, fetchImpl);
     } catch (err) {
       lastErr = err;
     }
@@ -235,25 +266,60 @@ async function solanaRpcCall<T>(
 }
 
 /**
- * Checks Solana mainnet on-chain whether `ownerAddress` has registered a Helius Privacy Ring
- * `UserRecord` PDA (`regy3WAe...`). Fail-closed: never guesses an `ownerHash`.
+ * Checks Solana mainnet across a **2-RPC quorum** whether `ownerAddress` has registered a Helius
+ * Privacy Ring `UserRecord` PDA (`regy3WAe...`). Requires byte-identical responses across independent
+ * RPCs when >= 2 RPC URLs are configured. Fail-closed on RPC mismatch or unregistration.
  */
 export async function lookupHeliusUserRecord(
   ownerAddress: string,
   opts?: { rpcUrls?: readonly string[]; fetchImpl?: typeof fetch },
 ): Promise<HeliusRegistryLookupResult> {
   const ownerPk = new PublicKey(ownerAddress.trim());
-  const pda = deriveHeliusUserRecordPda(ownerPk.toBase58());
-  const result = await solanaRpcCall<{
-    value: { data: [string, string]; owner: string } | null;
-  }>("getAccountInfo", [pda.toBase58(), { encoding: "base64" }], opts?.rpcUrls, opts?.fetchImpl);
+  const { pda, bump } = deriveHeliusUserRecordPdaWithBump(ownerPk.toBase58());
+  const urls = opts?.rpcUrls ?? DEFAULT_SOLANA_RPC_URLS;
+  const fetcher = opts?.fetchImpl ?? fetch;
+  const required = urls.length >= 2 ? 2 : 1;
 
-  const info = result?.value;
-  if (!info || info.owner !== HELIUS_USER_REGISTRY_PROGRAM_ID) {
+  const settled = await Promise.allSettled(
+    urls.map((u) =>
+      singleSolanaRpcCall<{ value: { data: [string, string]; owner: string } | null }>(
+        u,
+        "getAccountInfo",
+        [pda.toBase58(), { encoding: "base64", commitment: "finalized" }],
+        fetcher,
+      ),
+    ),
+  );
+
+  const found: Uint8Array[] = [];
+  let notRegistered = 0;
+  for (const s of settled) {
+    if (s.status !== "fulfilled") continue;
+    const info = s.value?.value;
+    if (!info || info.owner !== HELIUS_USER_REGISTRY_PROGRAM_ID) {
+      notRegistered++;
+      continue;
+    }
+    if (!Array.isArray(info.data) || info.data[1] !== "base64" || typeof info.data[0] !== "string") {
+      continue;
+    }
+    found.push(decodeBase64(info.data[0]));
+  }
+
+  if (notRegistered >= required && found.length === 0) {
     return { registered: false, owner: ownerPk.toBase58(), pda: pda.toBase58() };
   }
-  const raw = decodeBase64(info.data[0]);
-  const record = parseHeliusUserRecord(raw, ownerPk.toBase58(), pda.toBase58());
+  if (found.length < required) {
+    if (notRegistered > 0 && found.length > 0) {
+      throw new Error("SECURITY ALERT: Solana RPC quorum mismatch reading Helius User Registry");
+    }
+    throw new Error("Solana RPC quorum unavailable while checking Helius User Registry — please retry.");
+  }
+  const first = found[0]!;
+  if (!found.every((b) => bytesEqual(b, first))) {
+    throw new Error("SECURITY ALERT: Solana RPC quorum returned conflicting Helius UserRecord bytes");
+  }
+  const record = parseHeliusUserRecord(first, ownerPk.toBase58(), pda.toBase58(), bump);
   return { registered: true, record };
 }
 
@@ -269,6 +335,20 @@ export async function fetchHeliusPoolTvlSol(opts?: {
     opts?.fetchImpl,
   );
   return (res?.value ?? 0) / 1e9;
+}
+
+/** Fetches SOL balance in lamports using multi-RPC failover. */
+export async function fetchSolanaBalanceLamports(
+  address: string,
+  opts?: { rpcUrls?: readonly string[]; fetchImpl?: typeof fetch },
+): Promise<bigint> {
+  const res = await solanaRpcCall<{ value: number }>(
+    "getBalance",
+    [address, { commitment: "confirmed" }],
+    opts?.rpcUrls,
+    opts?.fetchImpl,
+  );
+  return BigInt(res?.value ?? 0);
 }
 
 /** Exact integer fee split matching immutable SBF Fee Router `4SwB5a...EzyY` (25 bps + 25 bps). */
@@ -325,7 +405,8 @@ export function buildHeliusSolDepositInstruction(params: {
   if (params.ownerHash.length !== 32) {
     throw new Error("ownerHash must be 32 bytes");
   }
-  if (bytesToBigIntBE(params.ownerHash) >= BN254_SCALAR_ORDER) {
+  const ohField = bytesToBigIntBE(params.ownerHash);
+  if (ohField === 0n || ohField >= BN254_SCALAR_ORDER) {
     throw new Error("ownerHash outside BN254 scalar field");
   }
   if (params.amountLamports <= 0n) {
@@ -364,8 +445,9 @@ export function buildHeliusSolDepositInstruction(params: {
 
 /**
  * Builds ONE atomic Solana transaction:
- *   Ix 1: Neat verified SBF Fee Router (0.25% Treasury + 0.25% $Neat auto-burn)
- *   Ix 2: Helius Privacy Ring proofless SOL deposit (99.50% net -> recipient's shielded balance)
+ *   Ix 0-1: ComputeBudget (`SetComputeUnitLimit` + `SetComputeUnitPrice`)
+ *   Ix 2:   Neat verified SBF Fee Router (0.25% Treasury + 0.25% $Neat auto-burn)
+ *   Ix 3:   Helius Privacy Ring proofless SOL deposit (99.50% net -> recipient's shielded balance)
  */
 export function buildAtomicNeatHeliusShieldTx(params: {
   payer: PublicKey;
@@ -375,6 +457,10 @@ export function buildAtomicNeatHeliusShieldTx(params: {
   recentBlockhash: string;
 }): { tx: Transaction; split: HeliusShieldFeeBreakdown } {
   const split = computeHeliusShieldSplit(params.grossLamports);
+  const cuLimitIx = ComputeBudgetProgram.setComputeUnitLimit({ units: HELIUS_ATOMIC_CU_LIMIT });
+  const cuPriceIx = ComputeBudgetProgram.setComputeUnitPrice({
+    microLamports: HELIUS_ATOMIC_CU_PRICE_MICRO_LAMPORTS,
+  });
   const feeIx = buildNeatFeeRouterSelfSplitInstruction(params.payer, params.grossLamports);
   const depIx = buildHeliusSolDepositInstruction({
     depositor: params.payer,
@@ -385,11 +471,11 @@ export function buildAtomicNeatHeliusShieldTx(params: {
   const tx = new Transaction();
   tx.feePayer = params.payer;
   tx.recentBlockhash = params.recentBlockhash;
-  tx.add(feeIx, depIx);
+  tx.add(cuLimitIx, cuPriceIx, feeIx, depIx);
   return { tx, split };
 }
 
-/** Fetches a fresh Solana mainnet blockhash for atomic shield signing. */
+/** Fetches a fresh Solana mainnet blockhash using multi-RPC failover. */
 export async function fetchSolanaLatestBlockhash(opts?: {
   rpcUrls?: readonly string[];
   fetchImpl?: typeof fetch;
@@ -402,4 +488,29 @@ export async function fetchSolanaLatestBlockhash(opts?: {
   );
   if (!res?.value?.blockhash) throw new Error("Failed to fetch Solana blockhash");
   return res.value.blockhash;
+}
+
+/** Polls Solana RPC until `sig` reaches `confirmed` or `finalized` with `err === null`. */
+export async function awaitSolanaTxConfirmed(
+  sig: string,
+  opts?: { rpcUrls?: readonly string[]; fetchImpl?: typeof fetch; maxPolls?: number; pollMs?: number },
+): Promise<"confirmed" | "failed" | "timeout"> {
+  const maxPolls = opts?.maxPolls ?? 30;
+  const pollMs = opts?.pollMs ?? 1500;
+  for (let i = 0; i < maxPolls; i++) {
+    try {
+      const res = await solanaRpcCall<{
+        value: ({ err: unknown; confirmationStatus?: string } | null)[];
+      }>("getSignatureStatuses", [[sig], { searchTransactionHistory: true }], opts?.rpcUrls, opts?.fetchImpl);
+      const st = res?.value?.[0];
+      if (st) {
+        if (st.err !== null && st.err !== undefined) return "failed";
+        if (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized") {
+          return "confirmed";
+        }
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return "timeout";
 }

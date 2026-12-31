@@ -7,6 +7,7 @@ description = "Neat v4.0 High-Volume Zcash Ironwood (NU8 / ZIP-326 / ZIP-320 TEX
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+ark-bn254 = "0.5.0"
 axum = "0.7"
 base64 = "0.22"
 bip0039 = "0.14"
@@ -17,6 +18,7 @@ deoxysii = "0.2.5"
 ed25519-dalek = { version = "2.1", features = ["zeroize"] }
 hex = "0.4"
 hkdf = "0.12"
+light-poseidon = "0.4.1"
 ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }

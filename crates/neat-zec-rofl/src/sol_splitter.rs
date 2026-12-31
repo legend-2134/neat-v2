@@ -24,6 +24,8 @@ pub const NEAT_TREASURY_SOL_ADDR: &str = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGH
 pub const NEAT_BURN_COLLECTOR_SOL_ADDR: &str = "4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k";
 /// Solana System Program ID (`11111111111111111111111111111111` = 32 zero bytes).
 pub const SOLANA_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+/// Solana ComputeBudget Program ID (`ComputeBudget111111111111111111111111111111`).
+pub const SOLANA_COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
 /// Helius Solana Privacy Program (Zolana SPP) on Solana Mainnet.
 pub const HELIUS_SPR_PROGRAM_ID: &str = "ring1GaLCuJnkUMVkX2JeZLTTX17wKsV4fZmPVzXANW";
 /// Helius Default Ring State Merkle Tree on Solana Mainnet.
@@ -32,6 +34,10 @@ pub const HELIUS_STATE_TREE_ADDR: &str = "777pvSGe5LaBd9nCczvE2FXEauiwtfGJ5XRpjK
 pub const HELIUS_SOL_INTERFACE_ADDR: &str = "CiNmas621VuyofiDSrEPfTXHKrdZuB6jMKECyNiMpLXE";
 /// Helius `InstructionTag::Deposit` discriminant byte.
 pub const HELIUS_IX_TAG_DEPOSIT: u8 = 15;
+/// Compute unit limit for ComputeBudget + Helius proofless deposit (~38k CU actual).
+pub const HELIUS_DEPOSIT_CU_LIMIT: u32 = 100_000;
+/// Default priority fee (25,000 microlamports/CU = 2,500 lamports at 100k CU).
+pub const HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS: u64 = 25_000;
 
 pub const NEAT_TREASURY_FEE_BPS: u64 = 25;
 pub const NEAT_BURN_FEE_BPS: u64 = 25;
@@ -380,21 +386,36 @@ pub fn build_signed_sol_fee_split_tx(
     Ok((tx, alloc))
 }
 
-/// Build a clean single-output `Wallet B` payout transaction with ZERO static Neat fee-sink tags
-/// in the transaction (eliminates Neon H1 `Wallet B` tagging).
-pub fn build_signed_sol_clean_payout_tx(
+/// Build a clean single-output `Wallet B` payout transaction with ZERO static Neat fee-sink tags.
+/// When `dest_already_rent_exempt` is true, allows sweeping any balance `> 5_000` lamports cleanly.
+pub fn build_signed_sol_clean_payout_tx_flexible(
     payer: &JobSolIngressKey,
     recent_blockhash: &[u8; 32],
     payout_lamports: u64,
     wallet_b_addr: &str,
+    dest_already_rent_exempt: bool,
 ) -> Result<(Vec<u8>, u64), &'static str> {
-    if payout_lamports < SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS) {
+    let min_bal = if dest_already_rent_exempt {
+        SOLANA_BASE_TX_FEE_LAMPORTS.saturating_add(1)
+    } else {
+        SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS)
+    };
+    if payout_lamports < min_bal {
         return Err("payout_below_rent_exempt_minimum");
     }
     let dest = decode_solana_pubkey(wallet_b_addr)?;
     let net_lamports = payout_lamports - SOLANA_BASE_TX_FEE_LAMPORTS;
     let tx = build_system_transfer_tx(payer, recent_blockhash, &[(dest, net_lamports)])?;
     Ok((tx, net_lamports))
+}
+
+pub fn build_signed_sol_clean_payout_tx(
+    payer: &JobSolIngressKey,
+    recent_blockhash: &[u8; 32],
+    payout_lamports: u64,
+    wallet_b_addr: &str,
+) -> Result<(Vec<u8>, u64), &'static str> {
+    build_signed_sol_clean_payout_tx_flexible(payer, recent_blockhash, payout_lamports, wallet_b_addr, false)
 }
 
 /// Build an atomic on-chain SBF `neat-fee-router` fee deduction tx (`0.25%` Treasury + `0.25%` Buyback),
@@ -409,17 +430,35 @@ pub fn build_signed_sol_fee_only_tx(
     Ok((tx, alloc))
 }
 
-/// Build a signed Helius Solana Privacy Ring proofless Native SOL `deposit` transaction
-/// (`InstructionTag::Deposit = 15`, 78 bytes) depositing `deposit_lamports - 5_000` straight
-/// from a fresh unlinked TDX exit EOA into the recipient's Helius shielded balance.
+/// Computes exact Solana fee (`base + ceil(cu_limit * cu_price / 1_000_000)`) so sweeping
+/// `deposit_lamports - total_fee` drains the ephemeral exit EOA to **exact `0` lamports** (zero rent cliff!).
+pub fn compute_helius_deposit_total_fee(cu_limit: u32, cu_price_micro_lamports: u64) -> Result<u64, &'static str> {
+    let prod = (cu_limit as u128)
+        .checked_mul(cu_price_micro_lamports as u128)
+        .ok_or("helius_fee_overflow")?;
+    let prio = prod.saturating_add(999_999) / 1_000_000u128;
+    let prio_u64 = u64::try_from(prio).map_err(|_| "helius_fee_overflow")?;
+    SOLANA_BASE_TX_FEE_LAMPORTS
+        .checked_add(prio_u64)
+        .ok_or("helius_fee_overflow")
+}
+
+/// Build a signed 3-instruction Solana transaction matching upstream Helius SDK shape:
+///   Ix 0: `ComputeBudget::SetComputeUnitLimit(cu_limit)`
+///   Ix 1: `ComputeBudget::SetComputeUnitPrice(cu_price_micro_lamports)`
+///   Ix 2: Helius Privacy Ring proofless Native SOL `deposit` (`tag = 15`, 78 bytes)
+/// Deposits `deposit_lamports - total_fee` so the exit EOA drains cleanly to exact `0` lamports.
 pub fn build_signed_helius_sol_deposit_tx(
     payer: &JobSolIngressKey,
     recent_blockhash: &[u8; 32],
     deposit_lamports: u64,
     recipient_sol_addr: &str,
     owner_hash: &[u8; 32],
-) -> Result<(Vec<u8>, u64), &'static str> {
-    if deposit_lamports < SOLANA_BASE_TX_FEE_LAMPORTS.saturating_add(100_000) {
+    cu_limit: u32,
+    cu_price_micro_lamports: u64,
+) -> Result<(Vec<u8>, u64, String), &'static str> {
+    let total_fee = compute_helius_deposit_total_fee(cu_limit, cu_price_micro_lamports)?;
+    if deposit_lamports < total_fee.saturating_add(100_000) {
         return Err("helius_deposit_too_small");
     }
     if *owner_hash == [0u8; 32] || *owner_hash >= crate::pq_crypto::BN254_SCALAR_ORDER_BE {
@@ -429,7 +468,8 @@ pub fn build_signed_helius_sol_deposit_tx(
     let tree_pk = decode_solana_pubkey(HELIUS_STATE_TREE_ADDR)?;
     let sol_if_pk = decode_solana_pubkey(HELIUS_SOL_INTERFACE_ADDR)?;
     let spp_pk = decode_solana_pubkey(HELIUS_SPR_PROGRAM_ID)?;
-    let net_lamports = deposit_lamports - SOLANA_BASE_TX_FEE_LAMPORTS;
+    let cb_pk = decode_solana_pubkey(SOLANA_COMPUTE_BUDGET_PROGRAM_ID)?;
+    let net_lamports = deposit_lamports - total_fee;
 
     // Legacy Solana Message account key ordering:
     //   [0] payer (writable signer)
@@ -437,12 +477,14 @@ pub fn build_signed_helius_sol_deposit_tx(
     //   [2] sol_interface (writable non-signer)
     //   [3] system_program (readonly non-signer)
     //   [4] spp_program (readonly non-signer)
+    //   [5] compute_budget_program (readonly non-signer)
     let keys = [
         payer.pubkey_bytes,
         tree_pk,
         sol_if_pk,
         SOLANA_SYSTEM_PROGRAM_ID,
         spp_pk,
+        cb_pk,
     ];
 
     let mut ix_data = Vec::with_capacity(78);
@@ -457,11 +499,11 @@ pub fn build_signed_helius_sol_deposit_tx(
     ix_data.push(0); // memo = None
     debug_assert_eq!(ix_data.len(), 78);
 
-    let mut msg = Vec::with_capacity(3 + 1 + 5 * 32 + 32 + 1 + 1 + 6 + 2 + 78);
-    // Header: num_required_signatures=1, num_readonly_signed=0, num_readonly_unsigned=2
+    let mut msg = Vec::with_capacity(3 + 1 + 6 * 32 + 32 + 1 + 32 + 90);
+    // Header: num_required_signatures=1, num_readonly_signed=0, num_readonly_unsigned=3
     msg.push(1);
     msg.push(0);
-    msg.push(2);
+    msg.push(3);
 
     push_short_vec_u16(&mut msg, keys.len());
     for k in &keys {
@@ -469,10 +511,25 @@ pub fn build_signed_helius_sol_deposit_tx(
     }
     msg.extend_from_slice(recent_blockhash);
 
-    // 1 instruction targeting `spp_program` (idx 4)
-    // Account order expected by `DepositAccounts::validate_and_parse`:
-    //   [tree (1), depositor (0), spp_program (4), system_program (3), sol_interface (2)]
-    push_short_vec_u16(&mut msg, 1);
+    // 3 instructions: SetComputeUnitLimit, SetComputeUnitPrice, Helius Deposit
+    push_short_vec_u16(&mut msg, 3);
+
+    // Ix 0: ComputeBudget::SetComputeUnitLimit (tag 2, u32 LE)
+    msg.push(5); // compute_budget_program idx
+    push_short_vec_u16(&mut msg, 0); // 0 accounts
+    push_short_vec_u16(&mut msg, 5);
+    msg.push(2u8);
+    msg.extend_from_slice(&cu_limit.to_le_bytes());
+
+    // Ix 1: ComputeBudget::SetComputeUnitPrice (tag 3, u64 LE)
+    msg.push(5); // compute_budget_program idx
+    push_short_vec_u16(&mut msg, 0); // 0 accounts
+    push_short_vec_u16(&mut msg, 9);
+    msg.push(3u8);
+    msg.extend_from_slice(&cu_price_micro_lamports.to_le_bytes());
+
+    // Ix 2: Helius Privacy Ring Deposit (`spp_program` idx 4)
+    // Accounts: [tree (1), depositor (0), spp_program (4), system_program (3), sol_interface (2)]
     msg.push(4);
     push_short_vec_u16(&mut msg, 5);
     msg.push(1);
@@ -484,11 +541,12 @@ pub fn build_signed_helius_sol_deposit_tx(
     msg.extend_from_slice(&ix_data);
 
     let sig = payer.signing_key().sign(&msg).to_bytes();
+    let sig_b58 = bs58::encode(sig).into_string();
     let mut tx = Vec::with_capacity(1 + 64 + msg.len());
     push_short_vec_u16(&mut tx, 1);
     tx.extend_from_slice(&sig);
     tx.extend_from_slice(&msg);
-    Ok((tx, net_lamports))
+    Ok((tx, net_lamports, sig_b58))
 }
 
 /// Build a signed compliance-abort refund transaction returning `100%` of `deposit_lamports - 5000`

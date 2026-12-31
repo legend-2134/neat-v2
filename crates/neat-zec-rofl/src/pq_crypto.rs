@@ -397,6 +397,7 @@ pub fn seal_hybrid_pq(
 
 /// Sealed client job payload for `neat-zec-rofl` (decrypted strictly inside TDX enclave RAM).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZecJobPayload {
     pub version: u8,
     pub job_id_hex: String,
@@ -407,10 +408,10 @@ pub struct ZecJobPayload {
     /// Mode B (`sol_zec_sol`): User's destination Solana wallet address (base58, 32B).
     #[serde(default)]
     pub dest_sol_address: Option<String>,
-    /// Optional Helius Solana Privacy Ring canonical 32-byte BN254 `owner_hash` hex (`0x...`)
-    /// for Unlink + Shield (`SOL -> Zcash Ironwood -> Helius Privacy Ring`).
+    /// Mode B Unlink + Shield: enclave resolves recipient's Helius UserRecord PDA via 2-RPC quorum
+    /// and computes canonical BN254 `owner_hash` strictly inside Intel TDX (zero client trust!).
     #[serde(default)]
-    pub helius_ring_owner_hash_hex: Option<String>,
+    pub exit_to_helius_ring: bool,
     /// User's PQ recovery X25519 public key (32B hex) for self-custodial per-job ZEC wallet WAL!
     pub user_recovery_x25519_pubkey_hex: String,
     /// User's PQ recovery ML-KEM-768 public key (1184B hex).
@@ -470,8 +471,12 @@ pub const BN254_SCALAR_ORDER_BE: [u8; 32] = [
 ];
 
 pub fn parse_helius_owner_hash_hex(hex_str: &str) -> Result<[u8; 32], &'static str> {
-    let raw = hex::decode(hex_str.trim().trim_start_matches("0x"))
-        .map_err(|_| "bad_helius_owner_hash_hex")?;
+    let trimmed = hex_str.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let raw = hex::decode(stripped).map_err(|_| "bad_helius_owner_hash_hex")?;
     if raw.len() != 32 {
         return Err("bad_helius_owner_hash_len");
     }
@@ -494,7 +499,7 @@ pub fn validate_zec_job_payload(job_id: &[u8; 32], job: &ZecJobPayload) -> Resul
     let _ = parse_user_recovery_pk(job)?;
     match job.mode {
         ZecRouteMode::SolToZec => {
-            if job.helius_ring_owner_hash_hex.is_some() {
+            if job.exit_to_helius_ring {
                 return Err("helius_ring_requires_sol_zec_sol");
             }
             let u1 = job
@@ -509,9 +514,6 @@ pub fn validate_zec_job_payload(job_id: &[u8; 32], job: &ZecJobPayload) -> Resul
                 .as_deref()
                 .ok_or("missing_dest_sol_address")?;
             let _ = validate_solana_pubkey_base58(sol)?;
-            if let Some(ref oh) = job.helius_ring_owner_hash_hex {
-                let _ = parse_helius_owner_hash_hex(oh)?;
-            }
         }
     }
     Ok(())

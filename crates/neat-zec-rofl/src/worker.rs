@@ -49,7 +49,24 @@ pub struct ExitLegExecState {
     pub refunded_once: bool,
     #[serde(default)]
     pub refund_min_zats: u64,
+    /// CSPRNG dwell gate (`now + 60..=900s`) between 1Click arrival on `exit_eoa` and Helius shield tx.
+    #[serde(default)]
+    pub helius_shield_not_before_unix: u64,
+    /// Persisted in-flight Helius deposit tx signature (prevents competing 2-tx race on congestion timeout).
+    #[serde(default)]
+    pub helius_pending_sig: String,
+    #[serde(default)]
+    pub helius_pending_since_unix: u64,
     pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitLegSettleOutcome {
+    Pending,
+    ScheduleHeliusJitter(u64),
+    PendingWithSig { sig: String, since_unix: u64 },
+    ClearPendingSig,
+    Settled { lamports: u64, sig: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,17 +442,21 @@ pub trait ZecExecutionPort {
         is_final_drain: bool,
     ) -> Result<(String, String), &'static str>;
 
-    /// Polls 1Click egress `t1` deposit. When `helius_owner_hash` is `Some`, sweeps the landed Native SOL
-    /// from the per-leg unlinked `exit_eoa_sol_addr` directly into Helius Privacy Rings (`ring1Ga...`)
-    /// for `dest_sol_addr` (`Unlink + Shield`). Returns `Ok(Some((lamports, sol_out_sig)))` when settled.
+    /// Polls 1Click egress `t1` deposit. When `exit_to_helius_ring` is true, applies 60–900s CSPRNG
+    /// exit-EOA jitter, verifies recipient Helius UserRecord PDA via 2-RPC quorum inside TDX, and
+    /// sweeps Native SOL from `exit_eoa_sol_addr` into Helius Privacy Rings (`ring1Ga...`).
     fn settle_solana_exit_leg_if_arrived(
         &mut self,
         job_id: &[u8; 32],
         leg_index: u8,
         oneclick_out_t1: &str,
         dest_sol_addr: &str,
-        helius_owner_hash: Option<&[u8; 32]>,
-    ) -> Result<Option<(u64, String)>, &'static str>;
+        exit_to_helius_ring: bool,
+        now_unix: u64,
+        helius_shield_not_before_unix: u64,
+        helius_pending_sig: &str,
+        helius_pending_since_unix: u64,
+    ) -> Result<ExitLegSettleOutcome, &'static str>;
 
     /// Securely deletes per-job Zcash wallet directory after completion.
     fn wipe_per_job_ironwood_wallet(&mut self, job_id: &[u8; 32]);
@@ -648,6 +669,9 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                             sol_out_sig: String::new(),
                             refunded_once: false,
                             refund_min_zats: 0,
+                            helius_shield_not_before_unix: 0,
+                            helius_pending_sig: String::new(),
+                            helius_pending_since_unix: 0,
                             completed: false,
                         });
                     }
@@ -679,10 +703,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                 .dest_sol_address
                 .as_deref()
                 .ok_or("missing_dest_sol_address")?;
-            let helius_owner_hash = match job.helius_ring_owner_hash_hex.as_deref() {
-                Some(h) => Some(crate::pq_crypto::parse_helius_owner_hash_hex(h)?),
-                None => None,
-            };
+            let exit_to_helius_ring = job.exit_to_helius_ring;
             let mut progressed = false;
 
             let incomplete_count = legs.iter().filter(|l| !l.completed).count();
@@ -732,10 +753,10 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         }
                         leg.refund_u1_addr = div_u1;
                     }
-                    // For Unlink + Shield (`helius_owner_hash.is_some()`), 1Click delivers Native SOL
+                    // For Unlink + Shield (`exit_to_helius_ring`), 1Click delivers Native SOL
                     // to our fresh per-leg TDX `exit_eoa_sol_addr`, which then executes the proofless
-                    // Helius Privacy Ring deposit into `dest_sol`'s shielded balance.
-                    let egress_recipient = if helius_owner_hash.is_some() {
+                    // Helius Privacy Ring deposit into `dest_sol`'s shielded balance after CSPRNG jitter.
+                    let egress_recipient = if exit_to_helius_ring {
                         leg.exit_eoa_sol_addr.as_str()
                     } else {
                         dest_sol
@@ -797,16 +818,39 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     leg.leg_index,
                     &leg.oneclick_out_t1,
                     dest_sol,
-                    helius_owner_hash.as_ref(),
+                    exit_to_helius_ring,
+                    ctx.now_unix,
+                    leg.helius_shield_not_before_unix,
+                    &leg.helius_pending_sig,
+                    leg.helius_pending_since_unix,
                 ) {
-                    Ok(Some((rec_zats, sol_sig))) => {
-                        leg.omni_zec_received_zats = rec_zats;
-                        leg.sol_out_sig = sol_sig;
+                    Ok(ExitLegSettleOutcome::Settled { lamports, sig }) => {
+                        leg.omni_zec_received_zats = lamports;
+                        leg.sol_out_sig = sig;
+                        leg.helius_pending_sig.clear();
+                        leg.helius_pending_since_unix = 0;
                         leg.completed = true;
                         progressed = true;
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(ExitLegSettleOutcome::ScheduleHeliusJitter(not_before)) => {
+                        leg.helius_shield_not_before_unix = not_before;
+                        progressed = true;
+                        break;
+                    }
+                    Ok(ExitLegSettleOutcome::PendingWithSig { sig, since_unix }) => {
+                        leg.helius_pending_sig = sig;
+                        leg.helius_pending_since_unix = since_unix;
+                        progressed = true;
+                        break;
+                    }
+                    Ok(ExitLegSettleOutcome::ClearPendingSig) => {
+                        leg.helius_pending_sig.clear();
+                        leg.helius_pending_since_unix = 0;
+                        progressed = true;
+                        break;
+                    }
+                    Ok(ExitLegSettleOutcome::Pending) => {}
                     Err("oneclick_egress_refunded") => {
                         // 1Click refunded ZEC back to our diversified `refund_u1_addr` inside the same
                         // per-job Ironwood wallet: record `refund_min_zats` (original leg minus up to
@@ -821,6 +865,9 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         leg.oneclick_out_tex1.clear();
                         leg.zec_tex_hop1_txid.clear();
                         leg.zec_tex_hop2_txid.clear();
+                        leg.helius_shield_not_before_unix = 0;
+                        leg.helius_pending_sig.clear();
+                        leg.helius_pending_since_unix = 0;
                         leg.refunded_once = true;
                         progressed = true;
                         break;

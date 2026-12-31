@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::appd::XmrAppdClient;
+use crate::helius_ring::fetch_verified_helius_owner_hash_quorum;
 use crate::planner::{
     select_ingress_rail, ZecIngressRail, OMNI_ZEC_SOL_MINT, ONE_CLICK_NATIVE_ZEC_ASSET,
     ONE_CLICK_OMNI_ZEC_SPL_ASSET, ONE_CLICK_SOL_ASSET, WSOL_MINT,
@@ -38,14 +39,17 @@ use crate::sapphire_queue::{
     encode_submit_job, encode_verify_read_auth, PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
 };
 use crate::sol_splitter::{
-    build_signed_helius_sol_deposit_tx, build_signed_sol_clean_payout_tx,
+    build_signed_helius_sol_deposit_tx, build_signed_sol_clean_payout_tx_flexible,
     build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx,
-    build_signed_sol_origin_refund_tx, EnclaveSolIngressSeed, JobSolIngressKey,
+    build_signed_sol_origin_refund_tx, compute_helius_deposit_total_fee, EnclaveSolIngressSeed,
+    JobSolIngressKey, HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS, HELIUS_DEPOSIT_CU_LIMIT,
+    HELIUS_SOL_INTERFACE_ADDR, HELIUS_SPR_PROGRAM_ID, HELIUS_STATE_TREE_ADDR,
     NEAT_FEE_ROUTER_PROGRAM_ID, NEAT_TOTAL_FEE_BPS, PREV_NEAT_FEE_ROUTER_PROGRAM_ID,
     SOLANA_BASE_TX_FEE_LAMPORTS, SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
 };
 use crate::worker::{
-    SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort, ZEC_MIN_DEPOSIT_LAMPORTS,
+    ExitLegSettleOutcome, SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort,
+    ZEC_MIN_DEPOSIT_LAMPORTS,
 };
 use crate::zcash_addr::{t1_to_tex1, validate_shielded_ironwood_u1};
 
@@ -601,15 +605,50 @@ impl LiveZecExecutionDriver {
         decode_sol_pubkey_32(bh_str)
     }
 
-    fn send_and_confirm_sol_tx(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
+    fn send_and_confirm_sol_tx_classified(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw_tx);
-        let sig_val = json_rpc_post(
-            &self.solana_rpc_urls,
-            "sendTransaction",
-            json!([b64, {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed", "maxRetries": 0}]),
-            15,
-        )?;
-        let sig = sig_val.as_str().ok_or("sol_send_bad_sig")?.to_string();
+        let agent = http_agent(15);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": [b64, {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed", "maxRetries": 0}]
+        });
+
+        let mut sent_sig: Option<String> = None;
+        let mut saw_preflight_err = false;
+        for url in &self.solana_rpc_urls {
+            let Ok(resp) = agent
+                .post(url)
+                .set("Content-Type", "application/json")
+                .send_json(body.clone())
+            else {
+                continue;
+            };
+            let Ok(v) = resp.into_json::<Value>() else {
+                continue;
+            };
+            if let Some(err_obj) = v.get("error") {
+                let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                if code == -32002 || err_obj.pointer("/data/err").is_some() {
+                    saw_preflight_err = true;
+                }
+                continue;
+            }
+            if let Some(sig) = v.get("result").and_then(|s| s.as_str()) {
+                sent_sig = Some(sig.to_string());
+                break;
+            }
+        }
+
+        let Some(sig) = sent_sig else {
+            return Err(if saw_preflight_err {
+                "sol_tx_preflight_rejected"
+            } else {
+                "sol_rpc_unavailable"
+            });
+        };
+
         for _ in 0..25 {
             std::thread::sleep(Duration::from_millis(1200));
             if let Ok(st) = json_rpc_post(
@@ -632,7 +671,6 @@ impl LiveZecExecutionDriver {
                     }
                 }
             }
-            // Rebroadcast across RPC endpoints until confirmed (prevents public RPC leader drops)
             let _ = json_rpc_post(
                 &self.solana_rpc_urls,
                 "sendTransaction",
@@ -641,6 +679,86 @@ impl LiveZecExecutionDriver {
             );
         }
         Err("sol_tx_confirm_timeout")
+    }
+
+    fn fetch_helius_priority_fee_micro_lamports(&self) -> u64 {
+        let Ok(res) = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getRecentPrioritizationFees",
+            json!([[HELIUS_STATE_TREE_ADDR, HELIUS_SOL_INTERFACE_ADDR]]),
+            8,
+        ) else {
+            return HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS;
+        };
+        let mut fees: Vec<u64> = res
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.get("prioritizationFee").and_then(|f| f.as_u64()))
+                    .filter(|&f| f > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if fees.is_empty() {
+            return HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS;
+        }
+        fees.sort_unstable();
+        let p75 = fees[(fees.len() * 3) / 4];
+        p75.clamp(10_000, 500_000)
+    }
+
+    /// Strictly verifies whether `exit_addr` ALREADY signed a confirmed (`err == null`) transaction
+    /// invoking `HELIUS_SPR_PROGRAM_ID` or transferring SOL to `dest_sol_addr` (fixes P0-3!).
+    fn find_confirmed_exit_sweep_sig(&self, exit_addr: &str, dest_sol_addr: &str) -> Option<String> {
+        let sigs = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getSignaturesForAddress",
+            json!([exit_addr, {"limit": 10, "commitment": "confirmed"}]),
+            10,
+        )
+        .ok()?;
+        let arr = sigs.as_array()?;
+        for item in arr {
+            if !item.get("err").is_none_or(Value::is_null) {
+                continue;
+            }
+            let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            let Ok(tx) = json_rpc_post(
+                &self.solana_rpc_urls,
+                "getTransaction",
+                json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]),
+                10,
+            ) else {
+                continue;
+            };
+            if tx.is_null() || !tx.pointer("/meta/err").is_none_or(Value::is_null) {
+                continue;
+            }
+            let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|a| a.as_array()) else {
+                continue;
+            };
+            let fee_payer = keys
+                .first()
+                .and_then(|k| k.get("pubkey").and_then(|s| s.as_str()).or_else(|| k.as_str()))
+                .unwrap_or("");
+            if fee_payer != exit_addr {
+                continue;
+            }
+            let touches_helius_or_dest = keys.iter().any(|k| {
+                let pk = k.get("pubkey").and_then(|s| s.as_str()).or_else(|| k.as_str()).unwrap_or("");
+                pk == HELIUS_SPR_PROGRAM_ID || pk == dest_sol_addr
+            });
+            if touches_helius_or_dest {
+                return Some(sig.to_string());
+            }
+        }
+        None
+    }
+
+    fn send_and_confirm_sol_tx(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
+        self.send_and_confirm_sol_tx_classified(raw_tx)
     }
 
     fn get_spl_balance_zats(&self, owner: &[u8; 32], mint: &[u8; 32]) -> Result<u64, &'static str> {
@@ -1581,8 +1699,44 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         leg_index: u8,
         oneclick_out_t1: &str,
         dest_sol_addr: &str,
-        helius_owner_hash: Option<&[u8; 32]>,
-    ) -> Result<Option<(u64, String)>, &'static str> {
+        exit_to_helius_ring: bool,
+        now_unix: u64,
+        helius_shield_not_before_unix: u64,
+        helius_pending_sig: &str,
+        helius_pending_since_unix: u64,
+    ) -> Result<ExitLegSettleOutcome, &'static str> {
+        // 0. If a previous Helius deposit tx timed out confirming, poll IT first instead of minting a
+        //    competing 2nd tx while its blockhash is still live (fixes P1-1 congestion race!).
+        if exit_to_helius_ring && !helius_pending_sig.is_empty() {
+            if let Ok(st) = json_rpc_post(
+                &self.solana_rpc_urls,
+                "getSignatureStatuses",
+                json!([[helius_pending_sig], {"searchTransactionHistory": true}]),
+                10,
+            ) {
+                if let Some(entry) = st.pointer("/value/0") {
+                    if !entry.is_null() {
+                        if !entry.get("err").is_none_or(Value::is_null) {
+                            return Ok(ExitLegSettleOutcome::ClearPendingSig);
+                        }
+                        if matches!(
+                            entry.get("confirmationStatus").and_then(|s| s.as_str()),
+                            Some("confirmed" | "finalized")
+                        ) {
+                            return Ok(ExitLegSettleOutcome::Settled {
+                                lamports: 0,
+                                sig: helius_pending_sig.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            if now_unix < helius_pending_since_unix.saturating_add(95) {
+                return Ok(ExitLegSettleOutcome::Pending);
+            }
+            return Ok(ExitLegSettleOutcome::ClearPendingSig);
+        }
+
         let st_url = format!(
             "{}/v0/status?depositAddress={}",
             self.oneclick_api_base.trim_end_matches('/'),
@@ -1607,69 +1761,114 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     .unwrap_or("oneclick_direct_sol_settled")
                     .to_string();
 
-                let Some(owner_hash) = helius_owner_hash else {
-                    return Ok(Some((lamports_out, sol_sig)));
-                };
+                if !exit_to_helius_ring {
+                    return Ok(ExitLegSettleOutcome::Settled {
+                        lamports: lamports_out,
+                        sig: sol_sig,
+                    });
+                }
 
-                // Unlink + Shield (`SOL -> Zcash Ironwood -> Helius Privacy Ring`):
-                // Sweep Native SOL from our fresh per-leg TDX `exit_eoa_sol_addr` directly into
-                // Helius Privacy Rings (`ring1Ga...XANW`) for `dest_sol_addr`.
+                // 1. CSPRNG 60..=900s dwell jitter between 1Click arrival & Helius deposit (fixes P0-4!).
+                if helius_shield_not_before_unix == 0 {
+                    let jitter_secs = 60u64 + (OsRng.next_u64() % 841u64);
+                    return Ok(ExitLegSettleOutcome::ScheduleHeliusJitter(
+                        now_unix.saturating_add(jitter_secs),
+                    ));
+                }
+                if now_unix < helius_shield_not_before_unix {
+                    return Ok(ExitLegSettleOutcome::Pending);
+                }
+
+                // 2. Unlink + Shield: derive per-leg ephemeral TDX exit EOA and check fresh balance.
                 let sk = self.derive_exit_signing_key(job_id, leg_index)?;
                 let exit_key = JobSolIngressKey::from_secret_bytes(sk.to_bytes());
                 let exit_addr = exit_key.address_base58();
                 let bal = self.get_sol_balance(&exit_addr)?;
 
-                if bal < SOLANA_BASE_TX_FEE_LAMPORTS.saturating_add(100_000) {
-                    if let Ok(sigs) = json_rpc_post(
-                        &self.solana_rpc_urls,
-                        "getSignaturesForAddress",
-                        json!([&exit_addr, {"limit": 5, "commitment": "confirmed"}]),
-                        10,
-                    ) {
-                        if let Some(arr) = sigs.as_array() {
-                            if arr.len() >= 2 {
-                                let prev = arr[0]
-                                    .get("signature")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or(&sol_sig)
-                                    .to_string();
-                                return Ok(Some((lamports_out, prev)));
-                            }
+                let cu_price = self.fetch_helius_priority_fee_micro_lamports();
+                let total_fee = compute_helius_deposit_total_fee(HELIUS_DEPOSIT_CU_LIMIT, cu_price)?;
+
+                if bal < total_fee.saturating_add(100_000) {
+                    if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
+                        return Ok(ExitLegSettleOutcome::Settled {
+                            lamports: lamports_out,
+                            sig: confirmed_sig,
+                        });
+                    }
+                    if bal > SOLANA_BASE_TX_FEE_LAMPORTS {
+                        let dest_bal = self.get_sol_balance(dest_sol_addr).unwrap_or(0);
+                        if dest_bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS {
+                            let bh_d = self.latest_sol_blockhash()?;
+                            let (fb_tx, fb_net) = build_signed_sol_clean_payout_tx_flexible(
+                                &exit_key,
+                                &bh_d,
+                                bal,
+                                dest_sol_addr,
+                                true,
+                            )?;
+                            let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx)?;
+                            return Ok(ExitLegSettleOutcome::Settled {
+                                lamports: fb_net,
+                                sig: fb_sig,
+                            });
                         }
                     }
-                    return Ok(None);
+                    return Ok(ExitLegSettleOutcome::Pending);
                 }
 
+                // 3. Re-derive canonical BN254 `owner_hash` strictly INSIDE TDX via 2-RPC Solana quorum (fixes P0-1!).
+                let verified_reg = fetch_verified_helius_owner_hash_quorum(&self.solana_rpc_urls, dest_sol_addr)?;
                 let bh = self.latest_sol_blockhash()?;
-                let (raw_tx, net_shielded) = build_signed_helius_sol_deposit_tx(
+                let (raw_tx, net_shielded, expected_sig) = build_signed_helius_sol_deposit_tx(
                     &exit_key,
                     &bh,
                     bal,
                     dest_sol_addr,
-                    owner_hash,
+                    &verified_reg.owner_hash,
+                    HELIUS_DEPOSIT_CU_LIMIT,
+                    cu_price,
                 )?;
-                match self.send_and_confirm_sol_tx(&raw_tx) {
-                    Ok(sig) => Ok(Some((net_shielded, sig))),
-                    Err("sol_tx_failed_onchain") => {
-                        if bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS) {
-                            let bh2 = self.latest_sol_blockhash()?;
-                            let (fb_tx, fb_net) = build_signed_sol_clean_payout_tx(
-                                &exit_key,
-                                &bh2,
-                                bal,
-                                dest_sol_addr,
-                            )?;
-                            let fb_sig = self.send_and_confirm_sol_tx(&fb_tx)?;
-                            Ok(Some((fb_net, fb_sig)))
-                        } else {
-                            Err("helius_deposit_failed_onchain")
+
+                match self.send_and_confirm_sol_tx_classified(&raw_tx) {
+                    Ok(sig) => Ok(ExitLegSettleOutcome::Settled {
+                        lamports: net_shielded,
+                        sig,
+                    }),
+                    Err("sol_tx_confirm_timeout") => Ok(ExitLegSettleOutcome::PendingWithSig {
+                        sig: expected_sig,
+                        since_unix: now_unix,
+                    }),
+                    Err("sol_tx_preflight_rejected" | "sol_tx_failed_onchain") => {
+                        let fresh_bal = self.get_sol_balance(&exit_addr)?;
+                        if fresh_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
+                            if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
+                                return Ok(ExitLegSettleOutcome::Settled {
+                                    lamports: net_shielded,
+                                    sig: confirmed_sig,
+                                });
+                            }
+                            return Err("helius_exit_balance_depleted");
                         }
+                        let dest_bal = self.get_sol_balance(dest_sol_addr).unwrap_or(0);
+                        let bh2 = self.latest_sol_blockhash()?;
+                        let (fb_tx, fb_net) = build_signed_sol_clean_payout_tx_flexible(
+                            &exit_key,
+                            &bh2,
+                            fresh_bal,
+                            dest_sol_addr,
+                            dest_bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
+                        )?;
+                        let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx)?;
+                        Ok(ExitLegSettleOutcome::Settled {
+                            lamports: fb_net,
+                            sig: fb_sig,
+                        })
                     }
                     Err(e) => Err(e),
                 }
             }
             Some("REFUNDED") | Some("FAILED") => Err("oneclick_egress_refunded"),
-            _ => Ok(None),
+            _ => Ok(ExitLegSettleOutcome::Pending),
         }
     }
 

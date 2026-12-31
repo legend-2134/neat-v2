@@ -17,8 +17,12 @@ import {
   NEAT_TOKEN_MINT,
 } from "../v2/config";
 import {
+  awaitSolanaTxConfirmed,
   buildAtomicNeatHeliusShieldTx,
   fetchHeliusPoolTvlSol,
+  fetchSolanaBalanceLamports,
+  fetchSolanaLatestBlockhash,
+  HELIUS_PAYER_FEE_RENT_BUFFER_LAMPORTS,
   lookupHeliusUserRecord,
 } from "../v2/helius-ring";
 import type { RoflEnclaveMetadata } from "../v2/rofl";
@@ -449,14 +453,14 @@ function updateTimingText() {
     return;
   }
   if (mode === "helius-shield") {
-    tookTxt.textContent = "Direct atomic shield in ~400ms · confidential balance (deposit wallets visible)";
+    tookTxt.textContent = "Direct atomic deposit in ~400ms · entry public, post-deposit Ring balance confidential";
     return;
   }
   if (mode === "helius-unlink") {
     tookTxt.textContent =
       paceMode === "longer"
-        ? "Arrives in 8 to 24 hours · Zcash Ironwood unlink → Helius Privacy Ring"
-        : "Arrives in 30 to 90 minutes · Zcash Ironwood unlink → Helius Privacy Ring";
+        ? "Arrives in 8 to 24 hours · Zcash Ironwood unlink + jitter → Helius Privacy Ring (Recommended)"
+        : "Arrives in 30 to 90 minutes · Zcash Ironwood unlink + jitter → Helius Privacy Ring";
     return;
   }
   if (mode === "railgun") {
@@ -670,6 +674,10 @@ function setMode(m: Mode) {
     gcTxt.textContent = "SOL";
     goBtn.textContent = "Send privately via Monero";
   } else if (m === "helius-unlink") {
+    // Default Unlink + Shield to Longer (8–24h) dwell to defeat low-traffic timing correlation (P0-4).
+    paceMode = "longer";
+    const longerBtn = $("#when").querySelector<HTMLElement>('button[data-pace="longer"]');
+    if (longerBtn) pressGroup($("#when"), longerBtn);
     h1Spans[0].textContent = "Unlink and shield into";
     h1Spans[1].textContent = "Helius Privacy Rings";
     heroSub.textContent =
@@ -682,7 +690,7 @@ function setMode(m: Mode) {
     h1Spans[0].textContent = "Shield SOL directly";
     h1Spans[1].textContent = "into Helius Privacy Rings";
     heroSub.textContent =
-      "Single atomic Solana tx (~400ms): immutable 0.50% fee router + direct proofless shield into Helius Privacy Rings (confidential amounts, deposit wallets visible).";
+      "Single atomic Solana tx (~400ms): 0.50% SBF fee router + direct proofless deposit into Helius Privacy Rings (entry public; post-deposit balances & transfers confidential).";
     gl.textContent = "Shielded in Helius Ring";
     gcImg.src = "/i/sol.png";
     gcTxt.textContent = "SOL";
@@ -825,9 +833,11 @@ async function runLiveQuote(amtSol: number, nWallets: number) {
       $("#rate").textContent = `1 ZEC ≈ ${fmtUsd(zecUsdPrice)}`;
     } else {
       $("#net").textContent =
-        nWallets > 1
-          ? `~${fmtUsd(totalOut * solUsdPrice)} across ${nWallets} wallets · auto-legs`
-          : `~${fmtUsd(totalOut * solUsdPrice)} net · auto-randomized legs`;
+        mode === "helius-unlink"
+          ? `~${fmtUsd(totalOut * solUsdPrice)} net · unlinked → Helius Privacy Ring`
+          : nWallets > 1
+            ? `~${fmtUsd(totalOut * solUsdPrice)} across ${nWallets} wallets · auto-legs`
+            : `~${fmtUsd(totalOut * solUsdPrice)} net · auto-randomized legs`;
       $("#fee").textContent = `${feePct}% all-in (incl. 0.50% SBF fee)`;
       $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
       visuals.updateTotalSol(totalOut);
@@ -1153,8 +1163,18 @@ async function handleSubmit() {
         setErr("Connect your Solana wallet to sign the atomic 1-tx Helius Privacy Ring shield.");
         return;
       }
-      goBtn.textContent = "Verifying Helius User Registry PDA...";
-      const reg = await lookupHeliusUserRecord(cleanDests[0]);
+      const grossLamports = BigInt(Math.round(amtSol * 1e9));
+      goBtn.textContent = "Checking wallet balance & 2-RPC Helius registry...";
+      const [payerBal, reg] = await Promise.all([
+        fetchSolanaBalanceLamports(connectedWallet.address),
+        lookupHeliusUserRecord(cleanDests[0]),
+      ]);
+      if (payerBal < grossLamports + HELIUS_PAYER_FEE_RENT_BUFFER_LAMPORTS) {
+        setErr(
+          `Insufficient SOL balance — leave at least 0.001 SOL above ${amtSol} SOL for Solana network fees & rent-exempt floor.`,
+        );
+        return;
+      }
       if (!reg.registered) {
         setErr(
           "This Solana address has not registered a Helius Privacy Ring yet — register once at privacy.helius.dev, or use Zcash Private Send → standard SOL.",
@@ -1162,8 +1182,7 @@ async function handleSubmit() {
         return;
       }
       goBtn.textContent = "Building atomic SBF + Helius shield tx...";
-      const bh = await latestBlockhash(SOL_RPC_URL);
-      const grossLamports = BigInt(Math.round(amtSol * 1e9));
+      const bh = await fetchSolanaLatestBlockhash();
       const { tx, split } = buildAtomicNeatHeliusShieldTx({
         payer: new PublicKey(connectedWallet.address),
         recipientPubkey: new PublicKey(cleanDests[0]),
@@ -1184,27 +1203,31 @@ async function handleSubmit() {
 
       const shieldedSol = (Number(split.netShieldLamports) / 1e9).toFixed(4);
       const feeSol = (Number(split.totalFeeLamports) / 1e9).toFixed(4);
+      const statusTitle = el("b", "", "Broadcast — awaiting Solana confirmation...");
+      const statusSub = el("small", "", `Tx ${shortAddr(sig)} · Registry PDA ${shortAddr(reg.record.pda)}`);
       const link = el("a", "btn up go big", "View transaction on Solscan");
       link.href = `https://solscan.io/tx/${sig}`;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      dlg.replaceChildren(
-        el("h3", "", "Shielded into Helius Privacy Ring"),
+      showDialog(
+        "Helius Privacy Ring Deposit",
         el(
           "p",
           "dlg-sub",
-          `${shieldedSol} SOL deposited into ${shortAddr(cleanDests[0])}'s confidential Helius balance (${feeSol} SOL immutable 0.50% SBF fee — half burns $Neat).`,
+          `${shieldedSol} SOL depositing into ${shortAddr(cleanDests[0])}'s Helius balance (${feeSol} SOL 0.50% SBF fee — half burns $Neat).`,
         ),
-        el(
-          "div",
-          "dlg-status down",
-          el("b", "", "Atomic 1-tx settlement confirmed"),
-          el("small", "", `Tx ${shortAddr(sig)} · Registry PDA ${shortAddr(reg.record.pda)}`),
-        ),
+        el("div", "dlg-status down", statusTitle, statusSub),
         link,
-        mkBtn("dlg-close up", () => dlg.close(), "Done"),
       );
-      dlg.showModal();
+      void awaitSolanaTxConfirmed(sig).then((outcome) => {
+        if (outcome === "confirmed") {
+          statusTitle.textContent = "Confirmed on Solana mainnet";
+        } else if (outcome === "failed") {
+          statusTitle.textContent = "Transaction failed on-chain — check Solscan";
+        } else {
+          statusTitle.textContent = "Confirmation timed out — check Solscan for status";
+        }
+      });
     } else if (mode === "railgun") {
       if (!railgunHealth) {
         goBtn.textContent = "Verifying burned-admin Railgun enclave...";
@@ -1237,19 +1260,6 @@ async function handleSubmit() {
         railLabel: "Railgun Arbitrum ZK (Burned Admin TDX)",
       });
     } else {
-      let heliusOwnerHashHex: string | undefined;
-      if (mode === "helius-unlink") {
-        goBtn.textContent = "Verifying Helius User Registry PDA...";
-        const reg = await lookupHeliusUserRecord(cleanDests[0]);
-        if (!reg.registered) {
-          setErr(
-            "This Solana address has not registered a Helius Privacy Ring yet — register once at privacy.helius.dev, or use Zcash Private Send → standard SOL.",
-          );
-          return;
-        }
-        heliusOwnerHashHex = reg.record.ownerHashHex;
-      }
-
       if (!zecHealth) {
         goBtn.textContent = "Verifying Oasis Sapphire enclave...";
         zecHealth = await fetchAndVerifyZecEnclaveHealth({
@@ -1258,6 +1268,10 @@ async function handleSubmit() {
           sapphireZecJobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
         });
         adv?.healthChanged();
+      }
+      if (mode === "helius-unlink" && !zecHealth.heliusRingExitEnabled) {
+        setErr("Enclave Helius Privacy Ring exit is updating — please retry in a moment.");
+        return;
       }
 
       const n = mode === "send" ? cleanDests.length : 1;
@@ -1284,12 +1298,13 @@ async function handleSubmit() {
           }
         }
 
+        // For helius-unlink, ZERO browser RPC lookup of PDA(dest_sol) — m374 verifies regy3WAe... via 2-RPC quorum inside TDX!
         const sub = await submitSealedZecSwapJob({
           health: zecHealth,
           mode: mode === "zec" ? "sol_to_zec" : "sol_zec_sol",
           destSolAddress: mode === "send" || mode === "helius-unlink" ? cleanDests[i] : undefined,
           destZecU1Address: mode === "zec" ? cleanDests[0] : undefined,
-          heliusRingOwnerHashHex: heliusOwnerHashHex,
+          exitToHeliusRing: mode === "helius-unlink",
           minDwellDelaySecs: delaySecs,
         });
         targets.push({

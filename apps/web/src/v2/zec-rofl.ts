@@ -92,6 +92,7 @@ export interface ZecEnclaveHealth {
   workerHealthy: boolean;
   supportedModes: ZecRouteMode[];
   feeBpsTotal: number;
+  heliusRingExitEnabled: boolean;
   onChainCommitmentVerified: boolean;
 }
 
@@ -220,6 +221,7 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
     worker_healthy: boolean;
     supported_modes: ZecRouteMode[];
     fee_bps_total: number;
+    helius_ring_exit_enabled?: boolean;
   };
 
   const enclavePqPublicKey: HybridPqPublicKey = {
@@ -254,6 +256,7 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
     workerHealthy: Boolean(h.worker_healthy),
     supportedModes: h.supported_modes || ["sol_to_zec", "sol_zec_sol"],
     feeBpsTotal: h.fee_bps_total ?? NEAT_ZEC_FEE_BPS,
+    heliusRingExitEnabled: Boolean(h.helius_ring_exit_enabled),
     onChainCommitmentVerified: true,
   };
 }
@@ -328,8 +331,8 @@ export async function submitSealedZecSwapJob(params: {
   mode: ZecRouteMode;
   destZecU1Address?: string;
   destSolAddress?: string;
-  /** Optional Helius Privacy Ring canonical 32-byte `owner_hash` hex (`0x...`) for Unlink + Shield exit. */
-  heliusRingOwnerHashHex?: string;
+  /** Unlink + Shield: enclave resolves Helius UserRecord PDA via 2-RPC quorum inside TDX (zero browser IP leak). */
+  exitToHeliusRing?: boolean;
   minZecOutZats?: bigint;
   minSolOutLamports?: bigint;
   maxExitLegs?: number;
@@ -348,12 +351,12 @@ export async function submitSealedZecSwapJob(params: {
   if (params.mode === "sol_zec_sol" && !(params.destSolAddress && base58Decode(params.destSolAddress).length === 32)) {
     throw new Error("Destination must be a valid Solana base58 wallet address");
   }
-  if (params.heliusRingOwnerHashHex) {
+  if (params.exitToHeliusRing) {
     if (params.mode !== "sol_zec_sol") {
       throw new Error("Helius Privacy Ring exit requires sol_zec_sol mode");
     }
-    if (!/^0x[0-9a-fA-F]{64}$/.test(params.heliusRingOwnerHashHex)) {
-      throw new Error("Invalid Helius Privacy Ring owner_hash hex");
+    if (!params.health.heliusRingExitEnabled) {
+      throw new Error("Enclave Helius Privacy Ring exit is not active on this replica — please retry shortly.");
     }
   }
 
@@ -368,7 +371,7 @@ export async function submitSealedZecSwapJob(params: {
     mode: params.mode,
     dest_zec_u1_address: params.mode === "sol_to_zec" ? params.destZecU1Address?.trim() : null,
     dest_sol_address: params.mode === "sol_zec_sol" ? params.destSolAddress?.trim() : null,
-    helius_ring_owner_hash_hex: params.heliusRingOwnerHashHex ? params.heliusRingOwnerHashHex.toLowerCase() : null,
+    exit_to_helius_ring: Boolean(params.exitToHeliusRing),
     user_recovery_x25519_pubkey_hex: `0x${bytesToHex(userRecoveryKp.publicKey.x25519PublicKey)}`,
     user_recovery_mlkem768_pubkey_hex: `0x${bytesToHex(userRecoveryKp.publicKey.mlKem768PublicKey)}`,
     min_zec_out_zats: Number(params.minZecOutZats ?? 0n),
@@ -404,6 +407,11 @@ export async function submitSealedZecSwapJob(params: {
     error?: string;
   };
   if (!res.ok || !body.job_sol_ingress_addr || !body.ingress_attestation_sig_hex) {
+    if (body.error === "helius_recipient_not_registered") {
+      throw new Error(
+        "This Solana address has not registered a Helius Privacy Ring yet — register once at privacy.helius.dev, or use Zcash Private Send → standard SOL.",
+      );
+    }
     throw new Error(body.error || `ZEC job submit failed (HTTP ${res.status})`);
   }
 

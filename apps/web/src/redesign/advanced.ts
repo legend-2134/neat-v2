@@ -179,7 +179,9 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
   function poolCard(p: PrivacyPoolSpec): HTMLButtonElement {
     const on = p.id === selectedId;
     const meta = el("span", "pool-meta", el("span", "pill", p.crypto));
-    if (p.pqe) meta.append(el("span", "pill pq", "PQE ML-KEM-768"));
+    if (p.pqe && !(p.id === "helius-rings" && host.getMode() === "helius-shield")) {
+      meta.append(el("span", "pill pq", p.id === "helius-rings" ? "PQE on Unlink" : "PQE ML-KEM-768"));
+    }
     if (p.id === "zcash-ironwood") meta.append(el("span", "pill rec", "Recommended"));
     if (p.id === "railgun") meta.append(el("span", "pill", "Burned Admin"));
     if (p.id === "helius-rings") meta.append(el("span", "pill", "Native Solana"));
@@ -325,13 +327,13 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
         rc(
           "Privacy scope",
           isDirectHelius
-            ? "Confidential amounts & balances · deposit wallets visible"
-            : "Unlinked sender (Zcash Ironwood) + Helius confidential balance",
+            ? "Public deposit (wallets & deposit amount visible) · post-deposit Ring balances & transfers confidential"
+            : "Unlinked sender (Zcash Ironwood + TDX 2-RPC quorum) → Helius confidential balance",
         ),
       );
     }
     if (isDirectHelius) {
-      rows.push(rc("Settlement", "Atomic 1-tx Solana (~400ms) · zero prover trust"));
+      rows.push(rc("Settlement", "Atomic 1-tx Solana (~400ms) · 2-RPC registry quorum"));
       rows.push(
         rc(
           "Fee",

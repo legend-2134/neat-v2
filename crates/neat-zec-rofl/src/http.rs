@@ -47,6 +47,7 @@ pub struct ZecRelayState {
     pub worker_last_heartbeat_unix: Arc<AtomicU64>,
     pub exit_gas_sponsor_sol: String,
     pub mode_b_enabled: bool,
+    pub solana_rpc_urls: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -141,7 +142,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.4-ironwood-helius",
+            version: "v4.4.1-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
@@ -212,6 +213,28 @@ async fn submit_job(
     }
     if job.mode == crate::planner::ZecRouteMode::SolZecSol && !st.mode_b_enabled {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "mode_b_disabled" })).into_response());
+    }
+    if job.exit_to_helius_ring {
+        let Some(dest_sol) = job.dest_sol_address.clone() else {
+            return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "missing_dest_sol_address" })).into_response());
+        };
+        let rpc_urls = st.solana_rpc_urls.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::helius_ring::fetch_verified_helius_owner_hash_quorum(&rpc_urls, &dest_sol)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err("helius_recipient_not_registered")) => {
+                return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "helius_recipient_not_registered" })).into_response());
+            }
+            Ok(Err(e)) => {
+                return with_cors((StatusCode::SERVICE_UNAVAILABLE, Json(ErrResp { error: e })).into_response());
+            }
+            Err(_) => {
+                return with_cors((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrResp { error: "helius_registry_check_panic" })).into_response());
+            }
+        }
     }
 
     // Replay guard

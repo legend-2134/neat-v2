@@ -186,7 +186,7 @@ async fn main() -> ExitCode {
     });
 
     let exec_driver = LiveZecExecutionDriver {
-        solana_rpc_urls: sol_urls,
+        solana_rpc_urls: sol_urls.clone(),
         zingo_cli_bin: cli.zingo_cli_bin.clone(),
         zcash_indexer_urls: indexer_urls,
         wallets_root_dir: cli.state_dir.join("zec_wallets"),
@@ -622,6 +622,7 @@ async fn main() -> ExitCode {
         worker_last_heartbeat_unix: worker_hb,
         exit_gas_sponsor_sol,
         mode_b_enabled: cli.mode_b_enabled,
+        solana_rpc_urls: sol_urls,
     };
 
     let router = build_zec_relay_router(state);
