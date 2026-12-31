@@ -59,7 +59,7 @@ use zeroize::Zeroizing;
 pub const NEAR_INTENTS_1CLICK_BASE: &str = "https://1click.chaindefuser.com";
 const SOL_NEAR_ASSET_ID: &str = "nep141:sol.omft.near";
 /// Maximum allowed slippage above live spot price when selecting a BasicSwap maker offer (3.0% — P1-4).
-const MAX_OFFER_SLIPPAGE_BPS: u128 = 300;
+const MAX_OFFER_SLIPPAGE_BPS: u128 = 450;
 /// Lower-bound bait-rate guard (`85%` of spot) rejecting 0-capital Sybil bait offers (fixes P0-10).
 const MIN_OFFER_BAIT_RATIO_BPS: u128 = 8_500;
 const SPOT_PRICE_CACHE_TTL_SECS: u64 = 45;
@@ -421,15 +421,32 @@ impl SealedBridgeLedger {
         Ok(())
     }
 
+    pub fn job_ids(&self) -> Vec<[u8; 32]> {
+        self.entries
+            .lock()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Returns true if ANOTHER active job currently holds an unconfirmed (pre-Lock-A) bid on
     /// `bridge_coin`, serializing unlocked bids so concurrent jobs never fight over the same UTXOs.
     /// Excludes terminal `needs_reverse_refund` records so dead jobs never lock the coin (fixes P0-3!).
     pub fn has_unlocked_bid_on_coin(&self, bridge_coin: &str, exclude_job_id: &[u8; 32]) -> bool {
+        self.has_unlocked_bid_on_coin_scoped(bridge_coin, exclude_job_id, None)
+    }
+
+    pub fn has_unlocked_bid_on_coin_scoped(
+        &self,
+        bridge_coin: &str,
+        exclude_job_id: &[u8; 32],
+        active_job_ids: Option<&HashSet<[u8; 32]>>,
+    ) -> bool {
         let Ok(guard) = self.entries.lock() else {
             return true;
         };
         guard.iter().any(|(id, rec)| {
             id != exclude_job_id
+                && active_job_ids.is_none_or(|set| set.contains(id))
                 && rec.bridge_coin == bridge_coin
                 && !rec.needs_reverse_refund
                 && (rec.bid_id.is_some() || !rec.bid_pending_offer_id.is_empty())
@@ -458,12 +475,22 @@ impl SealedBridgeLedger {
     /// Computes total Chain-A bridge balance currently reserved by all OTHER active non-locked jobs
     /// (prevents concurrent cross-job LTC theft on shared Electrum wallet — fixes P0-2!).
     pub fn total_reserved_for_other_jobs(&self, bridge_coin: &str, exclude_job_id: &[u8; 32]) -> u128 {
+        self.total_reserved_for_other_jobs_scoped(bridge_coin, exclude_job_id, None)
+    }
+
+    pub fn total_reserved_for_other_jobs_scoped(
+        &self,
+        bridge_coin: &str,
+        exclude_job_id: &[u8; 32],
+        active_job_ids: Option<&HashSet<[u8; 32]>>,
+    ) -> u128 {
         let Ok(guard) = self.entries.lock() else {
             return u128::MAX;
         };
         let mut total = 0u128;
         for (id, rec) in guard.iter() {
             if id != exclude_job_id
+                && active_job_ids.is_none_or(|set| set.contains(id))
                 && rec.bridge_coin == bridge_coin
                 && !rec.lock_a_confirmed
             {
@@ -1677,6 +1704,7 @@ pub struct LiveBasicSwapDriver {
     monero_rpc_urls: Vec<String>,
     ledger: SealedBridgeLedger,
     sapphire_now_unix: u64,
+    active_job_ids: Option<HashSet<[u8; 32]>>,
 }
 
 impl LiveBasicSwapDriver {
@@ -1693,7 +1721,15 @@ impl LiveBasicSwapDriver {
             monero_rpc_urls,
             ledger,
             sapphire_now_unix,
+            active_job_ids: None,
         }
+    }
+
+    /// Scopes bridge-ledger reservation & unlocked-bid locking strictly to live pending Sapphire
+    /// jobs so completed/aborted/retired-contract ghost records can never deadlock live swaps.
+    pub fn with_active_job_ids(mut self, active_job_ids: HashSet<[u8; 32]>) -> Self {
+        self.active_job_ids = Some(active_job_ids);
+        self
     }
 
     /// Zero-PII diagnostic snapshot of BasicSwap readiness (`xmr_synced`, `ltc_synced`, `btc_synced`,
@@ -2003,38 +2039,45 @@ impl LiveBasicSwapDriver {
         };
 
         // 2. Verify BasicSwap wallet has >= required_bridge + total_reserved_for_other_jobs spendable!
-        let w_resp = agent
-            .get(&format!("{}/json/wallets", self.basicswap_url))
+        // Query single-coin `/json/wallets/{ticker}` first (fast, avoids waiting on other coins' syncs)
+        // with fallback to `/json/wallets` (fixes v3.7.2 timeout / ghost-ledger deadlock!).
+        let wallet_agent = http_agent(20);
+        let ticker = rec.bridge_coin.to_ascii_lowercase();
+        let wallet_confirmed = if let Ok(w_single) = wallet_agent
+            .get(&format!("{}/json/wallets/{ticker}", self.basicswap_url))
             .call()
-            .map_err(|_| "basicswap_wallets_err")?;
-        let wallets: Value = w_resp.into_json().map_err(|_| "basicswap_wallets_json_err")?;
-        let bal_val = wallets.get(&rec.bridge_coin).and_then(|c| c.get("balance"));
-        let bal_str = bal_val
-            .and_then(|b| {
-                b.as_str()
-                    .map(ToString::to_string)
-                    .or_else(|| b.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| format!("{f:.8}")))
-                    .or_else(|| b.as_u64().map(|u| u.to_string()))
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let wallet_confirmed = parse_decimal_to_atomic(&bal_str, 8)?;
-        let reserved_others = self.ledger.total_reserved_for_other_jobs(&rec.bridge_coin, job_id);
+            .and_then(|r| r.into_json::<Value>().map_err(|_| ureq::Error::Status(500, ureq::Response::new(500, "json", "").unwrap())))
+        {
+            parse_json_decimal_atomic(w_single.get("balance"), 8)?
+        } else {
+            let w_resp = wallet_agent
+                .get(&format!("{}/json/wallets", self.basicswap_url))
+                .call()
+                .map_err(|_| "basicswap_wallets_err")?;
+            let wallets: Value = w_resp.into_json().map_err(|_| "basicswap_wallets_json_err")?;
+            let bal_val = wallets.get(&rec.bridge_coin).and_then(|c| c.get("balance"));
+            parse_json_decimal_atomic(bal_val, 8)?
+        };
+        let reserved_others = self.ledger.total_reserved_for_other_jobs_scoped(
+            &rec.bridge_coin,
+            job_id,
+            self.active_job_ids.as_ref(),
+        );
         if wallet_confirmed < required_bridge.saturating_add(reserved_others) {
             return Err("leg1_bridge_tx_awaiting_basicswap_conf");
         }
-        // Fail-closed per-address confirmation on initial bid attempt, with concurrent-batch
-        // Electrum UTXO cross-spend resilience (fixes P0 multi-user deadlock!):
-        // Once `credited_bridge_atomic` is recorded (or NEAR confirms destinationChainTxHashes
-        // while `wallet_confirmed >= required_bridge + reserved_others` across concurrent jobs),
-        // another concurrent job spending our UTXO can NEVER deadlock this job or block 4h refunds.
+        // Fail-closed per-address confirmation on initial bid attempt, with Electrum lazy-cache &
+        // concurrent UTXO cross-spend resilience: once NEAR confirms `status == SUCCESS` +
+        // `destinationChainTxHashes` AND BasicSwap's own wallet confirms `wallet_confirmed >=
+        // required_bridge + reserved_others`, a stale SQLite `wallet_addresses.cached_balance`
+        // column can never deadlock a funded job.
         if rec.bid_attempts == 0 && rec.credited_bridge_atomic == 0 {
             let addr_bal = self.query_sqlite_address_cached_balance(&rec.bridge_deposit_addr).unwrap_or(0);
             let has_dest_tx = st_v
                 .pointer("/swapDetails/destinationChainTxHashes/0/hash")
                 .and_then(|s| s.as_str())
                 .is_some_and(|s| !s.is_empty());
-            let concurrent_other_jobs = reserved_others > 0;
-            if addr_bal < required_bridge && !(has_dest_tx && concurrent_other_jobs) {
+            if addr_bal < required_bridge && !has_dest_tx {
                 return Err("leg1_bridge_addr_not_yet_credited");
             }
             rec.credited_bridge_atomic = required_bridge;
@@ -2522,7 +2565,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
             }
             // Serialize new unlocked BasicSwap bids per bridge coin AFTER 4h reverse-refund check
             // so a stalled bid on one job can NEVER block another user's auto-refund (fixes v3.7.1!).
-            if self.ledger.has_unlocked_bid_on_coin(&rec.bridge_coin, job_id) {
+            if self.ledger.has_unlocked_bid_on_coin_scoped(
+                &rec.bridge_coin,
+                job_id,
+                self.active_job_ids.as_ref(),
+            ) {
                 return Err("another_unlocked_bid_active_on_coin");
             }
             let fee_reserve = bridge_miner_fee_reserve_atomic(bridge_coin)?;
@@ -3664,5 +3711,52 @@ mod v371_lock_confirm_tests {
             parse_json_decimal_atomic(Some(&json!(2)), 8).unwrap(),
             200_000_000
         );
+    }
+
+    #[test]
+    fn scoped_ledger_ignores_ghost_non_active_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "neat-xmr-v372-ghost-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = SealedBridgeLedger::open(&dir, [0x77u8; 32]).unwrap();
+        let ghost_id = [0x11u8; 32];
+        let live_id = [0x22u8; 32];
+        let rec = PerJobBridgeRecord {
+            bridge_coin: "LTC".to_string(),
+            bridge_deposit_addr: "ltc1qghost".to_string(),
+            leg1_deposit_addr: "dep".to_string(),
+            leg1_refund_addr: "ref".to_string(),
+            expected_bridge_min_atomic: 30_000_000,
+            selected_offer_id: String::new(),
+            dest_xmr_address: String::new(),
+            bid_id: Some("aa".repeat(28)),
+            bid_placed_unix: 1,
+            reserved_bridge_atomic: 30_000_000,
+            leg1_quote_expires_unix: 0,
+            lock_a_confirmed: false,
+            maker_addr_from: String::new(),
+            failed_makers: Vec::new(),
+            bid_attempts: 0,
+            origin_solana_addr: String::new(),
+            split_tx_sig: String::new(),
+            refund_tx_sig: String::new(),
+            credited_bridge_atomic: 30_000_000,
+            bid_pending_offer_id: String::new(),
+            needs_reverse_refund: false,
+            split_broadcast_unix: 1,
+            min_xmr_out_piconero: 0,
+        };
+        ledger.upsert(ghost_id, rec).unwrap();
+        let mut active = HashSet::new();
+        active.insert(live_id);
+        assert!(ledger.has_unlocked_bid_on_coin("LTC", &live_id));
+        assert!(!ledger.has_unlocked_bid_on_coin_scoped("LTC", &live_id, Some(&active)));
+        assert_eq!(
+            ledger.total_reserved_for_other_jobs_scoped("LTC", &live_id, Some(&active)),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

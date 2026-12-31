@@ -458,7 +458,7 @@ async fn main() -> ExitCode {
                                 headers.iter().map(|h| h.job_id).collect();
                             // Prune ONLY jobs confirmed COMPLETED or ABORTED_TO_ORIGIN (NEVER wipe on STATUS_NONE — P1-9!)
                             payload_cache.retain(|id, _| active_ids.contains(id));
-                            let candidate_prune: Vec<[u8; 32]> = cursors_for_bg
+                            let mut candidate_set: HashSet<[u8; 32]> = cursors_for_bg
                                 .lock()
                                 .map(|g| {
                                     g.keys()
@@ -467,6 +467,12 @@ async fn main() -> ExitCode {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            for id in ledger_for_bg.job_ids() {
+                                if !active_ids.contains(&id) {
+                                    candidate_set.insert(id);
+                                }
+                            }
+                            let candidate_prune: Vec<[u8; 32]> = candidate_set.into_iter().collect();
                             if !candidate_prune.is_empty() {
                                 let mut confirmed_terminal = Vec::new();
                                 let mut pruned_chain = 0usize;
@@ -666,7 +672,8 @@ async fn main() -> ExitCode {
                                     monero_rpcs.clone(),
                                     ledger_for_bg.clone(),
                                     sapphire_now,
-                                );
+                                )
+                                .with_active_job_ids(active_ids.clone());
 
                                 let exec_ctx = WorkerExecContext {
                                     pq_keypair: &pq_for_bg,
