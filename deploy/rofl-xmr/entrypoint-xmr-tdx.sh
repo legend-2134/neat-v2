@@ -170,11 +170,43 @@ if "monero" in cc:
     cc["monero"].pop("rpcssl", None)
     cc["monero"]["trusted_daemon"] = False
 
+def probe_electrum_dicts(candidates):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ok = []
+    for host, port in candidates:
+        try:
+            with socket.create_connection((host, port), timeout=4) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    ssock.settimeout(4)
+                    ssock.sendall(b'{"id":1,"method":"blockchain.headers.subscribe","params":[]}\n')
+                    resp = ssock.recv(1024).decode("utf-8", "ignore")
+                    if '"height"' in resp:
+                        ok.append({"host": host, "port": port, "ssl": True})
+        except Exception:
+            continue
+    return ok
+
 if "litecoin" in cc:
-    # Remove single-server pins so BasicSwap 0.19.7 uses its full built-in DEFAULT_ELECTRUM_SERVERS
-    # failover pool (litecoin.stackwallet.com:20063, electrum.ltc.xurious.com:50002, etc.)!
-    cc["litecoin"].pop("electrum_clearnet_servers", None)
+    ltc_ok = probe_electrum_dicts([
+        ("litecoin.stackwallet.com", 20063),
+        ("electrum.ltc.xurious.com", 50002),
+    ])
+    if not ltc_ok:
+        ltc_ok = [{"host": "litecoin.stackwallet.com", "port": 20063, "ssl": True}]
+    cc["litecoin"]["electrum_clearnet_servers"] = ltc_ok
     cc["litecoin"].pop("electrum_server", None)
+
+if "bitcoin" in cc:
+    btc_ok = probe_electrum_dicts([
+        ("bitcoin.stackwallet.com", 50002),
+        ("electrum.blockstream.info", 50002),
+    ])
+    if not btc_ok:
+        btc_ok = [{"host": "electrum.blockstream.info", "port": 50002, "ssl": True}]
+    cc["bitcoin"]["electrum_clearnet_servers"] = btc_ok
+    cc["bitcoin"].pop("electrum_server", None)
 tmp_cfg = cfg_path + ".tmp"
 with open(tmp_cfg, "w") as f:
     json.dump(cfg, f, indent=2)

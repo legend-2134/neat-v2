@@ -2099,17 +2099,13 @@ impl LiveBasicSwapDriver {
             return;
         }
         let ticker = bridge_coin.to_ascii_lowercase();
-        let agent = http_agent(20);
+        let agent = http_agent(15);
         if !addr.is_empty() {
             let _ = agent
                 .post(&format!("{}/json/wallets/{ticker}/watchaddress", self.basicswap_url))
                 .set("Content-Type", "application/json")
                 .send_json(json!({ "address": addr, "label": "neat_bridge_in" }));
         }
-        let _ = agent
-            .post(&format!("{}/json/wallets/{ticker}/rescan", self.basicswap_url))
-            .set("Content-Type", "application/json")
-            .send_json(json!({}));
     }
 
     /// Fetch confirmed single-coin BasicSwap wallet balance cleanly, falling back to `/json/wallets`
