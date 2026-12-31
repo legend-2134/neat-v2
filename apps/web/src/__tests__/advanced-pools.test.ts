@@ -9,6 +9,7 @@ import {
   NEAT_BURN_COLLECTOR_SOL,
   NEAT_SBF_FEE_ROUTER_PROGRAM,
 } from "../v2/config";
+import { HELIUS_SPR_PROGRAM_ID } from "../v2/helius-ring";
 import {
   PRIVACY_POOLS,
   RAILGUN_BURNED_ADMIN,
@@ -28,12 +29,13 @@ const pool = (id: string) => {
 };
 
 describe("privacy pool registry", () => {
-  it("has six uniquely-identified pools with honest statuses", () => {
-    expect(PRIVACY_POOLS).toHaveLength(6);
-    expect(new Set(PRIVACY_POOLS.map((p) => p.id)).size).toBe(6);
+  it("has seven uniquely-identified pools with honest statuses", () => {
+    expect(PRIVACY_POOLS).toHaveLength(7);
+    expect(new Set(PRIVACY_POOLS.map((p) => p.id)).size).toBe(7);
     expect(pool("zcash-ironwood").status).toBe("live");
     expect(pool("monero").status).toBe("live");
     expect(pool("railgun").status).toBe("live");
+    expect(pool("helius-rings").status).toBe("live");
     expect(PRIVACY_POOLS.filter((p) => p.status === "soon").map((p) => p.id)).toEqual([
       "namada",
       "aztec",
@@ -61,10 +63,16 @@ describe("privacy pool registry", () => {
     expect(r.action.kind).toBe("route");
     expect(r.outputs.map((o) => o.mode)).toEqual(["railgun"]);
     expect(isRoutable(r)).toBe(true);
+    const h = pool("helius-rings");
+    expect(h.action.kind).toBe("route");
+    expect(h.outputs.map((o) => o.mode)).toEqual(["helius-unlink", "helius-shield"]);
+    expect(isRoutable(h)).toBe(true);
     expect(poolForMode("send").id).toBe("zcash-ironwood");
     expect(poolForMode("zec").id).toBe("zcash-ironwood");
     expect(poolForMode("xmr").id).toBe("monero");
     expect(poolForMode("railgun").id).toBe("railgun");
+    expect(poolForMode("helius-unlink").id).toBe("helius-rings");
+    expect(poolForMode("helius-shield").id).toBe("helius-rings");
   });
 
   it("shortens hex without touching short strings", () => {
@@ -88,6 +96,7 @@ describe("privacy pool registry", () => {
     expect(addrs).toContain(NEAT_SBF_FEE_ROUTER_PROGRAM);
     expect(addrs).toContain(NEAT_BURN_COLLECTOR_SOL);
     expect(addrs).toContain(RAILGUN_BURNED_ADMIN);
+    expect(addrs).toContain(HELIUS_SPR_PROGRAM_ID);
     for (const c of VERIFIED_CONTRACTS) expect(c.href.startsWith("https://"), c.label).toBe(true);
   });
 });

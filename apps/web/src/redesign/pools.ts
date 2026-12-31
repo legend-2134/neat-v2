@@ -11,9 +11,10 @@ import {
   NEAT_BURN_COLLECTOR_SOL,
   NEAT_SBF_FEE_ROUTER_PROGRAM,
 } from "../v2/config";
+import { HELIUS_SPR_PROGRAM_ID } from "../v2/helius-ring";
 
 /** Same values as `Mode` in redesign/main.ts. */
-export type RouteMode = "send" | "zec" | "xmr" | "xmr-send" | "railgun";
+export type RouteMode = "send" | "zec" | "xmr" | "xmr-send" | "railgun" | "helius-unlink" | "helius-shield";
 export type PoolStatus = "live" | "beta" | "legacy" | "soon";
 
 export interface PoolOutput {
@@ -206,6 +207,50 @@ export const PRIVACY_POOLS: readonly PrivacyPoolSpec[] = [
     monogram: "R",
   },
   {
+    id: "helius-rings",
+    name: "Helius Privacy Rings",
+    network: "Native Solana Groth16",
+    status: "live",
+    badge: "Live · Native Solana",
+    anonymity: "Confidential balances · Unlink via Zcash",
+    crypto: "Groth16 Ring",
+    pqe: true,
+    enclave: { id: "m374", relayUrl: DEFAULT_ZEC_ROFL_RELAY_URL, jobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE },
+    fee: "0.50% immutable SBF fee",
+    feeSplit: "0.25% Treasury + 0.25% $Neat auto\u2011burn",
+    summary:
+      "Unlink + Shield routes through Zcash Ironwood to sever your wallet before shielding into a Helius Privacy Ring. Confidential Shield deposits directly in ~400ms (amounts hidden, deposit wallets visible).",
+    facts: [
+      "Unlink + Shield: Zcash Ironwood unlinking → Helius shielded balance",
+      "Confidential Shield: direct ~400ms atomic Solana tx (amounts hidden)",
+      "Verifies recipient Helius User Registry PDA on-chain (fail-closed)",
+      "Immutable SBF fee router · 50% auto-burns $Neat",
+    ],
+    outputs: [
+      {
+        id: "helius-unlink-shield",
+        label: "Unlink + Shield",
+        asset: "SOL",
+        icon: "/i/sol.png",
+        mode: "helius-unlink",
+        multiWallet: false,
+        eta: "30–90 min",
+      },
+      {
+        id: "helius-direct-shield",
+        label: "Direct Shield",
+        asset: "SOL",
+        icon: "/i/sol.png",
+        mode: "helius-shield",
+        multiWallet: false,
+        eta: "~400ms",
+      },
+    ],
+    action: { kind: "route" },
+    icon: "",
+    monogram: "H",
+  },
+  {
     id: "namada",
     name: "Namada",
     network: "MASP",
@@ -285,6 +330,7 @@ export const VERIFIED_CONTRACTS: readonly VerifiedContract[] = [
     href: OASIS_ADDRESS(DEFAULT_SAPPHIRE_XMR_JOB_QUEUE),
   },
   { label: "Railgun job queue · Sapphire (burned admin)", address: RAILGUN_BURNED_ADMIN, href: OASIS_ADDRESS(RAILGUN_BURNED_ADMIN) },
+  { label: "Helius Privacy Rings · Solana", address: HELIUS_SPR_PROGRAM_ID, href: SOLSCAN_ACCOUNT(HELIUS_SPR_PROGRAM_ID) },
 ];
 
 export function getPool(id: string): PrivacyPoolSpec | undefined {

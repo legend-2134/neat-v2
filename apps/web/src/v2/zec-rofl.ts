@@ -328,6 +328,8 @@ export async function submitSealedZecSwapJob(params: {
   mode: ZecRouteMode;
   destZecU1Address?: string;
   destSolAddress?: string;
+  /** Optional Helius Privacy Ring canonical 32-byte `owner_hash` hex (`0x...`) for Unlink + Shield exit. */
+  heliusRingOwnerHashHex?: string;
   minZecOutZats?: bigint;
   minSolOutLamports?: bigint;
   maxExitLegs?: number;
@@ -346,6 +348,14 @@ export async function submitSealedZecSwapJob(params: {
   if (params.mode === "sol_zec_sol" && !(params.destSolAddress && base58Decode(params.destSolAddress).length === 32)) {
     throw new Error("Destination must be a valid Solana base58 wallet address");
   }
+  if (params.heliusRingOwnerHashHex) {
+    if (params.mode !== "sol_zec_sol") {
+      throw new Error("Helius Privacy Ring exit requires sol_zec_sol mode");
+    }
+    if (!/^0x[0-9a-fA-F]{64}$/.test(params.heliusRingOwnerHashHex)) {
+      throw new Error("Invalid Helius Privacy Ring owner_hash hex");
+    }
+  }
 
   const jobIdBytes = new Uint8Array(32);
   crypto.getRandomValues(jobIdBytes);
@@ -358,6 +368,7 @@ export async function submitSealedZecSwapJob(params: {
     mode: params.mode,
     dest_zec_u1_address: params.mode === "sol_to_zec" ? params.destZecU1Address?.trim() : null,
     dest_sol_address: params.mode === "sol_zec_sol" ? params.destSolAddress?.trim() : null,
+    helius_ring_owner_hash_hex: params.heliusRingOwnerHashHex ? params.heliusRingOwnerHashHex.toLowerCase() : null,
     user_recovery_x25519_pubkey_hex: `0x${bytesToHex(userRecoveryKp.publicKey.x25519PublicKey)}`,
     user_recovery_mlkem768_pubkey_hex: `0x${bytesToHex(userRecoveryKp.publicKey.mlKem768PublicKey)}`,
     min_zec_out_zats: Number(params.minZecOutZats ?? 0n),

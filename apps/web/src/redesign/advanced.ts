@@ -5,6 +5,7 @@
 // - Pure DOM construction (createElement + textContent) throughout.
 
 import { DEFAULT_SAPPHIRE_RPC_URL, DEFAULT_SAPPHIRE_XMR_JOB_QUEUE, DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE, NEAT_SBF_FEE_ROUTER_PROGRAM } from "../v2/config";
+import { HELIUS_SPR_PROGRAM_ID } from "../v2/helius-ring";
 import { fetchAndOpenZecWalRecovery, type ZecEnclaveHealth, type ZecRecoveryKeyExport } from "../v2/zec-rofl";
 import { fetchAndOpenXmrWalRecovery, type XmrEnclaveHealth, type XmrRecoveryKeyExport } from "../v2/xmr-rofl";
 import type { RoflEnclaveMetadata } from "../v2/rofl";
@@ -36,6 +37,7 @@ export interface AdvancedHost {
   getZecHealth(): ZecEnclaveHealth | null;
   getXmrHealth(): XmrEnclaveHealth | null;
   getRailgunHealth(): RoflEnclaveMetadata | null;
+  getHeliusTvlSol(): number | null;
   jobStatus(queue: string, jobId: string): Promise<{ status: number; walEpoch: number }>;
 }
 
@@ -168,7 +170,9 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
       const h = host.getRailgunHealth();
       return h ? { pqPubkeyCommitmentHex: h.x25519PubkeyHex, onChainCommitmentVerified: true } : null;
     }
-    return poolId === "monero" ? host.getXmrHealth() : poolId === "zcash-ironwood" ? host.getZecHealth() : null;
+    if (poolId === "monero") return host.getXmrHealth();
+    if (poolId === "zcash-ironwood" || poolId === "helius-rings") return host.getZecHealth();
+    return null;
   }
 
   // ---------- rail ----------
@@ -178,6 +182,7 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     if (p.pqe) meta.append(el("span", "pill pq", "PQE ML-KEM-768"));
     if (p.id === "zcash-ironwood") meta.append(el("span", "pill rec", "Recommended"));
     if (p.id === "railgun") meta.append(el("span", "pill", "Burned Admin"));
+    if (p.id === "helius-rings") meta.append(el("span", "pill", "Native Solana"));
     const card = btn(
       `pool${on ? " up on" : ""}${p.status === "soon" ? " soon" : ""}`,
       "",
@@ -304,7 +309,38 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
   function renderReceipt() {
     const p = selected();
     const rows: HTMLElement[] = [];
-    if (p.enclave) {
+    const isDirectHelius = p.id === "helius-rings" && host.getMode() === "helius-shield";
+    if (p.id === "helius-rings") {
+      const tvl = host.getHeliusTvlSol();
+      rows.push(
+        rc(
+          "Solana pool",
+          extLink(shortHex(HELIUS_SPR_PROGRAM_ID, 6, 4), SOLSCAN_ACCOUNT(HELIUS_SPR_PROGRAM_ID), "rc-a mono"),
+          tvl !== null
+            ? chip("ok", `${Math.round(tvl).toLocaleString("en-US")} SOL TVL`)
+            : chip("warn", "Reading TVL…"),
+        ),
+      );
+      rows.push(
+        rc(
+          "Privacy scope",
+          isDirectHelius
+            ? "Confidential amounts & balances · deposit wallets visible"
+            : "Unlinked sender (Zcash Ironwood) + Helius confidential balance",
+        ),
+      );
+    }
+    if (isDirectHelius) {
+      rows.push(rc("Settlement", "Atomic 1-tx Solana (~400ms) · zero prover trust"));
+      rows.push(
+        rc(
+          "Fee",
+          el("b", "", p.fee),
+          el("small", "", p.feeSplit),
+          extLink("Verify router", SOLSCAN_ACCOUNT(NEAT_SBF_FEE_ROUTER_PROGRAM), "rc-a"),
+        ),
+      );
+    } else if (p.enclave) {
       const [st, stText] = enclaveState(p.id);
       rows.push(rc("Enclave", el("b", "", `${p.enclave.id} · Intel TDX`), chip(st, stText)));
       const h = healthFor(p.id);
@@ -327,7 +363,7 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
       );
       const fee: (Node | string)[] = [el("b", "", p.fee)];
       if (p.feeSplit) fee.push(el("small", "", p.feeSplit));
-      if (p.id === "zcash-ironwood" || p.id === "monero") {
+      if (p.id === "zcash-ironwood" || p.id === "monero" || p.id === "helius-rings") {
         fee.push(extLink("Verify router", SOLSCAN_ACCOUNT(NEAT_SBF_FEE_ROUTER_PROGRAM), "rc-a"));
       }
       rows.push(rc("Fee", ...fee));

@@ -425,15 +425,16 @@ pub trait ZecExecutionPort {
         is_final_drain: bool,
     ) -> Result<(String, String), &'static str>;
 
-    /// Polls 1Click egress `t1` deposit + checks `Omni-ZEC SPL` balance on `exit_eoa_sol_addr`.
-    /// Once Omni-ZEC arrives, executes Jupiter `Omni-ZEC -> SOL` (zero Neat tag) -> sends net SOL to `dest_sol_addr`
-    /// and closes ATA! Returns `Ok(Some((received_zats, sol_out_sig)))` when settled, `Ok(None)` while pending.
+    /// Polls 1Click egress `t1` deposit. When `helius_owner_hash` is `Some`, sweeps the landed Native SOL
+    /// from the per-leg unlinked `exit_eoa_sol_addr` directly into Helius Privacy Rings (`ring1Ga...`)
+    /// for `dest_sol_addr` (`Unlink + Shield`). Returns `Ok(Some((lamports, sol_out_sig)))` when settled.
     fn settle_solana_exit_leg_if_arrived(
         &mut self,
         job_id: &[u8; 32],
         leg_index: u8,
         oneclick_out_t1: &str,
         dest_sol_addr: &str,
+        helius_owner_hash: Option<&[u8; 32]>,
     ) -> Result<Option<(u64, String)>, &'static str>;
 
     /// Securely deletes per-job Zcash wallet directory after completion.
@@ -678,6 +679,10 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                 .dest_sol_address
                 .as_deref()
                 .ok_or("missing_dest_sol_address")?;
+            let helius_owner_hash = match job.helius_ring_owner_hash_hex.as_deref() {
+                Some(h) => Some(crate::pq_crypto::parse_helius_owner_hash_hex(h)?),
+                None => None,
+            };
             let mut progressed = false;
 
             let incomplete_count = legs.iter().filter(|l| !l.completed).count();
@@ -727,9 +732,17 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         }
                         leg.refund_u1_addr = div_u1;
                     }
+                    // For Unlink + Shield (`helius_owner_hash.is_some()`), 1Click delivers Native SOL
+                    // to our fresh per-leg TDX `exit_eoa_sol_addr`, which then executes the proofless
+                    // Helius Privacy Ring deposit into `dest_sol`'s shielded balance.
+                    let egress_recipient = if helius_owner_hash.is_some() {
+                        leg.exit_eoa_sol_addr.as_str()
+                    } else {
+                        dest_sol
+                    };
                     let (t1, tex1) = exec.request_oneclick_egress_leg(
                         leg.amount_zats,
-                        dest_sol,
+                        egress_recipient,
                         &leg.refund_u1_addr,
                     )?;
                     leg.oneclick_out_t1 = t1;
@@ -778,12 +791,13 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     progressed = true;
                     break;
                 }
-                // Step 3: Poll 1Click SUCCESS Direct Native SOL payout straight to `dest_sol`
+                // Step 3: Poll 1Click SUCCESS Direct Native SOL payout (and shield to Helius Ring if requested)
                 match exec.settle_solana_exit_leg_if_arrived(
                     &job_id,
                     leg.leg_index,
                     &leg.oneclick_out_t1,
                     dest_sol,
+                    helius_owner_hash.as_ref(),
                 ) {
                     Ok(Some((rec_zats, sol_sig))) => {
                         leg.omni_zec_received_zats = rec_zats;

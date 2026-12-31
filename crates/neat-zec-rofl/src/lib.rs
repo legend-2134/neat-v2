@@ -123,6 +123,7 @@ mod tests {
             mode: ZecRouteMode::SolToZec,
             dest_zec_u1_address: Some(REAL_CANARY_IRONWOOD_U1.to_string()),
             dest_sol_address: None,
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 900_000,
@@ -225,7 +226,14 @@ mod tests {
         fn broadcast_ironwood_tex_exit(&mut self, _id: &[u8; 32], _tex: &str, _z: u64, _drain: bool) -> Result<(String, String), &'static str> {
             Ok(("hop1_tx".to_string(), "hop2_tx".to_string()))
         }
-        fn settle_solana_exit_leg_if_arrived(&mut self, _id: &[u8; 32], _leg: u8, _t1: &str, _dest: &str) -> Result<Option<(u64, String)>, &'static str> {
+        fn settle_solana_exit_leg_if_arrived(
+            &mut self,
+            _id: &[u8; 32],
+            _leg: u8,
+            _t1: &str,
+            _dest: &str,
+            _helius_owner_hash: Option<&[u8; 32]>,
+        ) -> Result<Option<(u64, String)>, &'static str> {
             self.settled_legs += 1;
             Ok(Some((200_000_000, format!("sol_out_{}", self.settled_legs))))
         }
@@ -245,6 +253,7 @@ mod tests {
             mode: ZecRouteMode::SolZecSol,
             dest_zec_u1_address: None,
             dest_sol_address: Some(REAL_SOL_DEST.to_string()),
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 0,
@@ -320,6 +329,7 @@ mod tests {
             mode: ZecRouteMode::SolZecSol,
             dest_zec_u1_address: None,
             dest_sol_address: Some(REAL_SOL_DEST.to_string()),
+            helius_ring_owner_hash_hex: None,
             user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
             user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
             min_zec_out_zats: 0,
@@ -560,5 +570,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
         println!("LIVE REPLICA-DETERMINISTIC IRONWOOD WALLET VERIFIED: u1={} bday={}", u1_a, b1);
+    }
+
+    #[test]
+    fn test_helius_privacy_ring_unlink_and_shield_tx_and_validation() {
+        use crate::pq_crypto::{parse_helius_owner_hash_hex, BN254_SCALAR_ORDER_BE};
+        use crate::sol_splitter::{build_signed_helius_sol_deposit_tx, HELIUS_IX_TAG_DEPOSIT};
+
+        // 1. Canonical BN254 owner_hash validation (rejects zero & >= scalar order)
+        let valid_oh_hex = "0x11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let oh = parse_helius_owner_hash_hex(valid_oh_hex).unwrap();
+        assert_eq!(oh[0], 0x11);
+        assert!(parse_helius_owner_hash_hex(&format!("0x{}", hex::encode([0u8; 32]))).is_err());
+        assert!(parse_helius_owner_hash_hex(&format!("0x{}", hex::encode(BN254_SCALAR_ORDER_BE))).is_err());
+
+        // 2. Signed 78-byte tag-15 Helius proofless deposit tx from unlinked per-leg exit EOA
+        let sol_seed = EnclaveSolIngressSeed::from_bytes([0x42u8; 32]);
+        let exit_key = sol_seed.derive_job_key(&[0x77u8; 32]).unwrap();
+        let bh = [0x99u8; 32];
+        let (tx, net) = build_signed_helius_sol_deposit_tx(
+            &exit_key,
+            &bh,
+            100_005_000,
+            REAL_SOL_DEST,
+            &oh,
+        )
+        .unwrap();
+        assert_eq!(net, 100_000_000);
+        // Legacy tx: 1(sig_cnt) + 64(sig) + 3(hdr) + 1(key_cnt) + 5*32(keys) + 32(bh) + 1(ix_cnt) + 1(prog) + 1(acc_len) + 5(accs) + 1(data_len=78) + 78(data) = 348 bytes!
+        assert_eq!(tx.len(), 348);
+        assert_eq!(tx[348 - 78], HELIUS_IX_TAG_DEPOSIT);
+        assert_eq!(tx[348 - 1], 0); // memo = None
+
+        // 3. Payload validation allows helius_ring_owner_hash_hex ONLY on SolZecSol
+        let rec_kp = derive_hybrid_pq_keypair(&[0x55u8; 32]).unwrap();
+        let job_id = [0xaa; 32];
+        let ok_payload = ZecJobPayload {
+            version: 1,
+            job_id_hex: format!("0x{}", hex::encode(job_id)),
+            mode: ZecRouteMode::SolZecSol,
+            dest_zec_u1_address: None,
+            dest_sol_address: Some(REAL_SOL_DEST.to_string()),
+            helius_ring_owner_hash_hex: Some(valid_oh_hex.to_string()),
+            user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
+            user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
+            min_zec_out_zats: 0,
+            min_sol_out_lamports: 0,
+            max_exit_legs: Some(2),
+            min_dwell_delay_secs: 0,
+            quote_expires_unix: 0,
+        };
+        validate_zec_job_payload(&job_id, &ok_payload).unwrap();
+
+        let mut bad_mode = ok_payload.clone();
+        bad_mode.mode = ZecRouteMode::SolToZec;
+        bad_mode.dest_zec_u1_address = Some(REAL_CANARY_IRONWOOD_U1.to_string());
+        assert_eq!(
+            validate_zec_job_payload(&job_id, &bad_mode),
+            Err("helius_ring_requires_sol_zec_sol")
+        );
     }
 }

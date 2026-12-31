@@ -69,6 +69,7 @@ struct ZecHealthResp {
     neat_burn_collector_sol: &'static str,
     exit_gas_sponsor_sol: String,
     fee_bps_total: u64,
+    helius_ring_exit_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -140,7 +141,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.0-ironwood",
+            version: "v4.4-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
@@ -157,6 +158,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
             neat_burn_collector_sol: NEAT_BURN_COLLECTOR_SOL_ADDR,
             exit_gas_sponsor_sol: st.exit_gas_sponsor_sol.clone(),
             fee_bps_total: NEAT_TOTAL_FEE_BPS,
+            helius_ring_exit_enabled: st.mode_b_enabled,
         })
         .into_response(),
     )
