@@ -29,7 +29,8 @@ use crate::sapphire_queue::{
     encode_get_job_status, encode_get_pending_job_headers, encode_is_read_auth_initialized,
     encode_pending_count, encode_pq_pubkey_commitment, encode_prune_completed_transcript,
     encode_renew_lease, encode_set_enclave_config, encode_submit_job, encode_verify_read_auth,
-    PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
+    pad_and_shuffle_batch_finalize, PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
+    FIXED_BATCH_FINALIZE_GAS_LIMIT,
 };
 use crate::sol_splitter::{
     decode_solana_pubkey, NEAT_BURN_COLLECTOR_SOL_ADDR, NEAT_TREASURY_SOL_ADDR,
@@ -868,12 +869,10 @@ impl SapphireQueueDriver for LiveSapphireQueueDriver {
     }
 
     fn batch_finalize(&mut self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let cd = encode_batch_finalize(items);
-        let gas = (1_500_000u64.saturating_mul(items.len() as u64)).min(13_500_000);
-        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)?;
+        let padded = pad_and_shuffle_batch_finalize(items);
+        let cd = encode_batch_finalize(&padded);
+        self.appd
+            .submit_sapphire_tx(&self.contract_hex, &cd, FIXED_BATCH_FINALIZE_GAS_LIMIT)?;
         Ok(())
     }
 
@@ -3549,13 +3548,14 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 st.churn_subaddr = self.derive_enclave_job_subaddress(job_id)?;
             }
             let send_str = format_atomic_to_decimal(churn_send, 12);
+            // BasicSwap `js_server.withdraw_coin` requires `"sweepall": false` (NOT `"subfee"`) for XMR!
             let wd_val: Value = agent
                 .post(&format!("{}/json/wallets/xmr/withdraw", self.basicswap_url))
                 .set("Content-Type", "application/json")
                 .send_json(json!({
                     "value": send_str,
                     "address": st.churn_subaddr,
-                    "subfee": true,
+                    "sweepall": false,
                 }))
                 .map_err(|_| "mode_b_xmr_churn_withdraw_err")?
                 .into_json()

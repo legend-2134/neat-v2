@@ -1231,8 +1231,10 @@ pub fn advance_xmr_job_step<
                                     .is_ok()
                                 {
                                     wal_state_hash = new_hash;
-                                    // Persist immediately if Mode A is still waiting on BasicSwap's 10-conf sweep
-                                    if job.mode == XmrRouteMode::SolToXmr
+                                    // Persist immediately if Mode A or live Mode B is still waiting on BasicSwap's 10-conf sweep
+                                    if (job.mode == XmrRouteMode::SolToXmr
+                                        || (job.mode == XmrRouteMode::SolXmrSol
+                                            && basicswap.supports_live_mode_b_exit()))
                                         && !basicswap.is_swap_completed(&bid_id)
                                     {
                                         return Ok(JobStepOutcome::Progressed {

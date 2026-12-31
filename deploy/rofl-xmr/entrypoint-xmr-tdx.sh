@@ -213,6 +213,18 @@ with open(tmp_cfg, "w") as f:
     f.flush()
     os.fsync(f.fileno())
 os.replace(tmp_cfg, cfg_path)
+
+# Ensure every previously handed-out BTC/LTC deposit address is included in funded scans immediately on boot
+db_path = os.path.join(sys.argv[1], "db.sqlite")
+if os.path.exists(db_path):
+    try:
+        import sqlite3
+        con = sqlite3.connect(db_path, timeout=5)
+        con.execute("UPDATE wallet_addresses SET is_funded = 1 WHERE ever_used = 1 AND coin_type IN (1, 3)")
+        con.commit()
+        con.close()
+    except Exception:
+        pass
 PY
 chown swap_user:swap_user "$DATADIR/basicswap.json" 2>/dev/null || true
 
@@ -238,7 +250,8 @@ shutdown_gracefully() {
 }
 trap shutdown_gracefully SIGTERM SIGINT
 
-gosu swap_user basicswap-run -datadir="$DATADIR" >/dev/null 2>&1 &
+rm -f "$DATADIR/.pids" 2>/dev/null || true
+gosu swap_user basicswap-run -datadir="$DATADIR" >"$DATADIR/bs_stdout.log" 2>&1 &
 BS_PID=$!
 
 /app/neat-xmr-rofl "$@" &
