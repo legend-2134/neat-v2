@@ -306,10 +306,12 @@ mod tests {
                 lease_duration_secs: 1800,
                 dwell_min_secs: 10,
                 dwell_max_secs: 20,
+                pre_wal_jitter_range: (0, 0),
+                pre_ingress_jitter_range: (0, 0),
             };
             match advance_zec_job_step(&ctx, job_id, sap.epoch, &sealed, &cur, &mut sap, &mut exec, &mut fin).unwrap() {
                 ZecStepOutcome::Progressed { next_cursor } => cur = next_cursor,
-                ZecStepOutcome::WaitingForExitLegDwellOrBridge { .. } => now += 1000,
+                ZecStepOutcome::WaitingForIngressJitter | ZecStepOutcome::WaitingForExitLegDwellOrBridge { .. } => now += 1000,
                 ZecStepOutcome::ReadyToFinalize { final_status, .. } => {
                     assert_eq!(final_status, XMR_STATUS_COMPLETED);
                     break;
@@ -734,5 +736,114 @@ mod tests {
             validate_zec_job_payload(&job_id, &bad_mode),
             Err("helius_ring_requires_sol_zec_sol")
         );
+    }
+
+    #[test]
+    fn test_v470_nexus_metadata_hardening_padded_finalize_and_pre_shield_jitter() {
+        use crate::sapphire_queue::{
+            compute_sapphire_xmr_gas_limit, encode_batch_finalize, pad_and_shuffle_batch_finalize,
+            FIXED_BATCH_FINALIZE_GAS_LIMIT, XMR_BATCH_FINALIZE_MAX_ITEMS,
+        };
+
+        // 1. Constant-size dummy-padded batchFinalize produces identical 964-byte calldata for n = 0, 1, 3, 8
+        let mut expected_len = None;
+        for real_n in [0usize, 1, 3, 8] {
+            let real_items: Vec<([u8; 32], u64, u8)> = (0..real_n)
+                .map(|i| ([i as u8 + 1; 32], 2u64 + i as u64, XMR_STATUS_COMPLETED))
+                .collect();
+            let padded = pad_and_shuffle_batch_finalize(&real_items);
+            assert_eq!(padded.len(), XMR_BATCH_FINALIZE_MAX_ITEMS);
+            for item in &real_items {
+                assert!(padded.contains(item), "real item must survive pad+shuffle");
+            }
+            for &(_, _, st) in &padded {
+                assert!(st == XMR_STATUS_COMPLETED || st == XMR_STATUS_ABORTED_TO_ORIGIN);
+            }
+            let cd = encode_batch_finalize(&padded);
+            assert_eq!(cd.len(), 964);
+            if let Some(prev) = expected_len {
+                assert_eq!(cd.len(), prev);
+            }
+            expected_len = Some(cd.len());
+        }
+        assert_eq!(FIXED_BATCH_FINALIZE_GAS_LIMIT, 1_650_000);
+        assert_eq!(compute_sapphire_xmr_gas_limit(5_200), 6_000_000);
+
+        // 2. Legacy sealed cursor JSON (pre-v4.7.0 without jitter fields) deserializes cleanly via #[serde(default)]
+        let legacy_lease_json = r#"{"LeaseClaimed":{"lease_epoch":1,"deposit_lamports":120000000,"origin_solana_addr":"11111111111111111111111111111111","deposit_unix":1800000000}}"#;
+        let parsed_lease: ZecJobCursor = serde_json::from_str(legacy_lease_json).unwrap();
+        assert!(matches!(parsed_lease, ZecJobCursor::LeaseClaimed { wal_not_before_unix: 0, .. }));
+
+        let legacy_cp_json = r#"{"WalletCheckpointed":{"lease_epoch":1,"origin_solana_addr":"11111111111111111111111111111111","deposit_lamports":120000000,"per_job_u1_addr":"u1test","wallet_birthday":3731465,"wal_state_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#;
+        let parsed_cp: ZecJobCursor = serde_json::from_str(legacy_cp_json).unwrap();
+        assert!(matches!(parsed_cp, ZecJobCursor::WalletCheckpointed { ingress_not_before_unix: 0, .. }));
+
+        // 3. Stage-2 (pre-WAL) and Stage-3 (pre-shield) CSPRNG jitter gates block early execution and unblock after elapsed!
+        let kp = derive_hybrid_pq_keypair(&[0x77u8; 32]).unwrap();
+        let rec_kp = derive_hybrid_pq_keypair(&[0x88u8; 32]).unwrap();
+        let job_id = [0x44u8; 32];
+        let payload = ZecJobPayload {
+            version: 1,
+            job_id_hex: format!("0x{}", hex::encode(job_id)),
+            mode: ZecRouteMode::SolZecSol,
+            dest_zec_u1_address: None,
+            dest_sol_address: Some(REAL_SOL_DEST.to_string()),
+            exit_to_helius_ring: false,
+            helius_ring_owner_hash_hex: None,
+            user_recovery_x25519_pubkey_hex: format!("0x{}", hex::encode(rec_kp.public_key.x25519_public_key)),
+            user_recovery_mlkem768_pubkey_hex: format!("0x{}", hex::encode(&rec_kp.public_key.ml_kem768_public_key)),
+            min_zec_out_zats: 0,
+            min_sol_out_lamports: 0,
+            max_exit_legs: Some(2),
+            min_dwell_delay_secs: 0,
+            quote_expires_unix: 0,
+        };
+        let sealed = seal_hybrid_pq(
+            &kp.public_key,
+            &job_id,
+            &serde_json::to_vec(&payload).unwrap(),
+            CONSTANT_PADDED_JOB_PLAINTEXT_BYTES,
+            PqEnvelopeContext::Job,
+        )
+        .unwrap();
+        let mut sap = MockSapphire { checkpoints: vec![], epoch: 0 };
+        let mut exec = MockExec { compliance_ok: true, refunded: false, wiped: false, spendable: 630_000_000, settled_legs: 0 };
+        let mut fin = CoarseFinalizeBatcher::default();
+        let t0 = 1_800_000_000u64;
+        let ctx0 = ZecStepContext::default_with(&kp, t0);
+        let ZecStepOutcome::Progressed { next_cursor: c1 } = advance_zec_job_step(&ctx0, job_id, 0, &sealed, &ZecJobCursor::AwaitingDeposit, &mut sap, &mut exec, &mut fin).unwrap() else {
+            panic!("expected LeaseClaimed");
+        };
+        let ZecJobCursor::LeaseClaimed { wal_not_before_unix, .. } = c1 else {
+            panic!("expected LeaseClaimed cursor");
+        };
+        assert!((t0 + 15..=t0 + 75).contains(&wal_not_before_unix));
+        // Before jitter elapses -> WaitingForIngressJitter (NO WAL checkpoint yet!)
+        assert_eq!(
+            advance_zec_job_step(&ctx0, job_id, 1, &sealed, &c1, &mut sap, &mut exec, &mut fin).unwrap(),
+            ZecStepOutcome::WaitingForIngressJitter
+        );
+        assert!(sap.checkpoints.is_empty());
+        // Once wal_not_before_unix arrives -> WalletCheckpointed with 45..210s pre-shield gate!
+        let ctx1 = ZecStepContext::default_with(&kp, wal_not_before_unix);
+        let ZecStepOutcome::Progressed { next_cursor: c2 } = advance_zec_job_step(&ctx1, job_id, 1, &sealed, &c1, &mut sap, &mut exec, &mut fin).unwrap() else {
+            panic!("expected WalletCheckpointed");
+        };
+        assert_eq!(sap.checkpoints.len(), 1);
+        let ZecJobCursor::WalletCheckpointed { ingress_not_before_unix, .. } = c2 else {
+            panic!("expected WalletCheckpointed cursor");
+        };
+        assert!((wal_not_before_unix + 45..=wal_not_before_unix + 210).contains(&ingress_not_before_unix));
+        // Before pre-shield jitter elapses -> WaitingForIngressJitter!
+        assert_eq!(
+            advance_zec_job_step(&ctx1, job_id, 1, &sealed, &c2, &mut sap, &mut exec, &mut fin).unwrap(),
+            ZecStepOutcome::WaitingForIngressJitter
+        );
+        // Once ingress_not_before_unix arrives -> IngressDispatched!
+        let ctx2 = ZecStepContext::default_with(&kp, ingress_not_before_unix);
+        let ZecStepOutcome::Progressed { next_cursor: c3 } = advance_zec_job_step(&ctx2, job_id, 1, &sealed, &c2, &mut sap, &mut exec, &mut fin).unwrap() else {
+            panic!("expected IngressDispatched");
+        };
+        assert!(matches!(c3, ZecJobCursor::IngressDispatched { .. }));
     }
 }

@@ -12,6 +12,7 @@ pub const XMR_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
 
 pub const XMR_FINALIZE_EPOCH_SECS: u64 = 900; // 15-min UTC boundary
 pub const XMR_BATCH_FINALIZE_MAX_ITEMS: usize = 8;
+pub const FIXED_BATCH_FINALIZE_GAS_LIMIT: u64 = 1_650_000; // Constant gl for padded n=8 (padGas=1.4M + ~27k overhead)
 pub const XMR_UNFUNDED_TTL_SECS: u64 = 7_200; // 2h unfunded job expiry
 
 /// Lightweight header row from `NeatXmrJobQueue.getPendingJobHeaders(authToken, offset, limit)`.
@@ -53,10 +54,42 @@ pub fn compute_sapphire_xmr_gas_limit(payload_len: usize) -> u64 {
     if payload_len <= 3_500 {
         3_500_000
     } else if payload_len <= 9_000 {
-        10_000_000
+        6_000_000
     } else {
         13_500_000
     }
+}
+
+/// Pads any `0..=8` real finalize items to exact constant length `XMR_BATCH_FINALIZE_MAX_ITEMS` (8)
+/// with CSPRNG random dummy job IDs (silently skipped by `NeatXmrJobQueue.batchFinalize` before
+/// `SapphireSubcall.padGas(200_000 + n * 150_000)`) and Fisher-Yates shuffles the array.
+/// Eliminates Oasis Nexus `batchFinalize` batch-size (`gas_used`, `gas_limit`, ciphertext length) leaks!
+pub fn pad_and_shuffle_batch_finalize(
+    items: &[([u8; 32], u64, u8)],
+) -> Vec<([u8; 32], u64, u8)> {
+    use rand_core::{OsRng, RngCore};
+    let take = items.len().min(XMR_BATCH_FINALIZE_MAX_ITEMS);
+    let mut padded = Vec::with_capacity(XMR_BATCH_FINALIZE_MAX_ITEMS);
+    padded.extend_from_slice(&items[..take]);
+    while padded.len() < XMR_BATCH_FINALIZE_MAX_ITEMS {
+        let mut dummy_id = [0u8; 32];
+        OsRng.fill_bytes(&mut dummy_id);
+        let mut r = [0u8; 1];
+        OsRng.fill_bytes(&mut r);
+        let dummy_status = if (r[0] & 1) == 0 {
+            XMR_STATUS_COMPLETED
+        } else {
+            XMR_STATUS_ABORTED_TO_ORIGIN
+        };
+        padded.push((dummy_id, 1u64, dummy_status));
+    }
+    for i in (1..padded.len()).rev() {
+        let mut r = [0u8; 8];
+        OsRng.fill_bytes(&mut r);
+        let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+        padded.swap(i, j);
+    }
+    padded
 }
 
 fn push_u256_u64(out: &mut Vec<u8>, v: u64) {

@@ -30,6 +30,27 @@ pub const COARSE_FINALIZE_EPOCH_SECS: u64 = 7200; // 2-hour UTC epoch batching (
 pub const DEFAULT_LEASE_SECS: u64 = 7200; // 2 hours (matches Sapphire MAX_LEASE_SECS; eliminates renewLease timing heartbeats!)
 pub const UNFUNDED_EXPIRY_SECS: u64 = 7200; // 2 hours (matches Solidity UNFUNDED_TTL_SECS; prevents reverted expiry ROSE burn!)
 
+/// 3-stage CSPRNG pre-shield decoupling ranges (obliterates Nexus submitJob -> Solana shield +1..+23s alignment & submit-order leaks!)
+pub const PRE_LEASE_JITTER_MIN_SECS: u64 = 20;
+pub const PRE_LEASE_JITTER_MAX_SECS: u64 = 90;
+pub const PRE_WAL_JITTER_MIN_SECS: u64 = 15;
+pub const PRE_WAL_JITTER_MAX_SECS: u64 = 75;
+pub const PRE_INGRESS_JITTER_MIN_SECS: u64 = 45;
+pub const PRE_INGRESS_JITTER_MAX_SECS: u64 = 210;
+pub const POISSON_FINALIZE_MIN_SECS: u64 = 1_500; // 25 min
+pub const POISSON_FINALIZE_MAX_SECS: u64 = 3_600; // 60 min
+
+/// Uniform CSPRNG jitter in `[min_secs, max_secs]` inclusive.
+pub fn sample_csprng_jitter_secs(min_secs: u64, max_secs: u64) -> u64 {
+    if max_secs <= min_secs {
+        return min_secs;
+    }
+    let span = max_secs - min_secs + 1;
+    let mut r = [0u8; 8];
+    OsRng.fill_bytes(&mut r);
+    min_secs + (u64::from_le_bytes(r) % span)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitLegExecState {
     pub leg_index: u8,
@@ -77,6 +98,9 @@ pub enum ZecJobCursor {
         deposit_lamports: u64,
         origin_solana_addr: String,
         deposit_unix: u64,
+        /// CSPRNG pre-WAL jitter gate decoupling `claimLease` from `checkpointTranscript` on Nexus.
+        #[serde(default)]
+        wal_not_before_unix: u64,
     },
     /// Per-job Ironwood wallet created & PQ WAL checkpointed ONCE on Sapphire BEFORE moving funds.
     /// Splitting this from `IngressDispatched` eliminates Sapphire retry WAL `-34,200 gas` leaks
@@ -88,6 +112,9 @@ pub enum ZecJobCursor {
         per_job_u1_addr: String,
         wallet_birthday: u64,
         wal_state_hash: [u8; 32],
+        /// CSPRNG pre-shield jitter gate decoupling Sapphire submits/WALs from Solana shield txs.
+        #[serde(default)]
+        ingress_not_before_unix: u64,
     },
     /// Solana fee-split + Jupiter + 1Click ingress dispatched into Ironwood!
     IngressDispatched {
@@ -137,12 +164,14 @@ impl ZecJobCursor {
                 deposit_lamports,
                 origin_solana_addr,
                 deposit_unix,
+                wal_not_before_unix,
                 ..
             } => Self::LeaseClaimed {
                 lease_epoch: new_epoch,
                 deposit_lamports,
                 origin_solana_addr,
                 deposit_unix,
+                wal_not_before_unix,
             },
             Self::WalletCheckpointed {
                 origin_solana_addr,
@@ -150,6 +179,7 @@ impl ZecJobCursor {
                 per_job_u1_addr,
                 wallet_birthday,
                 wal_state_hash,
+                ingress_not_before_unix,
                 ..
             } => Self::WalletCheckpointed {
                 lease_epoch: new_epoch,
@@ -158,6 +188,7 @@ impl ZecJobCursor {
                 per_job_u1_addr,
                 wallet_birthday,
                 wal_state_hash,
+                ingress_not_before_unix,
             },
             Self::IngressDispatched {
                 origin_solana_addr,
@@ -213,6 +244,7 @@ impl ZecJobCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZecStepOutcome {
     WaitingForDeposit,
+    WaitingForIngressJitter,
     WaitingForIngressConfirmation,
     WaitingForIronwoodSpendable,
     WaitingForExitLegDwellOrBridge {
@@ -469,6 +501,8 @@ pub struct ZecStepContext<'a> {
     pub lease_duration_secs: u64,
     pub dwell_min_secs: u64,
     pub dwell_max_secs: u64,
+    pub pre_wal_jitter_range: (u64, u64),
+    pub pre_ingress_jitter_range: (u64, u64),
 }
 
 impl<'a> ZecStepContext<'a> {
@@ -480,6 +514,8 @@ impl<'a> ZecStepContext<'a> {
             lease_duration_secs: DEFAULT_LEASE_SECS,
             dwell_min_secs: MIN_DWELL_SECS,
             dwell_max_secs: MAX_DWELL_SECS,
+            pre_wal_jitter_range: (PRE_WAL_JITTER_MIN_SECS, PRE_WAL_JITTER_MAX_SECS),
+            pre_ingress_jitter_range: (PRE_INGRESS_JITTER_MIN_SECS, PRE_INGRESS_JITTER_MAX_SECS),
         }
     }
 }
@@ -521,12 +557,22 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
                 });
             }
+            let raw_wal_nb = ctx.now_unix.saturating_add(sample_csprng_jitter_secs(
+                ctx.pre_wal_jitter_range.0,
+                ctx.pre_wal_jitter_range.1,
+            ));
+            let wal_not_before_unix = if job.quote_expires_unix > 0 {
+                raw_wal_nb.min(job.quote_expires_unix.saturating_sub(90))
+            } else {
+                raw_wal_nb
+            };
             Ok(ZecStepOutcome::Progressed {
                 next_cursor: ZecJobCursor::LeaseClaimed {
                     lease_epoch,
                     deposit_lamports: dep.lamports,
                     origin_solana_addr: dep.origin_solana_addr,
                     deposit_unix: ctx.now_unix,
+                    wal_not_before_unix,
                 },
             })
         }
@@ -535,8 +581,12 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
             lease_epoch,
             deposit_lamports,
             origin_solana_addr,
+            wal_not_before_unix,
             ..
         } => {
+            if ctx.now_unix < wal_not_before_unix {
+                return Ok(ZecStepOutcome::WaitingForIngressJitter);
+            }
             let (target_u1, wallet_birthday, wal_state_hash) = match job.mode {
                 ZecRouteMode::SolToZec => {
                     let u1 = job
@@ -569,9 +619,19 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     (u1, bday, h)
                 }
             };
+            let raw_ing_nb = ctx.now_unix.saturating_add(sample_csprng_jitter_secs(
+                ctx.pre_ingress_jitter_range.0,
+                ctx.pre_ingress_jitter_range.1,
+            ));
+            let ingress_not_before_unix = if job.quote_expires_unix > 0 {
+                raw_ing_nb.min(job.quote_expires_unix.saturating_sub(30))
+            } else {
+                raw_ing_nb
+            };
             // Persist `WalletCheckpointed` BEFORE Solana/Jupiter/1Click execution so:
             // 1. Retrying Solana/1Click NEVER re-writes `checkpointTranscript` (-34,200 gas leak closed!).
-            // 2. Phase B can execute all `WalletCheckpointed` jobs concurrently in shuffled order!
+            // 2. Phase B waits past `ingress_not_before_unix` (45..210s CSPRNG) & shuffles concurrently,
+            //    obliterating the Nexus `submitJob` <-> Solana shield `+1..+23s` timing alignment!
             Ok(ZecStepOutcome::Progressed {
                 next_cursor: ZecJobCursor::WalletCheckpointed {
                     lease_epoch,
@@ -580,6 +640,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     per_job_u1_addr: target_u1,
                     wallet_birthday,
                     wal_state_hash,
+                    ingress_not_before_unix,
                 },
             })
         }
@@ -591,7 +652,11 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
             per_job_u1_addr,
             wallet_birthday,
             wal_state_hash,
+            ingress_not_before_unix,
         } => {
+            if ctx.now_unix < ingress_not_before_unix {
+                return Ok(ZecStepOutcome::WaitingForIngressJitter);
+            }
             let (fee_split_sig, rail, oneclick_in_deposit) = exec.execute_sol_ingress_to_ironwood(
                 &job_id,
                 deposit_lamports,

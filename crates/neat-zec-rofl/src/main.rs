@@ -241,6 +241,8 @@ async fn main() -> ExitCode {
             let mut config_synced = local_mock;
             let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
             let mut expire_attempt_unix: HashMap<[u8; 32], u64> = HashMap::new();
+            let mut pre_lease_not_before: HashMap<[u8; 32], u64> = HashMap::new();
+            let mut next_finalize_slot_unix: u64 = 0;
 
             loop {
                 let now_sys = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -258,6 +260,7 @@ async fn main() -> ExitCode {
                         let active_ids: HashSet<[u8; 32]> = headers.iter().map(|h| h.job_id).collect();
                         payload_cache.retain(|id, _| active_ids.contains(id));
                         expire_attempt_unix.retain(|id, _| active_ids.contains(id));
+                        pre_lease_not_before.retain(|id, _| active_ids.contains(id));
                         neat_zec_rofl::http::update_cached_pending_count(headers.len() as u64);
 
                         // Prune confirmed terminal jobs
@@ -368,7 +371,20 @@ async fn main() -> ExitCode {
                                 .unwrap_or(ZecJobCursor::AwaitingDeposit);
 
                             match cur_latest {
-                                ZecJobCursor::AwaitingDeposit | ZecJobCursor::LeaseClaimed { .. } => {
+                                ZecJobCursor::AwaitingDeposit => {
+                                    // Stage-1 CSPRNG pre-lease jitter (20..90s): decouples Nexus `submitJob`
+                                    // order/timing from `claimLease` order/timing without touching any funds!
+                                    let lease_nb = *pre_lease_not_before.entry(jid).or_insert_with(|| {
+                                        sapphire_now.saturating_add(
+                                            neat_zec_rofl::worker::sample_csprng_jitter_secs(
+                                                neat_zec_rofl::worker::PRE_LEASE_JITTER_MIN_SECS,
+                                                neat_zec_rofl::worker::PRE_LEASE_JITTER_MAX_SECS,
+                                            ),
+                                        )
+                                    });
+                                    if sapphire_now < lease_nb {
+                                        continue;
+                                    }
                                     let mut step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
                                     step_ctx.job_created_at = hdr.created_at;
                                     match advance_zec_job_step(
@@ -382,15 +398,54 @@ async fn main() -> ExitCode {
                                         &mut finalizer,
                                     ) {
                                         Ok(ZecStepOutcome::Progressed { next_cursor }) => {
-                                            let is_wallet_cp = matches!(next_cursor, ZecJobCursor::WalletCheckpointed { .. });
+                                            pre_lease_not_before.remove(&jid);
                                             if let Ok(mut g) = cursors_bg.lock() {
                                                 g.insert(jid, next_cursor);
                                                 let _ = store_bg.save(&g);
                                             }
-                                            // If we just finished `LeaseClaimed -> WalletCheckpointed`, queue into Phase B
-                                            // so all batch ingresses fire concurrently in shuffled order!
-                                            if is_wallet_cp {
-                                                phase_b_jobs.push((hdr, sealed));
+                                        }
+                                        Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
+                                            pre_lease_not_before.remove(&jid);
+                                            let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
+                                            if let Ok(mut g) = cursors_bg.lock() {
+                                                g.insert(
+                                                    jid,
+                                                    ZecJobCursor::PendingFinalize {
+                                                        lease_epoch,
+                                                        final_status,
+                                                        completed_epoch,
+                                                    },
+                                                );
+                                                let _ = store_bg.save(&g);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                ZecJobCursor::LeaseClaimed { wal_not_before_unix, .. } => {
+                                    // Stage-2 CSPRNG pre-WAL jitter (15..75s): decouples `claimLease` from `checkpointTranscript`!
+                                    if sapphire_now < wal_not_before_unix {
+                                        continue;
+                                    }
+                                    let mut step_ctx = ZecStepContext::default_with(&pq_bg, sapphire_now);
+                                    step_ctx.job_created_at = hdr.created_at;
+                                    match advance_zec_job_step(
+                                        &step_ctx,
+                                        jid,
+                                        hdr.lease_epoch,
+                                        &sealed,
+                                        &cur_latest,
+                                        &mut sap_mut,
+                                        &mut exec_bg,
+                                        &mut finalizer,
+                                    ) {
+                                        Ok(ZecStepOutcome::Progressed { next_cursor }) => {
+                                            // Do NOT chain directly into Phase B on the same tick!
+                                            // `WalletCheckpointed` holds `ingress_not_before_unix` (45..210s CSPRNG)
+                                            // so Solana shield timing is completely unaligned with Sapphire txs.
+                                            if let Ok(mut g) = cursors_bg.lock() {
+                                                g.insert(jid, next_cursor);
+                                                let _ = store_bg.save(&g);
                                             }
                                         }
                                         Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
@@ -410,8 +465,11 @@ async fn main() -> ExitCode {
                                         _ => {}
                                     }
                                 }
-                                ZecJobCursor::WalletCheckpointed { .. } => {
-                                    phase_b_jobs.push((hdr, sealed));
+                                ZecJobCursor::WalletCheckpointed { ingress_not_before_unix, .. } => {
+                                    // Stage-3 CSPRNG pre-shield gate: only dispatch into Phase B once jitter elapsed!
+                                    if sapphire_now >= ingress_not_before_unix {
+                                        phase_b_jobs.push((hdr, sealed));
+                                    }
                                 }
                                 ZecJobCursor::IngressDispatched { .. } | ZecJobCursor::IronwoodDwellingAndExiting { .. } => {
                                     phase_c_jobs.push((hdr, sealed));
@@ -594,10 +652,20 @@ async fn main() -> ExitCode {
                             let _ = t.join();
                         }
 
-                        // Flush ready coarse-epoch finalizations in <=8-item chunks with on-chain
-                        // lease_epoch pre-check so one stale job never poisons a batch (fixes P1-5!).
-                        let batch = finalizer.ready_batch(sapphire_now);
-                        if !batch.is_empty() {
+                        // Unified Poisson-scheduled constant-size (`n = 8`, `gl = 1,650,000`, `padGas = 1,400,000`)
+                        // `batchFinalize` emitter: fires EVERY 25..60 min with EITHER `1..=8` ready real jobs padded
+                        // to `8` OR `0` real jobs (`8` CSPRNG dummy IDs) as indistinguishable cover traffic!
+                        // Completely eliminates Oasis Nexus batch-size (`gasUsed`/`gasLimit`) & epoch-activity leaks.
+                        if next_finalize_slot_unix == 0 {
+                            next_finalize_slot_unix = sapphire_now.saturating_add(
+                                neat_zec_rofl::worker::sample_csprng_jitter_secs(
+                                    neat_zec_rofl::worker::POISSON_FINALIZE_MIN_SECS,
+                                    neat_zec_rofl::worker::POISSON_FINALIZE_MAX_SECS,
+                                ),
+                            );
+                        }
+                        if sapphire_now >= next_finalize_slot_unix {
+                            let batch = finalizer.ready_batch(sapphire_now);
                             let mut valid_items = Vec::with_capacity(batch.len());
                             let mut stale_drop = Vec::new();
                             for (jid, le, st) in batch {
@@ -606,7 +674,6 @@ async fn main() -> ExitCode {
                                         valid_items.push((jid, le, st));
                                     }
                                     Ok(info) if info.status == 1 && info.lease_epoch > 0 && info.lease_epoch != le => {
-                                        // Reconcile drifted lease_epoch so PendingFinalize never loops forever (fixes P2-3!)
                                         finalizer.update_epoch(&jid, info.lease_epoch);
                                         if let Ok(mut g) = cursors_bg.lock() {
                                             if let Some(c) = g.remove(&jid) {
@@ -625,12 +692,26 @@ async fn main() -> ExitCode {
                             if !stale_drop.is_empty() {
                                 finalizer.remove_many(&stale_drop);
                             }
-                            for chunk in valid_items.chunks(8) {
-                                if sap_arc.batch_finalize(chunk).is_ok() {
-                                    let done_ids: Vec<[u8; 32]> = chunk.iter().map(|b| b.0).collect();
-                                    finalizer.remove_many(&done_ids);
-                                }
+                            // Fisher-Yates shuffle ready items before taking at most 1 chunk of 8 per Poisson tick
+                            // (prevents a large batch from leaking batch size via back-to-back finalize bursts!).
+                            for i in (1..valid_items.len()).rev() {
+                                let mut r = [0u8; 8];
+                                OsRng.fill_bytes(&mut r);
+                                let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+                                valid_items.swap(i, j);
                             }
+                            let take = valid_items.len().min(8);
+                            let chunk = &valid_items[..take];
+                            if sap_arc.batch_finalize(chunk).is_ok() && !chunk.is_empty() {
+                                let done_ids: Vec<[u8; 32]> = chunk.iter().map(|b| b.0).collect();
+                                finalizer.remove_many(&done_ids);
+                            }
+                            next_finalize_slot_unix = sapphire_now.saturating_add(
+                                neat_zec_rofl::worker::sample_csprng_jitter_secs(
+                                    neat_zec_rofl::worker::POISSON_FINALIZE_MIN_SECS,
+                                    neat_zec_rofl::worker::POISSON_FINALIZE_MAX_SECS,
+                                ),
+                            );
                         }
                     }
                 }

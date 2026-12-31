@@ -36,14 +36,15 @@ use crate::sapphire_queue::{
     encode_get_job_payload, encode_get_job_status, encode_get_pending_job_headers,
     encode_is_read_auth_initialized, encode_pending_count, encode_pq_pubkey_commitment,
     encode_prune_completed_transcript, encode_renew_lease, encode_set_enclave_config,
-    encode_submit_job, encode_verify_read_auth, PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
+    encode_submit_job, encode_verify_read_auth, pad_and_shuffle_batch_finalize,
+    PendingSapphireXmrJobHeader, SapphireJobStatusInfo, FIXED_BATCH_FINALIZE_GAS_LIMIT,
 };
 use crate::sol_splitter::{
     build_signed_helius_sol_deposit_tx_exact, build_signed_sol_clean_payout_tx_flexible,
     compute_quantized_helius_deposit_lamports,
     build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx,
     build_signed_sol_origin_refund_tx, compute_helius_deposit_total_fee, EnclaveSolIngressSeed,
-    JobSolIngressKey, HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS, HELIUS_DEPOSIT_CU_LIMIT,
+    JobSolIngressKey, HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS,
     HELIUS_SOL_INTERFACE_ADDR, HELIUS_SPR_PROGRAM_ID, HELIUS_STATE_TREE_ADDR,
     NEAT_FEE_ROUTER_PROGRAM_ID, NEAT_TOTAL_FEE_BPS, PREV_NEAT_FEE_ROUTER_PROGRAM_ID,
     SOLANA_BASE_TX_FEE_LAMPORTS, SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
@@ -551,13 +552,14 @@ impl LiveSapphireZecDriver {
             })
     }
 
+    /// Constant-size (`n = 8`), constant-gas (`gl = 1,650,000`, `padGas = 1,400,000`) shuffled
+    /// `batchFinalize`. Accepts `0..=8` real items (including `&[]` for pure cover heartbeats)
+    /// so Nexus can NEVER distinguish real finalize batch size or idle vs active epochs!
     pub fn batch_finalize(&self, items: &[([u8; 32], u64, u8)]) -> Result<(), &'static str> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let cd = encode_batch_finalize(items);
-        let gas = 350_000u64 + (items.len() as u64) * 200_000;
-        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, gas)?;
+        let padded = pad_and_shuffle_batch_finalize(items);
+        let cd = encode_batch_finalize(&padded);
+        self.appd
+            .submit_sapphire_tx(&self.contract_hex, &cd, FIXED_BATCH_FINALIZE_GAS_LIMIT)?;
         Ok(())
     }
 
