@@ -2038,6 +2038,80 @@ impl LiveBasicSwapDriver {
         if v > 0 { Some(v) } else { None }
     }
 
+    /// Queries live on-chain balance (confirmed + unconfirmed, atomic units) for a specific
+    /// `bridge_deposit_addr` so a timed-out/zombie job can NEVER steal another job's LTC/BTC from
+    /// the shared BasicSwap wallet after its own UTXO was already spent or refunded!
+    fn fetch_onchain_bridge_addr_balance_atomic(
+        bridge_coin: &str,
+        addr: &str,
+    ) -> Option<u128> {
+        if addr.is_empty() {
+            return Some(0);
+        }
+        let agent = http_agent(10);
+        match bridge_coin {
+            "LTC" => {
+                let u = format!("https://api.blockcypher.com/v1/ltc/main/addrs/{addr}/balance");
+                if let Ok(resp) = agent.get(&u).call() {
+                    if let Ok(v) = resp.into_json::<Value>() {
+                        let c = v.get("balance").and_then(|n| n.as_u64()).unwrap_or(0) as u128;
+                        let u_bal = v.get("unconfirmed_balance").and_then(|n| n.as_i64()).unwrap_or(0);
+                        let total = if u_bal >= 0 { c.saturating_add(u_bal as u128) } else { c.saturating_sub((-u_bal) as u128) };
+                        return Some(total);
+                    }
+                }
+                None
+            }
+            "BTC" => {
+                let u = format!("https://blockstream.info/api/address/{addr}");
+                if let Ok(resp) = agent.get(&u).call() {
+                    if let Ok(v) = resp.into_json::<Value>() {
+                        let funded = v.pointer("/chain_stats/funded_txo_sum").and_then(|n| n.as_u64()).unwrap_or(0) as u128
+                            + v.pointer("/mempool_stats/funded_txo_sum").and_then(|n| n.as_u64()).unwrap_or(0) as u128;
+                        let spent = v.pointer("/chain_stats/spent_txo_sum").and_then(|n| n.as_u64()).unwrap_or(0) as u128
+                            + v.pointer("/mempool_stats/spent_txo_sum").and_then(|n| n.as_u64()).unwrap_or(0) as u128;
+                        return Some(funded.saturating_sub(spent));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Rate-limited (1 per 120s per coin) Electrum `watchaddress` + `rescan` trigger when 1Click
+    /// confirms on-chain settlement but BasicSwap Electrum hasn't credited the address yet.
+    fn maybe_trigger_basicswap_rescan(&self, bridge_coin: &str, addr: &str) {
+        static LAST_RESCAN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+        let map = LAST_RESCAN.get_or_init(|| Mutex::new(HashMap::new()));
+        let should_run = if let Ok(mut g) = map.lock() {
+            let ok = g
+                .get(bridge_coin)
+                .is_none_or(|ts| ts.elapsed().as_secs() >= 120);
+            if ok {
+                g.insert(bridge_coin.to_string(), Instant::now());
+            }
+            ok
+        } else {
+            false
+        };
+        if !should_run {
+            return;
+        }
+        let ticker = bridge_coin.to_ascii_lowercase();
+        let agent = http_agent(20);
+        if !addr.is_empty() {
+            let _ = agent
+                .post(&format!("{}/json/wallets/{ticker}/watchaddress", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({ "address": addr, "label": "neat_bridge_in" }));
+        }
+        let _ = agent
+            .post(&format!("{}/json/wallets/{ticker}/rescan", self.basicswap_url))
+            .set("Content-Type", "application/json")
+            .send_json(json!({}));
+    }
+
     /// Fetch confirmed single-coin BasicSwap wallet balance cleanly, falling back to `/json/wallets`
     /// whenever `/json/wallets/{ticker}` returns an error object or omits `"balance"`.
     fn fetch_basicswap_coin_balance_atomic(&self, bridge_coin: &str) -> Result<u128, &'static str> {
@@ -2236,6 +2310,11 @@ impl LiveBasicSwapDriver {
         let available_for_this_job = wallet_confirmed.saturating_sub(reserved_others);
         let max_fee_variance = bridge_miner_fee_reserve_atomic(&rec.bridge_coin).unwrap_or(200_000);
         if available_for_this_job.saturating_add(max_fee_variance) < required_bridge {
+            // If 1Click already delivered on-chain but Electrum wallet hasn't indexed this address yet
+            // (e.g. gap limit or Electrum server switch), trigger a rate-limited watchaddress + rescan!
+            if wallet_confirmed.saturating_add(max_fee_variance) < required_bridge {
+                self.maybe_trigger_basicswap_rescan(&rec.bridge_coin, &rec.bridge_deposit_addr);
+            }
             return Err("leg1_bridge_tx_awaiting_basicswap_conf");
         }
         let effective_bridge = required_bridge.min(available_for_this_job);
@@ -2794,8 +2873,30 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 || rec.bid_attempts >= MAX_BASICSWAP_REBID_ATTEMPTS
                 || split_timed_out
             {
+                // CRITICAL CROSS-JOB FUND ISOLATION (v3.8.5): Verify THIS job's OWN `bridge_deposit_addr`
+                // actually still holds unspent funds on-chain before touching the shared BasicSwap wallet!
+                // If its UTXO was already spent (completed swap or prior reverse refund), finalize cleanly
+                // so a zombie job can NEVER steal another concurrent job's LTC/BTC!
+                let Some(own_addr_unspent) = Self::fetch_onchain_bridge_addr_balance_atomic(
+                    &rec.bridge_coin,
+                    &rec.bridge_deposit_addr,
+                ) else {
+                    return Err("reverse_refund_addr_balance_check_err");
+                };
+                let fee_floor = bridge_miner_fee_reserve_atomic(&rec.bridge_coin)
+                    .unwrap_or(200_000)
+                    .saturating_mul(2);
+                if own_addr_unspent <= fee_floor {
+                    rec.reverse_refund_completed = true;
+                    rec.needs_reverse_refund = true;
+                    rec.credited_bridge_atomic = 0;
+                    rec.bid_id = None;
+                    rec.lock_a_confirmed = true;
+                    let _ = self.ledger.upsert(*job_id, rec.clone());
+                    return Err("basicswap_reverse_refund_completed");
+                }
                 let own_bridge = if rec.credited_bridge_atomic > 0 {
-                    rec.credited_bridge_atomic
+                    rec.credited_bridge_atomic.min(own_addr_unspent)
                 } else {
                     // Fetch NEAR actual_out directly without being blocked by other jobs' reservations
                     let agent = http_agent(12);
@@ -2820,6 +2921,7 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                         .and_then(|s| s.parse::<u128>().ok())
                         .filter(|&n| n > 0)
                         .ok_or("near_intents_actual_out_missing")?
+                        .min(own_addr_unspent)
                 };
                 self.attempt_reverse_bridge_refund(job_id, &mut rec, own_bridge)?;
                 return Err("basicswap_reverse_refund_completed");

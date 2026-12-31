@@ -322,7 +322,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.8.3",
+            version: "v3.8.5",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -411,12 +411,20 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
                 XMR_STATUS_PENDING => local_stage.unwrap_or("awaiting_deposit"),
                 _ => "not_found",
             };
+            let bs_d = st
+                .basicswap_diag
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let job_d = lookup_job_diag(&id_raw).unwrap_or_default();
+            let combined_diag = format!("{job_d}|bs={bs_d}");
             return Json(XmrJobStatusResp {
                 job_id: format!("0x{}", hex::encode(id_raw)),
                 status: status_str,
                 stage,
                 wal_epoch: info.latest_transcript_epoch,
-                diag: lookup_job_diag(&id_raw),
+                diag: Some(combined_diag),
             })
             .into_response();
         }
