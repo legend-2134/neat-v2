@@ -54,8 +54,11 @@ const defaultZkRail = [
   // Verified Neat v2.5.1 burned-admin Intel TDX ROFL enclave replicas
   "https://p8080.m369.opf-mainnet-rofl-55.rofl.app",
   "https://p8080.m370.opf-mainnet-rofl-55.rofl.app",
-  // Verified Neat v3.3 Post-Quantum Native Monero Intel TDX ROFL enclave
+  // Verified Neat v3.6 Post-Quantum Native Monero Intel TDX ROFL enclave
   "https://p8080.m372.opf-mainnet-rofl-55.rofl.app",
+  // Verified Neat v4.3 Zcash Ironwood Intel TDX ROFL enclave + Jupiter live quote API
+  "https://p8080.m374.opf-mainnet-rofl-55.rofl.app",
+  "https://lite-api.jup.ag",
 ].join(",");
 const zkRail = list("CSP_ZK_RAIL", defaultZkRail).map(origin);
 const services = list("CSP_SERVICES", "").map(origin);
@@ -75,9 +78,9 @@ export const csp = [
   `script-src 'self' 'wasm-unsafe-eval'${turnstile}`,
   `frame-src${turnstile || " 'none'"}`,
   "worker-src 'self' blob:",
-  "style-src 'self'",
+  "style-src 'self' https://fonts.googleapis.com",
   "img-src 'self' data:",
-  "font-src 'self'",
+  "font-src 'self' https://fonts.gstatic.com",
   `connect-src 'self' ${connectOrigins.join(" ")}`.trim(),
   "frame-ancestors 'none'",
   "base-uri 'none'",

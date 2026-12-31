@@ -1157,7 +1157,7 @@ describe("Neat v2 Track D Cross-Language Cryptography & Safety Invariants", () =
     expect(q14.autoStaggerEligible).toBe(false);
 
     // 4. Verify quick-fill chips in index.html are clean autofill presets ($25, $50, $100, $500, $1k, $5k)
-    const indexHtml = readFileSync(resolve(REPO_ROOT, "apps/web/index.html"), "utf8");
+    const indexHtml = readFileSync(resolve(REPO_ROOT, "apps/web/legacy.html"), "utf8");
     const pillMatches = Array.from(indexHtml.matchAll(/data-tier-usd="(\d+)"/g)).map((m) =>
       Number(m[1]),
     );

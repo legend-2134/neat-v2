@@ -128,6 +128,7 @@ mod tests {
             min_zec_out_zats: 900_000,
             min_sol_out_lamports: 0,
             max_exit_legs: None,
+            min_dwell_delay_secs: 0,
             quote_expires_unix: 0,
         };
         validate_zec_job_payload(&job_id, &payload).unwrap();
@@ -249,6 +250,7 @@ mod tests {
             min_zec_out_zats: 0,
             min_sol_out_lamports: 0,
             max_exit_legs: Some(3),
+            min_dwell_delay_secs: 0,
             quote_expires_unix: 0,
         };
         let sealed = seal_hybrid_pq(
@@ -323,6 +325,7 @@ mod tests {
             min_zec_out_zats: 0,
             min_sol_out_lamports: 0,
             max_exit_legs: Some(1),
+            min_dwell_delay_secs: 0,
             quote_expires_unix: 0,
         };
         let sealed = seal_hybrid_pq(

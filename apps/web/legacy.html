@@ -1,0 +1,1408 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Neat — Private Solana routing · Zero custody</title>
+    <meta
+      name="description"
+      content="Zero-custody private Solana routing with true any-amount transfers, 1-to-100 staggered splits, dual-gate enclave screening, and 22 Lean 4 model proofs."
+    />
+    <meta property="og:title" content="Neat — Private Solana routing · Zero custody" />
+    <meta
+      property="og:description"
+      content="Zero-custody private Solana routing with true any-amount transfers, 1-to-100 staggered splits, dual-gate enclave screening, and 22 Lean 4 model proofs."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://www.neat.exchange" />
+    <meta property="og:image" content="https://www.neat.exchange/neat-icon.jpg" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Neat — Private Solana routing · Zero custody" />
+    <meta name="twitter:image" content="https://www.neat.exchange/neat-icon.jpg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/neat-icon.jpg" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1 role="link" tabindex="0" aria-label="Neat — Private Send" title="Private Send">
+        <svg viewBox="0 0 100 100" aria-hidden="true">
+          <rect width="100" height="100" rx="20" fill="#090909" />
+          <g fill="currentColor">
+            <path
+              d="M20 19.9H36.1L52.2 41.2L47.8 51.2L29.7 27.4V72C29.7 76.6 32.8 79.1 38.1 79.2V80.1H20V79.2C25.3 79.1 28.4 76.6 28.4 72V26.2C28.4 23 25.2 20.9 20 20.8Z"
+            />
+            <path
+              d="M54.6 44.3L70.2 65V27.6C70.2 23.1 67.1 20.9 61.8 20.8V19.9H80V20.8C74.7 20.9 71.6 23.1 71.6 27.6V80.1H70L50.2 54.4Z"
+            />
+          </g></svg
+        >Neat
+      </h1>
+      <div class="nav-switch" role="group" aria-label="Page">
+        <button id="nav-tab-send" type="button" aria-pressed="true">Private Send</button>
+        <button id="nav-tab-xmr" type="button" aria-pressed="false"><span class="nav-xmr-dot" aria-hidden="true"></span>Monero</button>
+      </div>
+      <button
+        id="v2-header-status"
+        class="pill live"
+        type="button"
+        title="Inspect live Intel TDX attestation, replica health & immutable contracts"
+      >
+        Intel TDX Attested · Immutable
+      </button>
+      <button
+        id="header-ca-copy"
+        class="pill header-ca-pill"
+        type="button"
+        title="Copy $Neat token CA: 62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX"
+      >
+        <span class="header-ca-tag">$Neat</span>
+        <span class="mono">62j4hT…9mMX</span>
+        <span class="header-ca-action" id="header-ca-label">Copy CA</span>
+      </button>
+      <div id="rails" class="pill" hidden>
+        <span id="board-state">OTC off</span> · THORChain XMR <span id="pool-state">Checking</span>
+      </div>
+      <nav aria-label="Accounts and preferences">
+        <button id="header-xmr-vault-btn" type="button" hidden>XMR Vault</button>
+        <button id="header-how-btn" type="button">How it works</button>
+        <button data-panel="wallet-card" id="wallet-open" hidden>
+          <i data-icon="vault"></i><span id="private-label">Private Vault</span><span hidden id="vault-label">Create XMR Vault</span>
+        </button>
+        <button id="connect" type="button">
+          <i data-icon="wallet"></i><span id="sol-label">Connect Wallet</span>
+        </button>
+        <button data-panel="journal-card" id="activity" aria-label="Activity">
+          <i data-icon="activity"></i><span>Activity</span><b id="count" hidden></b>
+        </button>
+        <button data-panel="settings-card" id="settings" aria-label="Settings" title="Settings &amp; Hidden XMR Address">
+          <i data-icon="settings"></i>
+        </button>
+      </nav>
+    </header>
+    <main>
+      <article>
+        <div role="tablist" aria-label="Terminal" hidden>
+          <button role="tab" aria-controls="route-card" aria-selected="true" id="route-tab">
+            <i data-icon="route"></i>Private Route
+          </button>
+          <button role="tab" aria-controls="swap-card" aria-selected="false" id="swap-tab">
+            <i data-icon="flip"></i>Swap
+          </button>
+          <button role="tab" aria-controls="book-card" aria-selected="false" id="book-tab">
+            <i data-icon="book"></i>P2P OTC
+          </button>
+        </div>
+        <section role="tabpanel" id="route-card" aria-labelledby="route-tab">
+          <div class="rail-switch rail-switch-3" role="group" aria-label="Private route rail" hidden>
+            <button id="rail-opt-v2" aria-pressed="true" type="button">
+              <strong>One-Click</strong>
+            </button>
+            <button id="rail-opt-zk" aria-pressed="false" type="button">
+              <strong>Self-Hosted</strong>
+            </button>
+            <button id="rail-opt-monero" aria-pressed="false" type="button">
+              <strong>Monero</strong>
+              <small id="rail-opt-monero-sub" hidden>Live 1-Way OTC · THORChain Pending</small>
+            </button>
+          </div>
+          <div id="v2-route-panel">
+            <div class="asset v2-card-amount">
+              <div class="row">
+                <label for="v2-amount" id="v2-amount-label">You send</label>
+                <span class="balance" id="v2-balance" hidden>Balance: —</span>
+              </div>
+              <div class="row amount">
+                <input
+                  id="v2-amount"
+                  inputmode="decimal"
+                  placeholder="2.00"
+                  value="2"
+                  autocomplete="off"
+                />
+                <div class="v2-asset-toggle" role="group" aria-label="Deposit currency">
+                  <button id="v2-asset-sol" type="button" aria-pressed="true">SOL</button>
+                  <button id="v2-asset-usdc" type="button" aria-pressed="false">USDC</button>
+                </div>
+                <span class="badge" id="v2-asset-badge" hidden>SOL</span>
+              </div>
+              <div class="v2-tier-chips" id="v2-tier-chips" role="group" aria-label="Quick fill amounts">
+                <button type="button" data-tier-usd="25">$25</button>
+                <button type="button" data-tier-usd="50">$50</button>
+                <button type="button" data-tier-usd="100">$100</button>
+                <button type="button" data-tier-usd="500">$500</button>
+                <button type="button" data-tier-usd="1000">$1k</button>
+                <button type="button" data-tier-usd="5000">$5k</button>
+              </div>
+              <div class="row v2-tranche-row">
+                <span id="v2-tranche-pill" class="v2-inline-meta">Estimating…</span>
+                <span id="v2-chain-pill" class="v2-inline-meta">Auto Arbitrum / Ethereum</span>
+              </div>
+            </div>
+            <div class="asset v2-card-dest">
+              <div class="row">
+                <label for="v2-dest">Recipient</label>
+                <div class="v2-split-actions">
+                  <button id="v2-add-dest" class="link" type="button">+ Split</button>
+                  <button id="v2-bulk-toggle" class="link" type="button">Bulk paste</button>
+                </div>
+              </div>
+              <div id="v2-dest-list" class="v2-dest-list">
+                <div class="row v2-dest-row" data-v2-dest-row>
+                  <input
+                    id="v2-dest"
+                    data-v2-dest
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Solana destination address"
+                  />
+                  <span class="badge v2-share-badge" data-v2-share hidden>100%</span>
+                </div>
+              </div>
+              <div class="row v2-split-controls" id="v2-split-bar" hidden>
+                <span class="v2-inline-meta" id="v2-split-summary">100% · 1 wallet</span>
+                <div id="v2-split-tools" class="v2-split-tools" hidden>
+                  <div class="v2-asset-toggle" role="group" aria-label="Split mode">
+                    <button id="v2-split-rand" type="button" aria-pressed="true">Random %</button>
+                    <button id="v2-split-equal" type="button" aria-pressed="false">Equal</button>
+                  </div>
+                  <button id="v2-reroll-split" type="button">Re-roll</button>
+                </div>
+              </div>
+              <div id="v2-bulk-box" class="v2-bulk-box" hidden>
+                <textarea
+                  id="v2-bulk-textarea"
+                  rows="4"
+                  spellcheck="false"
+                  placeholder="Paste up to 100 Solana addresses (one per line or comma-separated)"
+                ></textarea>
+                <div class="row">
+                  <button id="v2-bulk-apply" type="button">Load addresses</button>
+                  <button id="v2-bulk-cancel" type="button">Cancel</button>
+                </div>
+              </div>
+              <p id="v2-dest-hint" class="small">
+                Use a fresh Solana wallet · Split up to 100 wallets with staggered exits.
+              </p>
+              <details id="v2-refund-drawer" class="v2-refund-drawer">
+                <summary>Optional refund address</summary>
+                <input
+                  id="v2-refund-sol"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Optional Solana refund address (leave blank for isolated ephemeral key)"
+                />
+                <p class="small">
+                  Never uses your Recipient address. If blank, a one-time refund key is included in the private backup.
+                </p>
+              </details>
+            </div>
+            <div class="v2-timing-row">
+              <span class="v2-timing-label">Privacy delay</span>
+              <div class="choices v2-timing-toggle" role="group" aria-label="Privacy level">
+                <button id="v2-privacy-standard" type="button" aria-pressed="true">
+                  Standard · 1–2h
+                </button>
+                <button id="v2-privacy-deep" type="button" aria-pressed="false">
+                  Deep · 8–24h
+                </button>
+              </div>
+            </div>
+            <div class="preview v2-preview">
+              <div class="row v2-quote-hero">
+                <div class="v2-quote-pair">
+                  <div class="v2-quote-col">
+                    <span class="v2-quote-kicker">Send exactly</span>
+                    <strong id="v2-quote-deposit">—</strong>
+                    <span id="v2-quote-deposit-usdc" class="v2-quote-sub">—</span>
+                  </div>
+                  <span class="v2-quote-arrow" aria-hidden="true">→</span>
+                  <div class="v2-quote-col">
+                    <span class="v2-quote-kicker">Receive (est.)</span>
+                    <strong id="v2-quote-receive">—</strong>
+                    <span id="v2-quote-receive-usdc" class="v2-quote-sub">—</span>
+                  </div>
+                </div>
+                <span id="v2-quote-fee-pill" class="badge">Estimating…</span>
+              </div>
+              <p id="v2-auto-stagger-note" class="v2-auto-stagger-note" hidden></p>
+              <p id="v2-fee-summary" class="small">Fetching live quote…</p>
+              <details id="v2-details-drawer">
+                <summary>Fee breakdown, attestation &amp; recovery</summary>
+                <div id="v2-fee-breakdown" class="zk-quote-rows"></div>
+                <div class="v2-divider"></div>
+                <div id="v2-enclave-details" class="zk-quote-rows"></div>
+                <div class="v2-divider"></div>
+                <div class="v2-recovery-box">
+                  <div class="row">
+                    <strong>Self-Sweep Recovery</strong>
+                    <span class="v2-inline-meta">Zero custody · 24h escape hatch</span>
+                  </div>
+                  <p class="small">
+                    For Wallet Connect transfers, re-derive recovery EOAs via <code>signMessage</code>. For Deposit Address transfers, use the recovery keys in your private backup.
+                  </p>
+                  <div class="row">
+                    <label
+                      >Transfer index<input id="v2-rec-index" type="number" min="0" step="1" value="0"
+                    /></label>
+                    <button id="v2-rec-rederive" type="button">Re-derive recovery keys</button>
+                  </div>
+                  <button id="v2-rec-open-v1" type="button">Open browser Railgun self-sweep (v1 Vault)</button>
+                  <p id="v2-recovery-status" class="small" role="status"></p>
+                </div>
+              </details>
+            </div>
+            <div class="v2-cta-stack">
+              <button id="v2-deposit-btn" class="primary" type="button">
+                Get Deposit Address <i data-icon="right"></i>
+              </button>
+              <button id="v2-send-btn" class="v2-wallet-secondary" type="button">
+                Pay with Wallet Connect
+              </button>
+            </div>
+            <p class="small v2-disclosure">
+              One-time deposit address · 60 min quote · Zero TVL · Mandatory PPOI
+            </p>
+            <div id="v2-status" role="status"></div>
+            <div id="v2-confirm-card" class="preview v2-confirm-card" hidden>
+              <div class="row">
+                <strong id="v2-confirm-title">One-time deposit address ready</strong>
+                <span id="v2-confirm-status-pill" class="pill live">Waiting for deposit</span>
+              </div>
+              <div id="v2-deposit-box" class="v2-deposit-box" hidden>
+                <div class="row">
+                  <span class="muted">Quote validity</span>
+                  <span id="v2-deposit-countdown" class="pill">Valid 60:00</span>
+                </div>
+                <div class="v2-deposit-field">
+                  <span class="muted">Send exact amount (Solana Mainnet)</span>
+                  <div class="address-pill">
+                    <code id="v2-deposit-amount-val" class="mono"></code>
+                    <button id="v2-copy-amount" type="button">Copy</button>
+                  </div>
+                </div>
+                <div class="v2-deposit-field">
+                  <span class="muted">One-time Solana deposit address</span>
+                  <div class="address-pill">
+                    <code id="v2-deposit-addr-val" class="mono"></code>
+                    <button id="v2-copy-addr" type="button">Copy</button>
+                  </div>
+                </div>
+                <div class="v2-deposit-qr-wrap">
+                  <div id="v2-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+                  <p class="small">
+                    Send from any wallet or exchange (Phantom, Solflare, Coinbase, Kraken, hardware, mobile).
+                    Once sent, you can close this tab — our attested TDX enclave finishes automatically.
+                  </p>
+                </div>
+              </div>
+              <div class="row">
+                <span class="muted">Opaque Job ID</span>
+                <code id="v2-confirm-job-id" class="mono"></code>
+              </div>
+              <p id="v2-confirm-meta" class="small"></p>
+              <div class="row">
+                <button id="v2-download-receipt" type="button">Download transfer summary (.json)</button>
+                <button id="v2-private-backup" type="button" hidden>Save private backup before closing · Contains secret keys · Never share</button>
+                <button id="v2-toggle-summary" type="button">View summary</button>
+                <button id="v2-refresh-status" type="button">Refresh</button>
+              </div>
+              <pre id="v2-receipt-pre" hidden></pre>
+            </div>
+          </div>
+          <div id="zk-route-panel" hidden>
+            <div class="asset">
+              <div class="row">
+                <label for="zk-amount">You send (SOL)</label
+                ><span class="balance" id="zk-balance">Balance: —</span>
+              </div>
+              <div class="row amount">
+                <input
+                  id="zk-amount"
+                  inputmode="decimal"
+                  placeholder="1.00"
+                  value="1"
+                  autocomplete="off"
+                /><span class="badge">SOL</span>
+              </div>
+            </div>
+            <div class="asset">
+              <div class="row">
+                <label for="zk-dest">Receive on Solana</label
+                ><span class="meta" id="zk-split-summary">100% · 1 wallet</span>
+              </div>
+              <div id="zk-dest-list" class="zk-dest-list">
+                <div class="row zk-dest-row">
+                  <input
+                    id="zk-dest"
+                    data-zk-dest
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Solana address"
+                  />
+                  <span class="badge" data-zk-share>100%</span>
+                </div>
+              </div>
+              <div class="row">
+                <button id="zk-add-dest" class="link" type="button">+ Add recipient</button>
+                <button id="zk-reroll-split" type="button" hidden>Re-roll uneven split</button>
+              </div>
+              <p class="small">
+                Defaults to your connected wallet. Multiple deliveries are staggered after standby.
+              </p>
+            </div>
+            <div class="asset">
+              <div class="row">
+                <strong>Railgun Privacy Pool</strong>
+                <span class="meta">&lt; $5k Arbitrum · ≥ $5k Ethereum</span>
+              </div>
+              <div class="choices" role="group" aria-label="Railgun chain">
+                <button id="zk-chain-arb" type="button" aria-pressed="true">
+                  Arbitrum
+                </button>
+                <button id="zk-chain-eth" type="button" aria-pressed="false">
+                  Ethereum
+                </button>
+              </div>
+              <div class="row">
+                <strong>Keep in vault</strong><span id="zk-hold-label">0% WETH</span>
+              </div>
+              <div class="hold-chips" id="zk-residual-chips" role="group" aria-label="Residual WETH hold">
+                <button type="button" data-zk-hold="0" aria-pressed="true">0%</button>
+                <button type="button" data-zk-hold="3" aria-pressed="false">3%</button>
+                <button type="button" data-zk-hold="6" aria-pressed="false">6%</button>
+                <button type="button" data-zk-hold="10" aria-pressed="false">10%</button>
+                <button type="button" data-zk-hold="random" aria-pressed="false">Random 3–12%</button>
+              </div>
+              <p class="small">
+                The amount you keep remains in your private vault.
+              </p>
+            </div>
+            <div class="preview" id="zk-quote-card">
+              <div class="row">
+                <strong>Route estimate</strong>
+                <span id="zk-quote-meta" class="meta">Fetching live quote…</span>
+              </div>
+              <div id="zk-estimate" hidden>
+ <div class="row"><strong id="zk-net"></strong><span id="zk-cost"></span></div>
+ <p>1h privacy standby before delivery</p></div>
+ <details id="zk-breakdown"><summary>Route &amp; fee details</summary><div id="zk-quote-rows" class="zk-quote-rows"></div></details>
+              <p id="zk-quote-warning" class="small bad" hidden></p>
+              <div class="row zk-waku-bar">
+                <span id="zk-waku-status" class="pill">Broadcasters Idle</span>
+                <button id="zk-waku-connect" type="button">Connect broadcasters</button>
+              </div>
+              <div class="row">
+                <button id="zk-quote-btn" type="button">Refresh ZK quote</button>
+                <span class="badge">100% Client-Side · Gasless Exit</span>
+              </div>
+            </div>
+            <div id="zk-proof-box" class="preview" hidden>
+              <div class="row">
+                <strong>Groth16 Exit Prover</strong>
+                <span id="zk-proof-pct" class="meta">0%</span>
+              </div>
+              <progress id="zk-proof-bar" value="0" max="100"></progress>
+              <p id="zk-proof-status" class="small"></p>
+            </div>
+            <button id="zk-start-btn" class="primary" type="button">
+              Start private transfer <i data-icon="right"></i>
+            </button>
+            <div id="zk-status" role="status"></div>
+            <button id="zk-view-transfers" hidden>View private transfers</button>
+          </div>
+          <div id="xmr-route-panel" hidden>
+          <div class="asset">
+            <div class="row">
+              <label for="route-amount">You send</label><span class="balance" id="route-balance"></span>
+            </div>
+            <div class="row amount">
+              <input id="route-amount" inputmode="decimal" placeholder="0.00" autocomplete="off" /><button
+                data-token="source"
+              ></button>
+            </div>
+          </div>
+          <div class="asset recipients">
+            <div class="row"><strong>Destination</strong><button data-token="target"></button></div>
+            <div id="recipients"></div>
+            <div class="row">
+              <button class="link" id="add">+ Add recipient / Split %</button
+              ><button id="equal" hidden></button>
+            </div>
+            <div id="total" role="status"></div>
+            <p id="effective-split" hidden></p>
+          </div>
+          <details id="shield">
+            <summary>
+              <i data-icon="shield"></i>Privacy Shield<span id="shield-summary">10% hold</span>
+            </summary>
+            <div class="shield-body">
+              <div class="row"><strong>Residual XMR Hold</strong><span id="hold-value">10%</span></div>
+              <div class="hold-chips" role="group" aria-label="Residual XMR hold">
+                <button data-hold="0" aria-pressed="false">0%</button>
+                <button data-hold="5" aria-pressed="false">5%</button>
+                <button data-hold="10" aria-pressed="true">10%</button>
+                <button data-hold="15" aria-pressed="false">15%</button>
+                <button data-hold="random" aria-pressed="false">Random 5–15%</button>
+              </div>
+              <p id="hold-copy" aria-live="polite"></p>
+              <div id="split-options" hidden>
+                <div class="row">
+                  <label class="inline"
+                    ><input id="jitter" type="checkbox" checked />Uneven Split Jitter</label
+                  ><button id="reroll">Re-roll split</button>
+                </div>
+                <p id="split-preview"></p>
+              </div>
+              <div id="round-options">
+                <label class="inline"><input id="round" type="checkbox" />Round SOL denominations</label>
+                <div id="chunks" hidden>
+                  <div class="choices" role="group" aria-label="SOL chunk size">
+                    <button data-chunk="5" aria-pressed="true">5 SOL</button>
+                    <button data-chunk="10" aria-pressed="false">10 SOL</button>
+                    <button data-chunk="25" aria-pressed="false">25 SOL</button>
+                  </div>
+                  <p id="round-note">Each payout rounds down. The remainder stays in your XMR vault.</p>
+                </div>
+              </div>
+              <div>
+                <label class="inline"><input id="churn" type="checkbox" />1-Hop Local XMR Churn</label>
+                <p class="churn-cost">+$0.01 XMR fee · +~20m</p>
+                <p>
+                  Move XMR once to a fresh subaddress in this vault. The release timer starts after 10
+                  confirmations.
+                </p>
+              </div>
+            </div>
+          </details>
+          <details id="timing">
+            <summary><i data-icon="clock"></i>Funding Delay<span id="delay-label">Instant</span></summary>
+            <div id="delays" role="group" aria-label="Funding delay">
+              <button data-delay="instant" aria-pressed="true">Instant</button>
+              <button data-delay="short" aria-pressed="false">Random 30m – 2h</button>
+              <button data-delay="medium" aria-pressed="false">Random 2h – 12h</button>
+              <button data-delay="long" aria-pressed="false">Random 12h – 24h</button>
+              <button data-delay="custom" aria-pressed="false">Custom</button>
+              <button data-delay="park" aria-pressed="false">Manual Park</button>
+            </div>
+            <div id="custom-label" hidden>
+              <label
+                >Min (minutes)<input
+                  id="minutes"
+                  type="number"
+                  inputmode="numeric"
+                  step="1"
+                  min="0"
+                  value="30"
+              /></label>
+              <label
+                >Max (minutes)<input
+                  id="max-minutes"
+                  type="number"
+                  inputmode="numeric"
+                  step="1"
+                  min="1"
+                  value="120"
+              /></label>
+            </div>
+            <p id="delay-hint"></p>
+            <div class="release-choice">
+              <label class="inline"
+                ><input type="radio" name="release" id="confirm-release" autocomplete="off" checked />Notify
+                &amp; Confirm to Release</label
+              >
+              <label class="inline"
+                ><input type="radio" name="release" id="auto-release" autocomplete="off" />Auto-release while
+                tab stays open (with slippage guard)</label
+              >
+            </div>
+            <div id="multi" hidden>
+              <label class="inline"><input type="checkbox" id="stagger" />Stagger recipient payouts</label>
+              <p>Allow at least ~25m between payouts for Monero block spacing.</p>
+              <div id="windows"></div>
+              <p id="minimum-hint">Per-leg limits depend on the live payout quote.</p>
+            </div>
+            <p id="window-error" role="status" class="bad"></p>
+            <p class="preview-note">
+              Payouts defer quotes and signing until 10 Monero confirmations and your selected delay.
+            </p>
+          </details>
+          <div id="minimum-warning" role="status" hidden></div>
+          <div class="preview">
+            <div class="row venue-row">
+              <strong>Asymmetric Exit Rail</strong>
+              <button id="exit-rail" data-panel="venue-picker" aria-haspopup="dialog">
+                <span id="venue-label">Auto Asymmetric</span><i data-icon="down"></i>
+              </button>
+            </div>
+            <div class="path" role="img" aria-label="Source → Local Neat XMR Vault → Destination(s)">
+              <div id="from-hop"></div>
+              <i data-icon="right"></i>
+              <div class="center"><i data-icon="vault"></i>Local Neat XMR Vault</div>
+              <i data-icon="right"></i>
+              <div id="to-hop"></div>
+            </div>
+            <div id="venue-path">
+              <span id="entry-venue"></span><i data-icon="right"></i><span id="exit-venue"></span>
+            </div>
+            <div class="row fee-row">
+              <span id="bps">0.30% Entry · 0% Untagged Exit</span><span id="eta"></span>
+            </div>
+            <div class="row">
+              <span id="preview-mode">Preview only</span
+              ><span id="disjoint" class="badge" hidden>Disjoint Venues · No Exit Tag</span>
+            </div>
+            <p id="venue-note" role="status"></p>
+          </div>
+          <div id="rail-wait" hidden>
+            <strong id="wait-title">Waiting for XMR liquidity</strong>
+            <p id="wait-note" role="status"></p>
+            <button id="view-otc">View P2P OTC <i data-icon="right"></i></button>
+          </div>
+          <button id="backup-check">
+            <i data-icon="shield"></i><span id="backup-label">Verify seed backup</span>
+          </button>
+          <ol id="route-steps" class="steps" hidden aria-live="polite">
+            <li>Lock Source</li>
+            <li>Confirmed in Local Vault</li>
+            <li id="churn-step" hidden>Local XMR Churn (10 confs)</li>
+            <li>CLSAG Sweep to Destination(s)</li>
+          </ol>
+          <button class="primary" id="review">Preview private route <i data-icon="right"></i></button>
+          <div role="status" id="route-status"></div>
+          </div>
+        </section>
+        <section role="tabpanel" id="swap-card" aria-labelledby="swap-tab" hidden>
+          <div class="pair">
+            <div class="asset">
+              <div class="row">
+                <label for="amount">You pay</label><span class="balance" id="pay-balance"></span
+                ><button data-part="2">HALF</button><button data-part="1">MAX</button>
+              </div>
+              <div class="row amount">
+                <input id="amount" inputmode="decimal" placeholder="0.00" autocomplete="off" /><button
+                  data-token="pay"
+                ></button>
+              </div>
+            </div>
+            <button id="dir" aria-label="Reverse swap direction"><i data-icon="flip"></i></button>
+            <div class="asset">
+              <div class="row">
+                <span>You receive</span><span class="balance" id="receive-balance"></span>
+              </div>
+              <div class="row amount">
+                <output id="estimate" for="amount">—</output><button data-token="receive"></button>
+              </div>
+            </div>
+          </div>
+          <label id="vault-option" class="inline"
+            ><input id="local" type="checkbox" checked />Your Neat XMR Vault (1-click)</label
+          >
+          <label id="address"
+            ><span id="destination-label"></span
+            ><input id="dest" placeholder="Paste receiving address" autocomplete="off" spellcheck="false"
+          /></label>
+          <label id="external-option" class="inline" hidden
+            ><input id="external" type="checkbox" />Send from Feather / Cake Wallet via QR</label
+          >
+          <div class="row">
+            <span id="pool-pill" class="pill">Checking XMR pool…</span><span id="route-pill"></span>
+          </div>
+          <div id="fees"></div>
+          <button id="quote" class="primary" disabled>Get quote</button>
+          <button id="go" class="primary" disabled>Swap</button>
+          <div id="status" role="status" class="status"></div>
+        </section>
+        <section role="tabpanel" id="book-card" aria-labelledby="book-tab" hidden>
+          <div class="row">
+            <h2>Signed offers</h2>
+            <span class="badge">Lean 4 model proofs</span>
+          </div>
+          <p>Sell XMR for SOL through xmr-ptlc escrow. SOL goes to your connected wallet.</p>
+          <div class="row">
+            <input
+              id="size"
+              aria-label="Sell amount in XMR"
+              inputmode="decimal"
+              placeholder="Amount in XMR"
+            /><button id="refresh">Find offers</button>
+          </div>
+          <div id="otc">
+            <p id="otc-why" role="status"></p>
+            <table id="otc-offers" hidden>
+              <thead>
+                <tr>
+                  <th>Side</th>
+                  <th>You receive</th>
+                  <th>XMR/SOL</th>
+                  <th>Min–Max SOL</th>
+                  <th>Confs</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <div id="empty">
+              <i data-icon="book"></i><strong id="empty-title">No offers loaded</strong>
+              <p id="empty-note">Enter an XMR amount to check signed offers.</p>
+              <details>
+                <summary>Run a Maker (CLI)</summary>
+                <pre>cargo run -p maker-daemon -- --help</pre>
+              </details>
+            </div>
+            <ol id="otc-steps" class="steps" hidden></ol>
+            <div id="otc-status" role="status"></div>
+          </div>
+        </section>
+      </article>
+      <section id="xmr-page" hidden aria-labelledby="xmr-page-title">
+        <div class="xmr-page-head">
+          <p class="xmr-page-kicker">Monero Rail</p>
+          <h2 id="xmr-page-title">Trustless Native XMR</h2>
+          <div class="xmr-page-strip">
+            <span class="xmr-pill xmr-pill-live" id="xmr-atomic-depth">Loading depth…</span>
+            <span class="xmr-pill xmr-pill-pq" id="xmr-pq-badge" title="Post-quantum sealing · ML-KEM-768 + X25519"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></svg>ML-KEM-768 + X25519</span>
+          </div>
+        </div>
+        <div id="xmr-vault-panel">
+          <section class="xmr-card" id="xmr-atomic-card" aria-label="Monero atomic swap">
+            <div class="xmr-head">
+              <h3 class="xmr-title">Swap</h3>
+              <span class="xmr-head-note">Atomic · P2P · No custody</span>
+            </div>
+            <div class="xmr-seg xmr-seg-3" role="group" aria-label="Atomic swap direction" id="xmr-atomic-dir">
+              <button id="xmr-dir-buy" type="button" aria-pressed="true">SOL → XMR</button>
+              <button id="xmr-dir-sell" type="button" aria-pressed="false">XMR → SOL</button>
+              <button id="xmr-dir-route" type="button" aria-pressed="false">SOL → XMR → SOL</button>
+            </div>
+            <div class="xmr-hero">
+              <div class="xmr-box xmr-in">
+                <label class="xmr-label" for="xmr-atomic-amount" id="xmr-atomic-amt-label">You send</label>
+                <div class="xmr-in-row">
+                  <input id="xmr-atomic-amount" inputmode="decimal" value="5" autocomplete="off" aria-labelledby="xmr-atomic-amt-label xmr-atomic-token" />
+                  <span class="xmr-token" id="xmr-atomic-token">SOL</span>
+                </div>
+              </div>
+              <div class="xmr-arrow" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></div>
+              <div class="xmr-box xmr-out">
+                <span class="xmr-label">Estimated receive</span>
+                <div class="xmr-in-row">
+                  <strong class="xmr-out-value" id="xmr-atomic-out" aria-live="polite">Fetching live P2P book…</strong>
+                  <span class="xmr-token" id="xmr-atomic-out-token">XMR</span>
+                </div>
+                <span class="xmr-out-usd" id="xmr-atomic-out-usd"></span>
+              </div>
+            </div>
+            <label class="xmr-toggle" id="xmr-quantum-wrap">
+              <span class="xmr-toggle-text">
+                <span class="xmr-toggle-title">Quantum Shield <span class="xmr-tag">+0.55%</span></span>
+                <span class="xmr-toggle-sub">20-yr HNDL immunity via Railgun ZK</span>
+              </span>
+              <input type="checkbox" id="xmr-quantum-shield" class="xmr-switch" role="switch" />
+            </label>
+            <dl class="xmr-details">
+              <div class="xmr-drow"><dt>Route</dt><dd class="mono" id="xmr-atomic-route">—</dd></div>
+              <div class="xmr-drow"><dt>Fees</dt><dd id="xmr-atomic-meta">0.30% Neat · 0% BasicSwap DEX</dd></div>
+              <div class="xmr-drow xmr-drow-dest"><dt>Hidden destination</dt><dd><span class="mono xmr-dest-addr" id="xmr-vault-saved-addr">Not set</span><button id="xmr-open-settings-btn" type="button" class="xmr-mini-btn">Settings</button></dd></div>
+            </dl>
+            <div class="xmr-inline-dest" id="xmr-inline-dest-wrap">
+              <label class="xmr-label" for="xmr-inline-dest">Receiving Monero address (4… or 8…)</label>
+              <input id="xmr-inline-dest" autocomplete="off" spellcheck="false" placeholder="Paste mainnet XMR address (sealed locally with ML-KEM-768)" />
+            </div>
+            <button id="xmr-start-swap-btn" class="xmr-btn-primary" type="button">Start Native XMR Swap</button>
+            <div id="xmr-active-swap" class="xmr-active-swap" hidden>
+              <div class="xmr-active-head">
+                <span class="xmr-pill xmr-pill-live" id="xmr-job-stage-pill">Awaiting SOL deposit</span>
+                <button id="xmr-job-refresh-btn" type="button" class="xmr-mini-btn">Refresh</button>
+              </div>
+              <div id="xmr-backup-gate">
+                <p class="xmr-active-sub">
+                  Step 1 of 2 — Save your Post-Quantum Recovery Key (.json) before sending SOL.
+                  If the enclave ever goes offline mid-swap, this key decrypts your Sapphire WAL so you can self-custodially refund LTC/BTC or sweep your XMR.
+                </p>
+                <div class="xmr-active-actions">
+                  <button id="xmr-gate-download-btn" type="button" class="xmr-btn-primary">Download PQ Recovery Key (.json)</button>
+                  <button id="xmr-gate-confirm-btn" type="button" class="xmr-mini-btn" disabled>I saved my recovery key — reveal deposit address</button>
+                </div>
+              </div>
+              <div id="xmr-deposit-reveal" hidden>
+                <p class="xmr-active-sub" id="xmr-job-amount-prompt">Send SOL to this one-time enclave deposit address:</p>
+                <div class="xmr-active-addr-row">
+                  <code class="mono" id="xmr-job-deposit-addr"></code>
+                  <button id="xmr-job-copy-addr" type="button" class="xmr-mini-btn">Copy</button>
+                </div>
+                <div class="xmr-active-qr-wrap">
+                  <div id="xmr-job-deposit-qr" class="v2-deposit-qr" aria-label="Solana deposit address QR code"></div>
+                  <div class="xmr-active-actions">
+                    <button id="xmr-job-wallet-pay-btn" type="button" class="xmr-btn-primary" hidden>Send from connected wallet</button>
+                    <button id="xmr-job-download-recovery" type="button" class="xmr-mini-btn">Download PQ Recovery Key (.json)</button>
+                    <button id="xmr-job-reset-btn" type="button" class="xmr-mini-btn">New swap</button>
+                  </div>
+                </div>
+              </div>
+              <div class="xmr-drow"><dt>Opaque Job ID</dt><dd class="mono" id="xmr-job-id-val">—</dd></div>
+              <div class="xmr-drow"><dt>PQ Enclave Proof</dt><dd class="mono" id="xmr-job-pq-proof">Verified on Oasis Sapphire</dd></div>
+            </div>
+            <p class="xmr-foot" id="xmr-atomic-status">Sealed in-browser with ML-KEM-768 + X25519 · never sent in plaintext.</p>
+            <details id="xmr-recovery-details" class="xmr-local-wallet">
+              <summary>Self-Custodial Sapphire WAL Recovery</summary>
+              <div class="xmr-lw-body">
+                <p class="xmr-lw-sub">Load your downloaded <code>neat-xmr-pq-recovery-*.json</code> file to decrypt your pre-Lock-A Sapphire WAL directly in browser RAM (zero server calls).</p>
+                <input id="xmr-recovery-file" type="file" accept="application/json,.json" />
+                <div class="xmr-active-actions">
+                  <button id="xmr-recovery-fetch-btn" type="button" class="xmr-mini-btn">Decrypt Sapphire WAL</button>
+                  <button id="xmr-recovery-copy-btn" type="button" class="xmr-mini-btn" hidden>Copy decrypted WAL JSON</button>
+                </div>
+                <p id="xmr-recovery-status" class="xmr-foot" role="status"></p>
+                <pre id="xmr-recovery-output" class="mono" hidden></pre>
+              </div>
+            </details>
+          </section>
+          <details class="xmr-local-wallet" id="xmr-local-wallet" hidden>
+            <summary>
+              <span class="xmr-lw-title"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M16 12.5h2M3 10h18"/></svg>Local Browser XMR Wallet</span>
+              <span id="vault-state" class="xmr-pill xmr-lw-state"></span>
+            </summary>
+            <div class="xmr-lw-body">
+              <p class="xmr-lw-sub">Non-custodial WASM wallet · keys never leave this device.</p>
+              <label class="xmr-field">
+                <span class="xmr-label">Vault PIN</span>
+                <input type="password" inputmode="numeric" id="pin" placeholder="6+ digits" autocomplete="off" />
+              </label>
+              <button id="vault-create" class="xmr-btn-primary" type="button" disabled>Create XMR Vault</button>
+              <button id="vault-unlock" class="xmr-btn-primary" type="button" hidden>Unlock vault</button>
+              <div id="vault-tools" hidden>
+                <div class="row">Received (LWS)<span id="xmr-received">—</span></div>
+                <details id="withdraw">
+                  <summary>Withdraw to SOL (Unlinked Exit)</summary>
+                  <p>
+                    Choose any available XMR amount independently of past deposits. This does not guarantee
+                    unlinkability.
+                  </p>
+                  <div class="row">
+                    <label for="withdraw-amount">Amount in XMR</label
+                    ><span class="balance" id="withdraw-balance"></span>
+                  </div>
+                  <input inputmode="decimal" autocomplete="off" id="withdraw-amount" placeholder="0.00" />
+                  <label
+                    >Solana recipient<input
+                      autocomplete="off"
+                      spellcheck="false"
+                      id="withdraw-to"
+                      placeholder="SOL wallet address"
+                  /></label>
+                  <div role="group" aria-label="Withdrawal venue" id="withdraw-venues" class="choices">
+                    <button data-withdraw="ptlc" aria-pressed="true">PTLC Solvers</button>
+                    <button data-withdraw="thor" aria-pressed="false">Untagged THORChain Streaming</button>
+                  </div>
+                  <button class="primary" id="withdraw-review">Review unlinked exit</button>
+                  <button class="primary" id="withdraw-execute" hidden>Start unlinked exit</button>
+                  <p role="status" id="withdraw-note"></p>
+                </details>
+                <h3>Receive XMR</h3>
+                <pre id="xmr-address"></pre>
+                <button id="copy">Copy address</button>
+                <details id="seed">
+                  <summary>Seed backup</summary>
+                  <p>Anyone with this recovery key can spend your funds. Never share it.</p>
+                  <button id="vault-backup" disabled>Reveal recovery key</button>
+                  <pre id="backup" class="hidden"></pre>
+                </details>
+                <details>
+                  <summary>Send / Sweep XMR</summary>
+                  <label>Monero address<input id="send-to" autocomplete="off" /></label
+                  ><label>Amount in XMR<input id="send-amount" inputmode="decimal" /></label
+                  ><label class="inline"><input type="checkbox" id="sweep" />Sweep spendable balance</label
+                  ><button id="send-review" class="primary">Review send</button
+                  ><button id="send-confirm" class="primary" hidden>Sign &amp; send XMR</button>
+                  <p id="send-note" role="status"></p>
+                </details>
+              </div>
+              <div id="wallet-status" role="status"></div>
+            </div>
+          </details>
+        </div>
+      </section>
+      <button id="banner" data-panel="journal-card" hidden>
+        <i data-icon="activity"></i><span id="banner-label"></span>View activity <i data-icon="right"></i
+        ><span id="banner-legs"></span>
+      </button>
+      <footer>
+        <span class="footer-meta"><i data-icon="shield"></i>Zero custody · Dual-Gate Screening · 22 Lean 4 model proofs</span>
+        <span class="footer-ca">
+          <span class="footer-ca-label">$Neat CA</span>
+          <a
+            id="footer-ca-val"
+            class="mono"
+            href="https://solscan.io/token/62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX"
+            target="_blank"
+            rel="noopener noreferrer"
+            >62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX</a
+          >
+          <button id="footer-ca-copy" type="button" class="footer-ca-btn">Copy</button>
+        </span>
+        <span class="footer-links">
+          <button id="open-how-btn" class="link" type="button">How it works</button>
+          <span aria-hidden="true">·</span>
+          <button id="open-verify-btn" class="link" type="button">Status &amp; Verify</button>
+          <span aria-hidden="true">·</span>
+          <button id="open-terms-btn" class="link" type="button">Terms of Use</button>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/legend-2134/neat-v2" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </span>
+      </footer>
+    </main>
+    <dialog id="how-dialog" aria-labelledby="how-dialog-title" class="v2-modal v2-modal-wide">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="how-dialog-title">How Neat Works</h2>
+          <p class="small">Private Solana transfers in 3 steps — no ETH needed, close your tab, nobody can see where it went.</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body">
+        <div class="v2-how-steps">
+          <div class="v2-how-step">
+            <span class="v2-step-num">1</span>
+            <div>
+              <strong>Send from any Solana wallet</strong>
+              <p class="small">Enter any amount of SOL or USDC and paste 1 to 100 fresh destination wallets. Save your backup file, send to the one-time deposit address (or use Wallet Connect), and <strong>close your browser</strong>.</p>
+            </div>
+          </div>
+          <div class="v2-how-step">
+            <span class="v2-step-num">2</span>
+            <div>
+              <strong>Private routing runs automatically (1–2h)</strong>
+              <p class="small">Your funds move through Railgun's zero-knowledge privacy pool in the background — no ETH gas, no manual bridging, and no pooled Neat wallet ever holds your money.</p>
+            </div>
+          </div>
+          <div class="v2-how-step">
+            <span class="v2-step-num">3</span>
+            <div>
+              <strong>Arrives in randomized, staggered payouts</strong>
+              <p class="small">After the privacy wait (1–2h Standard, or 8–24h Deep), your SOL lands in your destination wallet(s) split into <strong>2–3 randomized, staggered payouts</strong> (or up to 100 wallets) so amounts and timing can't be traced back.</p>
+            </div>
+          </div>
+        </div>
+
+        <section class="v2-verify-section">
+          <strong>Why you don't have to trust us</strong>
+          <div class="zk-quote-rows v2-how-compare">
+            <div class="row"><span>Even we're blind</span><strong class="ok">Encrypted hardware servers · admin key burned</strong></div>
+            <div class="row"><span>Your keys, your funds</span><strong class="ok">0 TVL · 24h self-recovery backup hatch</strong></div>
+            <div class="row"><span>No frozen funds</span><strong class="ok">Flagged wallets auto-refund back to sender</strong></div>
+          </div>
+        </section>
+
+        <section class="v2-verify-section">
+          <strong>Simple fees</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>Typical total cost</span><strong class="mono">~1.3%–1.5% all-in (bridges, Railgun &amp; gas)</strong></div>
+            <div class="row"><span>Neat platform fee</span><strong class="mono">0.30% · half auto-buys &amp; burns $Neat</strong></div>
+          </div>
+        </section>
+
+        <details class="v2-how-tech">
+          <summary>Under the hood (for developers)</summary>
+          <p class="small v2-how-copy">
+            Deposits bridge via NEAR Intents into a deterministic <code>CREATE2</code> <code>ShieldForwarder</code> on Arbitrum (<code>&lt;$500</code>) or Ethereum L1 (<code>&ge;$500</code>) and shield into Railgun (<code>0zk</code>). Two active-active Intel TDX enclaves on Oasis Sapphire (ROFL app admin permanently burned to <code>0x0000…0000</code> at Round 17234979) screen 0/1-hop Solana origin wallets (OFAC + GoPlus) + Railgun PPOI, generate Groth16 proofs in encrypted RAM, and unshield from an unlinked egress submitter via <code>NeatExitRouter</code> and untagged Mayan SWIFT (<code>referrer = 0x0</code>). Backed by 5 Sourcify <code>exact_match</code> contracts and 22 Lean 4 formal proofs.
+          </p>
+        </details>
+
+        <div class="row v2-how-actions">
+          <button id="how-to-verify-btn" class="primary" type="button">Live Status &amp; Verify</button>
+          <a class="v2-how-gh-link" href="https://github.com/legend-2134/neat-v2" target="_blank" rel="noopener noreferrer">Open-source code ↗</a>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="verify-dialog" aria-labelledby="verify-dialog-title" class="v2-modal">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="verify-dialog-title">Live Status &amp; Verification</h2>
+          <p class="small">Real-time browser checks against Oasis Sapphire Mainnet &amp; Intel TDX replicas</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body">
+        <section class="v2-verify-section">
+          <div class="row">
+            <strong>Live System Health</strong>
+            <button id="verify-recheck-btn" type="button">Re-check live</button>
+          </div>
+          <div id="verify-live-rows" class="zk-quote-rows">
+            <div class="row"><span>Checking live enclaves &amp; Sapphire queue…</span><strong class="mono">—</strong></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <strong>Burned-Admin Intel TDX Enclave (`v2.5.1` Zero-Leak)</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>ROFL App ID</span><code class="mono">rofl1qp3xpl0ps3da3xehk6k6gj08wfwzh8pjrs9py39e</code></div>
+            <div class="row">
+              <span>App Admin (Burned Forever)</span>
+              <a class="mono" href="https://explorer.oasis.io/mainnet/sapphire/tx/f9cfb3fe1e15b329599e73a9c922ae1993395597873ace90c744e16c8f8765bb" target="_blank" rel="noopener noreferrer">0x0000…0000 · Round 17309772 ↗</a>
+            </div>
+            <div class="row"><span>Pinned OCI Digest</span><code class="mono">v2.5.1@sha256:32bd22ba…6b66c7</code></div>
+            <div class="row"><span>Attested X25519 Pubkey</span><code class="mono" id="verify-x25519-val">0x07c6732b…35c02920</code></div>
+            <div class="row"><span>Formal Model Proofs</span><a href="https://github.com/legend-2134/neat-v2/tree/feat/v2-one-click/formal/NeatV2" target="_blank" rel="noopener noreferrer">22/22 Lean 4 theorems (0 sorry) ↗</a></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <strong>5 Immutable Contracts (Sourcify <code>exact_match</code>)</strong>
+          <div class="zk-quote-rows">
+            <div class="row"><span>Arbitrum ShieldForwarderFactory</span><a class="mono" href="https://repo.sourcify.dev/42161/0x33b1d51c2B961fE1Cb51e20cF68BB1b505A13DCF" target="_blank" rel="noopener noreferrer">0x33b1…3DCF ↗</a></div>
+            <div class="row"><span>Arbitrum NeatExitRouter</span><a class="mono" href="https://repo.sourcify.dev/42161/0x3eF29C5b95D54Afc51c1EDdAf2fAC4531217eaf4" target="_blank" rel="noopener noreferrer">0x3eF2…eaf4 ↗</a></div>
+            <div class="row"><span>Ethereum ShieldForwarderFactory</span><a class="mono" href="https://repo.sourcify.dev/1/0x9a233b1b15f0457D05838d232aD84208874175B1" target="_blank" rel="noopener noreferrer">0x9a23…75B1 ↗</a></div>
+            <div class="row"><span>Ethereum NeatExitRouter</span><a class="mono" href="https://repo.sourcify.dev/1/0x57E4E15573cEbb0aF7Ff05Fd1A6b06a53Bf3974e" target="_blank" rel="noopener noreferrer">0x57E4…974e ↗</a></div>
+            <div class="row"><span>Sapphire Silent NeatJobQueue</span><a class="mono" href="https://repo.sourcify.dev/23294/0xD6325BE49C5229aaF4FC4d949E7c3022d4A42eC3" target="_blank" rel="noopener noreferrer">0xD632…2eC3 ↗</a></div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <strong>Automated <code>$Neat</code> Buy &amp; Burn (50% of Interface Fees)</strong>
+          <div class="zk-quote-rows">
+            <div class="row">
+              <span><code>$Neat</code> Token Mint</span>
+              <a class="mono" href="https://solscan.io/token/62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX" target="_blank" rel="noopener noreferrer">62j4hT…9mMX ↗</a>
+            </div>
+            <div class="row">
+              <span>Burn Collector (Solana)</span>
+              <a class="mono" href="https://solscan.io/account/4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k" target="_blank" rel="noopener noreferrer">4k9zxa…wD22k ↗</a>
+            </div>
+            <div class="row">
+              <span>Fee Split (0.30% Leg 1)</span>
+              <span class="mono">0.15% Treasury · 0.15% Auto SPL Burn</span>
+            </div>
+            <div class="row">
+              <span>On-Chain Supply Burned</span>
+              <strong class="mono" id="verify-neat-burned-val">Checking Solana…</strong>
+            </div>
+          </div>
+        </section>
+        <section class="v2-verify-section">
+          <div class="row">
+            <strong>Reproduce TDX Measurements Locally (60s)</strong>
+            <button id="verify-copy-cmd" type="button">Copy</button>
+          </div>
+          <pre id="verify-cli-cmd" class="v2-verify-pre">git clone https://github.com/legend-2134/neat-v2.git
+cd neat-v2/deploy/rofl &amp;&amp; cp rofl.yaml.template rofl.yaml
+oasis rofl build --deployment mainnet-v24 --verify</pre>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="terms-dialog" aria-labelledby="terms-dialog-title" class="v2-modal">
+      <div class="row v2-modal-head">
+        <div>
+          <h2 id="terms-dialog-title">Terms of Use</h2>
+          <p class="small">Last updated December 27, 2026 · Non-custodial interface</p>
+        </div>
+        <button data-close-v2 type="button" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="v2-modal-body v2-terms-body">
+        <p><strong>1. Non-Custodial Interface Only.</strong> Neat (<code>www.neat.exchange</code>) is a static, client-side web interface for interacting with immutable, ownerless smart contracts on Arbitrum One, Ethereum Mainnet, and Oasis Sapphire alongside burned-admin Intel TDX enclaves and third-party liquidity bridges (NEAR Intents, MayanSwift, Railgun). Neat never holds custody of your funds, private keys, or balances.</p>
+        <p><strong>2. Self-Custody &amp; Recovery Backups.</strong> Before closing a one-time deposit session, you are solely responsible for downloading and securely storing your private recovery backup (<code>neat-PRIVATE-recovery-*.json</code>). Never share your private backup. Lost backup keys cannot be recovered by Neat.</p>
+        <p><strong>3. Prohibited Uses &amp; Restricted Jurisdictions.</strong> You may not use Neat for money laundering, terrorist financing, sanctions evasion, ransomware, exploit proceeds, or any unlawful activity. Access is prohibited from comprehensively sanctioned jurisdictions (including Cuba, Iran, North Korea, Syria, Russia, Belarus, and the Crimea, Donetsk, and Luhansk regions) and by any person or wallet listed on U.S. OFAC SDN or equivalent sanctions lists.</p>
+        <p><strong>4. Automated Dual-Gate Screening &amp; Refunds.</strong> Deposits are automatically screened inside the Intel TDX enclave against official OFAC SDN lists and risk intelligence feeds (0-hop and 1-hop Solana origin screening prior to shielding) and mandatory Railgun PPOI clean-set checks prior to exit. Flagged deposits are denied privacy routing and automatically refunded back to the originating Solana wallet after the on-chain timelock (minus network/bridge fees).</p>
+        <p><strong>5. Experimental Software &amp; No Warranty.</strong> Smart contracts, zero-knowledge proofs, cross-chain bridges, and TEE hardware carry inherent technical, market, and slippage risks. Formal proofs in Lean 4 apply strictly to their mathematical models and do not constitute a warranty or legal certification. Neat is provided "AS IS" without warranties of any kind; by using this interface you assume all risks and confirm compliance with your local laws.</p>
+      </div>
+    </dialog>
+    <dialog id="wallet-card" aria-labelledby="wallet-card-title" class="drawer">
+      <div id="vault-bar">
+        <div class="row">
+          <h2 id="wallet-card-title">Private Vault</h2>
+          <span id="zk-vault-state" class="vault-indicator">Locked</span>
+          <button id="zk-vault-lock" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></svg>Lock</button>
+          <button data-close aria-label="Close"><i data-icon="close"></i></button>
+        </div>
+        <div class="choices" role="group" aria-label="Vault type">
+          <button id="vault-tab-zk" type="button" aria-pressed="true" aria-controls="zk-vault-panel">Private (ZK)</button>
+          <button id="vault-tab-xmr" type="button" aria-pressed="false" title="Open the Monero page">Monero →</button>
+        </div>
+      </div>
+      <div id="zk-vault-panel">
+        <div id="zk-onboarding" class="vault-surface">
+          <i data-icon="vault"></i>
+          <h3 id="zk-welcome">Your private balance</h3>
+          <p id="zk-intro">Choose a PIN to protect your vault in this browser. Save your backup phrase offline.</p>
+        <label
+          >Vault PIN<input
+            type="password"
+            inputmode="numeric"
+            id="zk-pin"
+            placeholder="6+ digits"
+            autocomplete="off"
+        /></label>
+        <div id="zk-import-box" hidden>
+          <label
+            >Backup phrase (12 or 24 words)<input
+              type="password"
+              id="zk-import-mnemonic"
+              placeholder="word1 word2 ..."
+              autocomplete="off"
+              spellcheck="false"
+          /></label>
+        </div>
+        <div class="row">
+          <button id="zk-vault-create" class="primary" type="button">Create private vault</button>
+          <button id="zk-vault-import-toggle" type="button">Import phrase</button>
+          <button id="zk-vault-unlock" class="primary" type="button" hidden>Unlock private vault</button>
+          </div>
+        </div>
+        <div id="zk-vault-status" role="status"></div>
+        <div id="zk-vault-tools" hidden>
+          <section class="vault-surface" id="zk-hero">
+            <div class="row"><span>Shielded balance</span><span class="vault-indicator" id="zk-sync-state" role="status">Syncing…</span></div>
+            <strong id="zk-sol-value">— SOL</strong>
+            <div class="row"><span id="zk-usd-value">—</span><span id="zk-weth-value" hidden></span></div>
+            <p id="zk-available"></p>
+            <button class="primary" id="zk-withdraw" hidden>Withdraw to Solana <i data-icon="right"></i></button>
+          </section>
+          <section class="vault-surface" id="zk-transfers">
+            <div class="row"><h3>Private transfers</h3><i data-icon="activity"></i></div>
+            <div id="zk-transfer-cards"></div>
+            <p id="zk-transfer-note" role="status"></p>
+          </section>
+          <section class="vault-surface" id="zk-backup">
+            <div class="row"><h3>Backup Phrase</h3><span class="badge" id="zk-backed" hidden>Backed up</span></div>
+            <p id="zk-backup-description">12-word local key — encrypted in your browser, never leaves this device.</p>
+            <button id="zk-seed-reveal" aria-expanded="false" aria-controls="zk-phrase">Reveal Backup Phrase</button>
+            <div id="zk-phrase" hidden>
+              <p>Save these words offline in order. Anyone with them can access your funds. Copying puts them on your system clipboard.</p>
+              <pre id="zk-seed-pre"></pre>
+              <button type="button" id="zk-copy-phrase">Copy phrase</button>
+              <label class="inline"><input type="checkbox" id="zk-saved" autocomplete="off">I saved my phrase offline</label>
+            </div>
+          </section>
+          <details id="zk-advanced" class="vault-surface">
+            <summary>Advanced &amp; Manual Recovery</summary>
+            <h3>Addresses &amp; Keys</h3>
+            <p>These addresses are for the next transfer. Copy to get the full address.</p>
+<div class="key-row"><strong>Railgun 0zk Address</strong>
+<div class="address-pill"><code id="zk-address">Pending</code><button type="button" data-copy="zk-address" disabled aria-label="Copy Railgun 0zk Address">Copy</button></div>
+</div><div class="key-row"><strong>Entry Transit EOA</strong>
+<div class="address-pill"><code id="zk-entry-eoa">Pending</code><button type="button" data-copy="zk-entry-eoa" disabled aria-label="Copy Entry Transit EOA">Copy</button></div>
+<small id="zk-entry-eoa-path"></small></div><div class="key-row"><strong>Exit Recovery EOA</strong>
+<div class="address-pill"><code id="zk-exit-eoa">Pending</code><button type="button" data-copy="zk-exit-eoa" disabled aria-label="Copy Exit Recovery EOA">Copy</button></div>
+<small id="zk-exit-eoa-path"></small></div>
+            <button id="zk-sync-ppoi" type="button">Sync 0zk Balances &amp; PPOI</button>
+            <p id="zk-ppoi-balance" class="small">Waiting for sync.</p>
+            <p id="zk-sync-detail" class="small"></p>
+            <div id="zk-recovery-panel">
+            <h3>Manual emergency recovery</h3>
+            <p>If a session was interrupted, choose the original network and route index. Check the destination before sweeping. Unshield to Origin returns funds to the entry address.</p>
+            <div class="row">
+              <label
+                >Chain<select id="zk-rec-chain">
+                  <option value="arbitrum">Arbitrum</option>
+                  <option value="ethereum">Ethereum</option>
+                </select></label
+              >
+              <label
+                >Route index<input id="zk-rec-index" type="number" min="0" step="1" value="0"
+              /></label>
+            </div>
+            <label
+              >Destination EVM address (for EOA sweeps)<input
+                id="zk-rec-dest"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="0x..."
+            /></label>
+            <label
+              >Shield tx hash (for Unshield to Origin)<input
+                id="zk-rec-shield-tx"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="0x... (64 hex chars)"
+            /></label>
+            <div class="choices">
+              <button id="zk-rec-sweep-entry" type="button">Sweep entryEOA</button>
+              <button id="zk-rec-unshield-origin" type="button">Unshield to Origin</button>
+              <button id="zk-rec-sweep-exit" type="button">Sweep exitRecoveryEOA</button>
+            </div>
+            <p id="zk-rec-status" role="status"></p>
+            </div>
+            <div id="zk-routes-list" hidden></div>
+          </details>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="zk-delivery" aria-labelledby="zk-delivery-title">
+      <div class="row"><h2 id="zk-delivery-title">Withdraw to Solana</h2><button data-close aria-label="Close"><i data-icon="close"></i></button></div>
+      <p>Confirm the destination saved for this transfer. Delivery uses your shielded balance and includes network fees.</p>
+      <strong id="zk-delivery-amount"></strong>
+      <pre id="zk-delivery-address"></pre>
+      <button class="primary" id="zk-deliver-confirm">Deliver to Wallet B</button>
+    </dialog>
+    <dialog id="sol-card" aria-labelledby="sol-card-title" class="">
+      <div class="row">
+        <h2 id="sol-card-title">Connect Wallet</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>Choose a Solana wallet (Wallet Standard or injected Phantom / Solflare).</p>
+      <div id="wallet-buttons"></div>
+      <pre id="sol-account">No wallet connected</pre>
+      <div class="row">
+        <button id="sol-retry" type="button">Retry detection</button>
+        <button id="sol-disconnect" type="button" hidden>Disconnect</button>
+      </div>
+      <div id="sol-status" role="status"></div>
+    </dialog>
+    <dialog id="journal-card" aria-labelledby="journal-card-title" class="drawer">
+      <div class="row">
+        <h2 id="journal-card-title">Activity & recovery</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p id="activity-note">Unlock your local vault to check the encrypted journal.</p>
+      <div id="release-panel" hidden>
+        <h3>Vault payouts</h3>
+        <div id="release-legs"></div>
+        <p id="custody">
+          Spend keys never leave this device. Keep this tab open for auto-release, or close safely and unlock
+          anytime after the timer to release.
+        </p>
+        <p id="release-note" role="status"></p>
+      </div>
+      <div id="routes"></div>
+      <section id="resume-card" class="hidden">
+        <h3>Resume in-flight swaps</h3>
+        <div id="resume-list"></div>
+        <div id="resume-status" role="status"></div>
+      </section>
+      <details>
+        <summary>Pending journal entries</summary>
+        <pre id="journal"></pre>
+      </details>
+    </dialog>
+    <dialog id="settings-card" aria-labelledby="settings-card-title" class="">
+      <div class="row">
+        <h2 id="settings-card-title">Settings</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <section class="xmr-card xmr-settings" id="settings-xmr-hidden-card" aria-label="Private Monero destination">
+        <div class="xmr-head">
+          <span class="xmr-title-wrap"><svg class="xmr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M10.6 5.1A10.6 10.6 0 0 1 12 5c5 0 9 4.5 10 7a13.4 13.4 0 0 1-3.2 4.3M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2.5 5 7 10 7 1.8 0 3.4-.5 4.8-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg><strong class="xmr-title">Private Monero Destination</strong></span>
+          <span class="xmr-pill xmr-pill-pq" id="s-xmr-hidden-badge">Hidden from Neat</span>
+        </div>
+        <p class="xmr-sub">Stored only in this browser · sealed with ML-KEM-768 + X25519.</p>
+        <div class="xmr-seg xmr-seg-2" role="group" aria-label="Hidden XMR storage mode">
+          <button id="s-xmr-mode-session" type="button" aria-pressed="true">Session only</button>
+          <button id="s-xmr-mode-encrypted" type="button" aria-pressed="false">Encrypted</button>
+        </div>
+        <label class="xmr-field">
+          <span class="xmr-label">Monero address</span>
+          <input id="s-xmr-addr-input" type="password" autocomplete="off" spellcheck="false" placeholder="4… or 8… · 95 characters" />
+        </label>
+        <label class="xmr-field" id="s-xmr-pass-wrap" hidden>
+          <span class="xmr-label">Passphrase</span>
+          <input id="s-xmr-passphrase" type="password" autocomplete="new-password" placeholder="12+ characters, not a PIN" />
+        </label>
+        <div class="xmr-actions">
+          <button id="s-xmr-save-btn" class="xmr-btn-primary" type="button">Save address</button>
+          <button id="s-xmr-unlock-btn" class="xmr-btn" type="button" hidden>Unlock</button>
+          <button id="s-xmr-lock-btn" class="xmr-btn" type="button" hidden>Lock</button>
+          <button id="s-xmr-reveal-btn" class="xmr-btn" type="button" hidden>Reveal</button>
+          <button id="s-xmr-clear-btn" class="xmr-btn xmr-btn-quiet" type="button" hidden>Clear</button>
+        </div>
+        <p class="xmr-status mono" id="s-xmr-status" role="status">No private XMR address set.</p>
+      </section>
+      <details class="xmr-local-wallet" id="settings-advanced-rpc">
+        <summary>
+          <span class="xmr-lw-title">Advanced · Custom RPC</span>
+          <span class="xmr-pill">Optional</span>
+        </summary>
+        <div class="xmr-lw-body">
+          <p class="xmr-sub">Optional self-hosted endpoint overrides. Leave blank to use Neat defaults.</p>
+          <label>Solana RPC URL<input id="s-rpc" type="url" spellcheck="false" placeholder="https://" /></label>
+          <div hidden>
+            <button id="net">THORChain mainnet</button>
+            <label>Monero LWS URL<input id="s-lws" type="url" spellcheck="false" placeholder="https://" /></label>
+            <label>Monero node URL<input id="s-node" type="url" spellcheck="false" placeholder="https://" /></label>
+            <button id="s-node-stagenet">Use Monero Stagenet public node</button>
+            <label>Memoless relay URL<input id="s-relay" type="url" spellcheck="false" placeholder="https://" /></label>
+            <label>OTC board URL<input id="s-otc" type="url" spellcheck="false" placeholder="https://" /></label>
+            <div class="row">Affiliate<span id="s-aff"></span></div>
+          </div>
+          <div id="settings-error" role="alert"></div>
+        </div>
+      </details>
+    </dialog>
+    <dialog id="tokens" aria-labelledby="tokens-title" class="">
+      <div class="row">
+        <h2 id="tokens-title">Select asset</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div id="token-list"></div>
+    </dialog>
+    <dialog id="venue-picker" aria-labelledby="venue-picker-title">
+      <div class="row">
+        <h2 id="venue-picker-title">Asymmetric Exit Rail</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div id="venue-options">
+        <button data-venue="auto" aria-pressed="true">
+          <strong>Auto Asymmetric (Recommended)</strong
+          ><span
+            >Exit through a different venue from entry. Streaming in pairs with a PTLC solver out, and vice
+            versa.</span
+          >
+        </button>
+        <button data-venue="ptlc" aria-pressed="false">
+          <strong>PTLC Solvers Only</strong
+          ><span>Use independent Solana xmr-ptlc solvers for all payouts. No THORChain exit.</span>
+        </button>
+        <button data-venue="mixed" aria-pressed="false">
+          <strong>Mixed Venues</strong
+          ><span
+            >Split payouts across PTLC solvers and untagged THORChain streaming. Requires two or more SOL
+            recipients.</span
+          >
+        </button>
+      </div>
+      <span class="meta" id="rail"></span>
+      <p id="venue-help">Exit policies are previews. Availability depends on quotes and liquidity.</p>
+    </dialog>
+    <dialog id="shield-review" aria-labelledby="shield-review-title">
+      <div class="row">
+        <h2 id="shield-review-title">Private route preview</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="shield-body"></pre>
+      <p id="shield-warning" role="status"></p>
+      <p id="shield-note">Different venues, amounts, and timing improve privacy but cannot guarantee unlinkability.</p>
+      <button id="shield-execute" class="primary" hidden>Continue to backup &amp; execution</button>
+      <button id="shield-allow-same-venue" hidden>Allow same-venue untagged streaming</button>
+      <button data-close>Edit route</button>
+      <details>
+        <summary>Use existing route instead</summary>
+        <p id="standard-note"></p>
+        <button id="standard-review">Review standard route</button>
+      </details>
+    </dialog>
+    <dialog id="summary" aria-labelledby="summary-title" class="">
+      <div class="row">
+        <h2 id="summary-title">Review standard route</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="review-body"></pre>
+      <p id="route-summary-note">
+        XMR-only non-custodial routing via your local WASM XMR Vault. Review amounts, recipients, and
+        affiliate fee before signing.
+      </p>
+      <p id="preflight" role="status"></p>
+      <button disabled id="route-execute" class="primary">Start standard route</button>
+      <button data-close>Edit route</button>
+    </dialog>
+    <dialog id="legacy-review" aria-labelledby="legacy-review-title">
+      <div class="row">
+        <h2 id="legacy-review-title">Resume existing route?</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p id="legacy-label"></p>
+      <p>
+        Resuming can submit payouts automatically under the original timer. The new delay and approval
+        settings do not apply to this route.
+      </p>
+      <button data-close>Go back</button
+      ><button id="legacy-continue" class="primary">Resume original route</button>
+    </dialog>
+    <dialog id="otc-fill-confirm" aria-labelledby="otc-fill-title">
+      <div class="row">
+        <h2 id="otc-fill-title">Confirm P2P OTC Fill</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <pre id="otc-fill-body"></pre>
+      <p id="otc-fill-note" role="status"></p>
+      <button id="otc-fill-go" class="primary">Confirm &amp; Fill</button>
+      <button data-close>Cancel</button>
+    </dialog>
+    <dialog id="seed-check" aria-labelledby="seed-check-title">
+      <div class="row">
+        <h2 id="seed-check-title">Seed Backup Verification</h2>
+        <button data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>Check two words from your offline 25-word Monero backup. Never enter your entire seed.</p>
+      <div id="word-fields">
+        <label
+          ><span id="position-1"></span
+          ><input
+            type="password"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            id="word-1"
+            disabled
+        /></label>
+        <label
+          ><span id="position-2"></span
+          ><input
+            type="password"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            id="word-2"
+            disabled
+        /></label>
+      </div>
+      <p role="status" id="verify-note"></p>
+      <button class="primary" id="verify-words" disabled>Verify backup</button>
+      <button id="open-vault">Open XMR Vault</button>
+    </dialog>
+    <template id="recipient-template"
+      ><div class="recipient">
+        <input data-recipient autocomplete="off" spellcheck="false" placeholder="Wallet address" /><label
+          ><input data-share type="number" min="1" max="100" step="1" />%</label
+        ><button aria-label="Remove recipient"><i data-icon="close"></i></button></div
+    ></template>
+    <template data-coin="SOL"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#0b0c10" />
+        <path fill="#42eac5" d="M6 5h14l-3 3H3z" />
+        <path fill="#79a8fc" d="M3 10.5h14l3 3H6z" />
+        <path fill="#b977ff" d="M6 16h14l-3 3H3z" /></svg
+    ></template>
+    <template data-coin="USDC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#2775ca" />
+        <path
+          stroke="white"
+          fill="none"
+          stroke-width="1.5"
+          d="M15 9c0-3-6-3-6 0s6 2 6 6-6 3-6 0m3-10v2m0 10v2M8 5a8 8 0 0 0 0 14m8 0a8 8 0 0 0 0-14"
+        /></svg
+    ></template>
+    <template data-coin="BTC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f7931a" />
+        <path
+          transform="rotate(14 12 12)"
+          stroke="white"
+          stroke-width="2"
+          fill="none"
+          d="M7 7h7a2.5 2.5 0 0 1 0 5H9h6a2.5 2.5 0 0 1 0 5H7M10 4v16m4-16v3m0 10v3"
+        /></svg
+    ></template>
+    <template data-coin="ETH"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#637ceb" />
+        <path fill="white" d="M12 2 6 12l6 3 6-3zM6 13.5 12 22l6-8.5-6 3z" />
+        <path opacity=".25" d="M12 2v13l6-3zm0 14.5V22l6-8.5z" /></svg
+    ></template>
+    <template data-coin="ZEC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f4b840" />
+        <path stroke="#151820" stroke-width="2.5" fill="none" d="M7 7h9L8 17h9M12 4v3m0 10v3" /></svg
+    ></template>
+    <template data-coin="LTC"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#4576bb" />
+        <path fill="white" d="M10 4h4l-2 7 4-2-.7 2.5-4 2-1 3H18L17 20H5l1.5-5-2 1 .7-2.5 2-1z" /></svg
+    ></template>
+    <template data-coin="XMR"
+      ><svg viewBox="0 0 24 24" aria-hidden="true" class="coin">
+        <circle r="12" cx="12" cy="12" fill="#f26822" />
+        <path fill="#fff" d="M.35 15H5V6l7 7 7-7v9h4.65l-1.2 3H16v-5l-4 4-4-4v5H1.55z" />
+        <path fill="#555866" d="M1.6 18H8v-5l4 4 4-4v5h6.4a12 12 0 0 1-20.8 0" /></svg
+    ></template>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

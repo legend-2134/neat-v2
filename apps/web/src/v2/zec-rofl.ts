@@ -331,6 +331,8 @@ export async function submitSealedZecSwapJob(params: {
   minZecOutZats?: bigint;
   minSolOutLamports?: bigint;
   maxExitLegs?: number;
+  /** Optional extra dwell delay in seconds (for multi-wallet >=30m pacing or extended/deep dwell). */
+  minDwellDelaySecs?: number;
   quoteExpiresUnix?: number;
   fetchImpl?: typeof fetch;
 }): Promise<ZecSubmittedJob> {
@@ -361,6 +363,7 @@ export async function submitSealedZecSwapJob(params: {
     min_zec_out_zats: Number(params.minZecOutZats ?? 0n),
     min_sol_out_lamports: Number(params.minSolOutLamports ?? 0n),
     max_exit_legs: params.maxExitLegs ?? null,
+    min_dwell_delay_secs: Math.max(0, Math.min(604_800, Math.floor(params.minDwellDelaySecs ?? 0))),
     quote_expires_unix: params.quoteExpiresUnix ?? 0,
   };
 

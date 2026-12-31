@@ -764,7 +764,7 @@ describe("RelayAdapt Mayan Swift exit calldata builder & security invariants", (
   });
 
   it("keeps vault navigation pinned outside technical controls and all recovery controls inside the disclosure", () => {
-    const html = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
+    const html = readFileSync(resolve(__dirname, "../../legacy.html"), "utf8");
     const drawer = html.slice(html.indexOf('<dialog id="wallet-card"'), html.indexOf('<dialog id="zk-delivery"'));
     const start = drawer.indexOf('id="zk-advanced"');
     expect(start).toBeGreaterThan(0);

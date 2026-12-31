@@ -11,7 +11,8 @@ import {
 } from "../v2/xmr-rofl";
 
 const root = resolve(__dirname, "..");
-const html = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
+const html = readFileSync(resolve(__dirname, "../../legacy.html"), "utf8");
+const prodHtml = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
 
 describe("dedicated Monero page", () => {
   it("renders the Private Send / Monero switcher in the header", () => {
@@ -47,12 +48,17 @@ describe("dedicated Monero page", () => {
     for (const id of ids) expect(html.split(`id="${id}"`), id).toHaveLength(2);
   });
 
-  it("uses no innerHTML anywhere in src/v2", () => {
-    const dir = resolve(root, "v2");
-    for (const f of readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
-      // Matches real use (`.innerHTML`, outerHTML assignment, insertAdjacentHTML), not prose in comments.
-      expect(readFileSync(resolve(dir, f), "utf8"), f).not.toMatch(/\.innerHTML\b|\.outerHTML\s*=|insertAdjacentHTML/);
+  it("uses no innerHTML anywhere in src/v2 or src/redesign and ships clean production index.html", () => {
+    for (const sub of ["v2", "redesign"]) {
+      const dir = resolve(root, sub);
+      for (const f of readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
+        expect(readFileSync(resolve(dir, f), "utf8"), `${sub}/${f}`).not.toMatch(/\.innerHTML\b|\.outerHTML\s*=|insertAdjacentHTML/);
+      }
     }
+    expect(prodHtml).not.toContain('name="robots"');
+    expect(prodHtml).not.toContain("Design preview");
+    expect(prodHtml).toContain("FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR");
+    expect(prodHtml).toContain("4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k");
   });
 
   it("every literal $(\"id\") lookup in v2/ui.ts and main.ts exists in index.html", () => {

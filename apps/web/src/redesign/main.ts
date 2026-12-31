@@ -1,0 +1,1155 @@
+// Neat Live Redesign Application Entry
+// - Auto-decided randomized non-round exit legs (no manual leg override weakening user privacy)
+// - Multi-wallet destination splitting (1 to 20 wallets, Random or Equal shares, >= 30 min apart!)
+// - 1-click atomic multi-transfer Solana funding from connected Wallet Standard wallet OR manual QR/addresses
+// - Live Zcash Ironwood v4.3 (m374, 0.50% immutable SBF fee) + Shielded ZEC u1 + Monero m372 v3.6.2
+// Pure DOM construction throughout.
+
+import qrcode from "qrcode-generator";
+import {
+  DEFAULT_SAPPHIRE_RPC_URL,
+  DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
+  DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
+  DEFAULT_XMR_ROFL_RELAY_URL,
+  DEFAULT_ZEC_ROFL_RELAY_URL,
+  NEAT_TOKEN_MINT,
+} from "../v2/config";
+import {
+  fetchAndVerifyZecEnclaveHealth,
+  fetchLiveZecHybridQuote,
+  submitSealedZecSwapJob,
+  validateShieldedIronwoodU1Format,
+  WSOL_MINT,
+  type ZecEnclaveHealth,
+  type ZecRecoveryKeyExport,
+} from "../v2/zec-rofl";
+import {
+  fetchAndVerifyXmrEnclaveHealth,
+  submitSealedXmrSwapJob,
+  type XmrEnclaveHealth,
+  type XmrRecoveryKeyExport,
+} from "../v2/xmr-rofl";
+import {
+  connectSolanaWallet,
+  disconnectSolanaWallet,
+  scanAvailableWallets,
+  signAndSend,
+  signatureBytesToBase58,
+  type StdAccount,
+  type StdWallet,
+} from "../wallet";
+import { latestBlockhash } from "../solana-rpc";
+import { base58Decode } from "../base58";
+import { initVisualSections, pressGroup } from "./visuals";
+
+type Mode = "send" | "zec" | "xmr";
+type SplitMode = "random" | "equal";
+type PaceMode = "normal" | "longer";
+
+const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
+const SOL_RPC_URL = "https://solana-rpc.publicnode.com";
+const USDC_SOL_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const MAX_MULTI_WALLETS = 100;
+const MAX_TRANSFERS_PER_SOL_TX = 18; // keeps legacy Solana tx safely under 1232 bytes!
+const MIN_SOL_PER_ZEC_WALLET = 0.11;
+const MIN_SOL_XMR = 0.15;
+
+const shortAddr = (a: string) => (a.length > 10 ? `${a.slice(0, 4)}...${a.slice(-4)}` : a);
+const fmtUsd = (n: number) =>
+  "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function isSolAddr(s: string): boolean {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
+  let n = 0n;
+  let b = 0;
+  for (const c of s) n = n * 58n + BigInt(B58.indexOf(c));
+  for (; n > 0n; n >>= 8n) b++;
+  const leadOnes = s.match(/^1*/)?.[0].length ?? 0;
+  return b + leadOnes === 32;
+}
+
+function isXmrAddr(s: string): boolean {
+  return /^(?:[48][0-9AB][1-9A-HJ-NP-Za-km-z]{93}|4[0-9AB][1-9A-HJ-NP-Za-km-z]{104})$/.test(s);
+}
+
+function csprngFloat01(): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0] / 0x1_0000_0000;
+}
+
+function encodeCompactU16(val: number): number[] {
+  const out: number[] = [];
+  let v = val;
+  while (true) {
+    let b = v & 0x7f;
+    v >>= 7;
+    if (v === 0) {
+      out.push(b);
+      break;
+    }
+    out.push(b | 0x80);
+  }
+  return out;
+}
+
+/**
+ * Builds an unsigned Solana legacy transaction containing 1..N SystemProgram::Transfer instructions
+ * so multi-wallet sends fund ALL attested deposit addresses in ONE single atomic wallet signature!
+ */
+function buildUnsignedMultiSolTransferTx(
+  fromBase58: string,
+  transfers: { toBase58: string; lamports: bigint }[],
+  recentBlockhashBase58: string,
+): Uint8Array {
+  const fromPk = base58Decode(fromBase58);
+  const sysPk = new Uint8Array(32);
+  const bh = base58Decode(recentBlockhashBase58);
+
+  const uniqueDestMap = new Map<string, number>();
+  const destPks: Uint8Array[] = [];
+  for (const t of transfers) {
+    if (!uniqueDestMap.has(t.toBase58)) {
+      uniqueDestMap.set(t.toBase58, 1 + destPks.length);
+      destPks.push(base58Decode(t.toBase58));
+    }
+  }
+  const sysIdx = 1 + destPks.length;
+  const totalAccounts = sysIdx + 1;
+
+  const parts: number[] = [];
+  // 1 empty 64-byte signature slot (filled by wallet adapter)
+  parts.push(...encodeCompactU16(1), ...new Array(64).fill(0));
+  // Header: numRequiredSignatures=1, numReadonlySigned=0, numReadonlyUnsigned=1 (SystemProgram)
+  parts.push(1, 0, 1);
+  // Account keys: [from, ...uniqueDests, SystemProgram]
+  parts.push(...encodeCompactU16(totalAccounts), ...fromPk);
+  for (const pk of destPks) parts.push(...pk);
+  parts.push(...sysPk);
+  // Recent blockhash
+  parts.push(...bh);
+  // Instructions: one SystemProgram::Transfer per deposit address
+  parts.push(...encodeCompactU16(transfers.length));
+  for (const t of transfers) {
+    const destIdx = uniqueDestMap.get(t.toBase58)!;
+    const data = new Uint8Array(12);
+    const dv = new DataView(data.buffer);
+    dv.setUint32(0, 2, true);
+    dv.setBigUint64(4, t.lamports, true);
+    parts.push(sysIdx, ...encodeCompactU16(2), 0, destIdx, ...encodeCompactU16(data.length), ...data);
+  }
+  return Uint8Array.from(parts);
+}
+
+// Pure DOM element helpers
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className = "",
+  ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children);
+  return node;
+}
+
+function iconMask(name: string): HTMLElement {
+  const i = el("i");
+  i.style.setProperty("--i", `url(/i/${name}.svg)`);
+  return i;
+}
+
+function mkBtn(className: string, onClick: () => void, ...children: (Node | string)[]): HTMLButtonElement {
+  const b = el("button", className, ...children);
+  b.type = "button";
+  b.onclick = onClick;
+  return b;
+}
+
+function makeQrDataUrl(text: string): string {
+  const qr = qrcode(0, "M");
+  qr.addData(text);
+  qr.make();
+  return qr.createDataURL(6, 4);
+}
+
+function downloadJson(filename: string, obj: unknown) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Splits `totalSol` across `n` destination wallets respecting `MIN_SOL_PER_ZEC_WALLET` per wallet,
+ * using CSPRNG non-round weights (`random`) or equal shares (`equal`).
+ */
+function computeWalletSolShares(totalSol: number, n: number, splitMode: SplitMode, seedWeights: number[]): number[] {
+  if (n <= 1) return [totalSol];
+  const minTotal = n * MIN_SOL_PER_ZEC_WALLET;
+  if (totalSol <= minTotal) {
+    return Array.from({ length: n }, () => Number((totalSol / n).toFixed(4)));
+  }
+  if (splitMode === "equal") {
+    const each = Math.floor((totalSol / n) * 1e4) / 1e4;
+    const shares = Array.from({ length: n }, () => each);
+    const rem = Number((totalSol - each * n).toFixed(4));
+    shares[0] = Number((shares[0] + rem).toFixed(4));
+    return shares;
+  }
+  const extra = totalSol - minTotal;
+  const ws = Array.from({ length: n }, (_, i) => seedWeights[i] ?? 1);
+  const wSum = ws.reduce((a, b) => a + b, 0);
+  const shares: number[] = [];
+  let allocated = 0;
+  for (let i = 0; i < n; i++) {
+    if (i === n - 1) {
+      shares.push(Number(Math.max(MIN_SOL_PER_ZEC_WALLET, totalSol - allocated).toFixed(4)));
+    } else {
+      const s = Number((MIN_SOL_PER_ZEC_WALLET + (extra * ws[i]) / wSum).toFixed(4));
+      shares.push(s);
+      allocated += s;
+    }
+  }
+  return shares;
+}
+
+// Application state
+let mode: Mode = "send";
+let splitMode: SplitMode = "random";
+let paceMode: PaceMode = "normal"; // 1w: normal (30-90m) vs longer (8-24h); multi: normal (no gap, spread ~1-2h) vs longer (30-40m gap each)
+const MULTI_GAP_SECS: [number, number] = [30 * 60, 40 * 60];
+let destAddresses: string[] = [""];
+let randomWeights: number[] = [0.65 + csprngFloat01() * 0.7];
+
+let solUsdPrice = 60.0;
+let zecUsdPrice = 940.0;
+let xmrUsdPrice = 395.0;
+let zecHealth: ZecEnclaveHealth | null = null;
+let xmrHealth: XmrEnclaveHealth | null = null;
+let connectedWallet: { wallet: StdWallet; account: StdAccount; address: string; name: string; icon?: string } | null =
+  null;
+let quoteTimer: number | null = null;
+let quoteSeq = 0;
+let activePollTimer: number | null = null;
+
+// Modal dialog
+const dlg = el("dialog", "dlg");
+document.body.append(dlg);
+dlg.onclick = (e) => {
+  if (e.target === dlg) dlg.close();
+};
+dlg.onclose = () => {
+  if (activePollTimer !== null) {
+    clearInterval(activePollTimer);
+    activePollTimer = null;
+  }
+};
+
+function showDialog(title: string, ...body: (Node | string)[]) {
+  const closeBtn = mkBtn("sq up x", () => dlg.close(), iconMask("plus"));
+  closeBtn.setAttribute("aria-label", "Close");
+  const h = el("h2", "", title);
+  h.id = "dt";
+  dlg.setAttribute("aria-labelledby", "dt");
+  dlg.replaceChildren(el("div", "dh", h, closeBtn), ...body);
+  if (!dlg.open) dlg.showModal();
+}
+
+// Wallet UI
+function paintConnectBtn() {
+  const cw = $("#cw");
+  cw.textContent = "";
+  cw.classList.toggle("go", !connectedWallet);
+  if (connectedWallet) {
+    const img = el("img");
+    img.alt = "";
+    img.src =
+      connectedWallet.icon && /^data:image\//.test(connectedWallet.icon)
+        ? connectedWallet.icon
+        : "/i/w/phantom.svg";
+    cw.append(img, shortAddr(connectedWallet.address));
+  } else {
+    cw.append("Connect wallet");
+  }
+}
+
+function openWalletDialog() {
+  if (connectedWallet) {
+    const copyBtn = mkBtn("up", async () => {
+      await navigator.clipboard.writeText(connectedWallet!.address).catch(() => {});
+      copyBtn.textContent = "Copied";
+      setTimeout(() => (copyBtn.textContent = "Copy"), 1400);
+    }, "Copy");
+    showDialog(
+      "Connected wallet",
+      el(
+        "div",
+        "who2",
+        el("div", "", el("b", "", shortAddr(connectedWallet.address)), el("span", "", connectedWallet.name)),
+      ),
+      el("div", "to down", el("span", "ad", connectedWallet.address), copyBtn),
+      mkBtn("btn up wide", async () => {
+        try {
+          await disconnectSolanaWallet();
+        } catch {}
+        connectedWallet = null;
+        paintConnectBtn();
+        dlg.close();
+      }, "Disconnect"),
+    );
+    return;
+  }
+
+  const wallets = scanAvailableWallets();
+  const box = el("div", "ws");
+  if (wallets.length === 0) {
+    box.append(
+      el(
+        "div",
+        "dlg-note",
+        "No Solana browser wallet detected. Install Phantom or Solflare — or simply submit and fund the one-time deposit address from any wallet or exchange.",
+      ),
+    );
+  } else {
+    for (const w of wallets) {
+      const img = el("img");
+      img.alt = "";
+      img.src = w.icon && /^data:image\//.test(w.icon) ? w.icon : "/i/w/phantom.svg";
+      box.append(
+        mkBtn(
+          "wr up",
+          async () => {
+            showDialog(
+              `Connect ${w.name}`,
+              el("div", "mid3", `Approve the connection request in ${w.name}.`),
+            );
+            try {
+              const res = await connectSolanaWallet(w);
+              if (!res.account) throw new Error("No Solana account returned");
+              connectedWallet = {
+                wallet: w,
+                account: res.account,
+                address: res.account.address,
+                name: w.name,
+                icon: w.icon,
+              };
+              paintConnectBtn();
+              dlg.close();
+            } catch {
+              openWalletDialog();
+            }
+          },
+          img,
+          el("b", "", w.name),
+          el("span", "has", "Installed"),
+        ),
+      );
+    }
+  }
+  showDialog(
+    "Connect Solana wallet",
+    box,
+    el(
+      "div",
+      "safe",
+      iconMask("lock-simple"),
+      "Connecting only shares your public address. You can also fund any Neat send manually from an exchange.",
+    ),
+  );
+}
+
+$("#cw").onclick = () => openWalletDialog();
+
+// Visual sections
+const visuals = initVisualSections((solAmt) => {
+  setMode("xmr");
+  $<HTMLInputElement>("#amt").value = solAmt;
+  scheduleQuote();
+  scrollTo({ top: 0, behavior: "smooth" });
+});
+
+function getAmountSol(): number {
+  return parseFloat($<HTMLInputElement>("#amt").value.replace(/,/g, "")) || 0;
+}
+
+function setErr(msg = "") {
+  const errEl = $("#err");
+  errEl.textContent = msg;
+  errEl.hidden = !msg;
+}
+
+function formatDurationRange(minMins: number, maxMins: number): string {
+  if (maxMins < 120) return `${minMins} to ${maxMins} minutes`;
+  if (minMins >= 24 * 60) {
+    const loD = (minMins / (24 * 60)).toFixed(1).replace(/\.0$/, "");
+    const hiD = (maxMins / (24 * 60)).toFixed(1).replace(/\.0$/, "");
+    return `${loD} to ${hiD} days`;
+  }
+  const loH = (minMins / 60).toFixed(1).replace(/\.0$/, "");
+  const hiH = (maxMins / 60).toFixed(1).replace(/\.0$/, "");
+  return `${loH} to ${hiH} hours`;
+}
+
+function updateTimingText() {
+  const tookTxt = $("#took-txt");
+  const isMulti = mode === "send" && destAddresses.length > 1;
+  $("#add-row").hidden = mode !== "send";
+  $("#multi-ctl").hidden = !isMulti;
+  $("#when").hidden = mode !== "send";
+
+  // Reuse the exact 2-button #when toggle, adapting labels cleanly for 1 vs multi-wallet
+  const whenBtns = $("#when").querySelectorAll<HTMLButtonElement>("button");
+  if (whenBtns.length >= 2) {
+    whenBtns[0].textContent = isMulti ? "No gap" : "Normal";
+    whenBtns[1].textContent = isMulti ? "Staggered · Better privacy" : "Longer · Better privacy";
+  }
+
+  if (mode === "zec") {
+    tookTxt.textContent = "Lands in your shielded u1 address in ~3 minutes";
+    return;
+  }
+  if (mode === "xmr") {
+    tookTxt.textContent = "Arrives in 35 to 45 minutes · P2P atomic swap";
+    return;
+  }
+  if (isMulti) {
+    const n = destAddresses.length;
+    if (paceMode === "longer") {
+      const minM = 30 + (n - 1) * 30;
+      const maxM = 90 + (n - 1) * 40;
+      tookTxt.textContent = `${n} wallets · 30–40m gap each · ${formatDurationRange(minM, maxM)}`;
+    } else {
+      tookTxt.textContent = `${n} wallets · spread randomly across ~1–2 hours`;
+    }
+    return;
+  }
+  if (paceMode === "longer") {
+    tookTxt.textContent = "Arrives in 8 to 24 hours · deeper shielded dwell";
+  } else {
+    tookTxt.textContent = "Arrives in 30 to 90 minutes";
+  }
+}
+
+function renderDestList() {
+  const container = $("#dest-list");
+  const isSend = mode === "send";
+  if (!isSend && destAddresses.length > 1) {
+    destAddresses = [destAddresses[0] || ""];
+    randomWeights = [randomWeights[0] ?? 1];
+  }
+  const n = destAddresses.length;
+  const shares = isSend && n > 1 ? computeWalletSolShares(getAmountSol(), n, splitMode, randomWeights) : [];
+
+  const placeholder =
+    mode === "zec"
+      ? "Your shielded Zcash u1... address"
+      : mode === "xmr"
+        ? "Your Monero address (4... or 8...)"
+        : n > 1
+          ? "Receiver Solana address"
+          : "Receiver's Solana address";
+
+  const frag = document.createDocumentFragment();
+  destAddresses.forEach((val, idx) => {
+    const input = el("input");
+    input.value = val;
+    input.placeholder = n > 1 ? `Wallet #${idx + 1} Solana address` : placeholder;
+    input.setAttribute("aria-label", input.placeholder);
+    input.spellcheck = false;
+    input.oninput = () => {
+      destAddresses[idx] = input.value;
+      setErr();
+    };
+
+    const pasteBtn = mkBtn("up", async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim().slice(0, 300);
+        input.value = text;
+        destAddresses[idx] = text;
+        setErr();
+      } catch {
+        input.focus();
+      }
+    }, "Paste");
+
+    const toBox = el("div", "to down", input);
+    if (n > 1 && shares[idx] !== undefined) {
+      toBox.append(el("span", "dest-share", `${shares[idx].toFixed(2)} SOL`));
+    }
+    toBox.append(pasteBtn);
+
+    if (n > 1) {
+      const rmBtn = mkBtn("dest-rm up", () => {
+        destAddresses.splice(idx, 1);
+        randomWeights.splice(idx, 1);
+        renderDestList();
+        scheduleQuote();
+      }, iconMask("plus"));
+      rmBtn.setAttribute("aria-label", `Remove wallet ${idx + 1}`);
+      frag.append(el("div", "dest-row", el("span", "dest-idx", `#${idx + 1}`), toBox, rmBtn));
+    } else {
+      frag.append(toBox);
+    }
+  });
+  container.replaceChildren(frag);
+
+  const addBtn = $<HTMLButtonElement>("#add-wallet");
+  addBtn.disabled = n >= MAX_MULTI_WALLETS;
+  $("#add-hint").textContent =
+    n > 1
+      ? `${n}/${MAX_MULTI_WALLETS} wallets`
+      : `Split up to ${MAX_MULTI_WALLETS} wallets`;
+
+  updateTimingText();
+}
+
+// Refresh live spot price (Jupiter SOL -> USDC)
+async function refreshSpotPrices() {
+  try {
+    const r = await fetch(
+      `https://lite-api.jup.ag/swap/v1/quote?inputMint=${WSOL_MINT}&outputMint=${USDC_SOL_MINT}&amount=1000000000&slippageBps=50`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    if (r.ok) {
+      const j = (await r.json()) as { outAmount?: string };
+      const px = Number(j.outAmount || "0") / 1e6;
+      if (px > 1 && px < 10_000) {
+        solUsdPrice = px;
+        visuals.updateSpotPrices(solUsdPrice, xmrUsdPrice);
+      }
+    }
+  } catch {}
+  scheduleQuote();
+}
+
+// Verify live Intel TDX enclaves on Oasis Sapphire 2-RPC quorum
+async function verifyEnclaves() {
+  const dot = $("#enclave-dot");
+  const txt = $("#enclave-text");
+  try {
+    zecHealth = await fetchAndVerifyZecEnclaveHealth({
+      relayUrl: DEFAULT_ZEC_ROFL_RELAY_URL,
+      sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
+      sapphireZecJobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
+    });
+    if (zecHealth.zingoReady && zecHealth.workerHealthy) {
+      dot.className = "trust-dot ok";
+      txt.textContent = "Intel TDX Attested · Zcash Ironwood v4.3 Live";
+    } else {
+      dot.className = "trust-dot";
+      txt.textContent = "Intel TDX Enclave Syncing...";
+    }
+  } catch {
+    dot.className = "trust-dot err";
+    txt.textContent = "Enclave check retrying on submit";
+  }
+
+  fetchAndVerifyXmrEnclaveHealth({
+    relayUrl: DEFAULT_XMR_ROFL_RELAY_URL,
+    sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
+    sapphireXmrJobQueue: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
+  })
+    .then((h) => {
+      xmrHealth = h;
+    })
+    .catch(() => {});
+}
+
+function setMode(m: Mode) {
+  mode = m;
+  pressGroup($("#mode"), $(`#mode [data-m="${m}"]`));
+  for (const a of Array.from(document.querySelectorAll<HTMLElement>("nav [data-m]"))) {
+    a.classList.toggle("at", a.dataset.m === m);
+  }
+
+  const h1Spans = document.querySelectorAll<HTMLElement>("h1 span");
+  const heroSub = $("#hero-sub");
+  const gl = $("#gl");
+  const gcImg = $<HTMLImageElement>("#gc img");
+  const gcTxt = $("#gc b");
+  const goBtn = $("#go");
+
+  if (m === "send") {
+    h1Spans[0].textContent = "Send SOL without";
+    h1Spans[1].textContent = "linking your wallet";
+    heroSub.textContent =
+      "Routes through Zcash's $4B+ shielded pool inside attested Intel TDX enclaves. Immutable 0.50% on-chain fee — half buys and permanently burns $Neat.";
+    gl.textContent = "Receiver gets";
+    gcImg.src = "/i/sol.png";
+    gcTxt.textContent = "SOL";
+    goBtn.textContent = "Send privately";
+  } else if (m === "zec") {
+    h1Spans[0].textContent = "Bridge SOL straight";
+    h1Spans[1].textContent = "into shielded Zcash";
+    heroSub.textContent =
+      "Direct SOL into your shielded Zcash Ironwood address (u1...) in ~3 minutes. Immutable 0.50% fee — half buys and permanently burns $Neat.";
+    gl.textContent = "You get (Shielded)";
+    gcImg.src = "/i/zec.svg";
+    gcTxt.textContent = "ZEC";
+    goBtn.textContent = "Bridge to shielded ZEC";
+  } else {
+    h1Spans[0].textContent = "Swap SOL into";
+    h1Spans[1].textContent = "native Monero";
+    heroSub.textContent =
+      "Non-custodial BasicSwap P2P atomic swaps inside attested Intel TDX enclaves — no CEX custody, zero logs, ~35–45 minutes.";
+    gl.textContent = "You get (Estimated)";
+    gcImg.src = "/i/xmr.png";
+    gcTxt.textContent = "XMR";
+    goBtn.textContent = "Swap to Monero";
+  }
+
+  destAddresses = [""];
+  randomWeights = [0.65 + csprngFloat01() * 0.7];
+  setErr();
+  renderDestList();
+  scheduleQuote();
+}
+
+function scheduleQuote() {
+  if (quoteTimer !== null) clearTimeout(quoteTimer);
+  const amt = getAmountSol();
+  const usdVal = amt * solUsdPrice;
+  $("#usd").textContent = fmtUsd(usdVal);
+  $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
+
+  // Update per-wallet share labels live without recreating inputs
+  if (mode === "send" && destAddresses.length > 1) {
+    const shares = computeWalletSolShares(amt, destAddresses.length, splitMode, randomWeights);
+    const badges = document.querySelectorAll<HTMLElement>(".dest-share");
+    badges.forEach((b, i) => {
+      if (shares[i] !== undefined) b.textContent = `${shares[i].toFixed(2)} SOL`;
+    });
+  }
+
+  const nWallets = mode === "send" ? destAddresses.length : 1;
+  const minSol = mode === "xmr" ? MIN_SOL_XMR : Number((MIN_SOL_PER_ZEC_WALLET * nWallets).toFixed(2));
+  const tooLow = amt < minSol;
+  $("#go").setAttribute("aria-disabled", String(tooLow));
+  if (tooLow) {
+    $("#get").textContent = "0.0000";
+    $("#net").textContent =
+      nWallets > 1
+        ? `Minimum for ${nWallets} wallets is ${minSol} SOL (${MIN_SOL_PER_ZEC_WALLET} SOL each)`
+        : `Minimum send is ${minSol} SOL`;
+    $("#fee").textContent = mode === "xmr" ? "0.30% + P2P spread" : "0.50% immutable fee";
+    return;
+  }
+
+  $("#net").textContent = "Quoting live liquidity...";
+  quoteTimer = window.setTimeout(() => void runLiveQuote(amt, nWallets), 220);
+}
+
+async function runLiveQuote(amtSol: number, nWallets: number) {
+  const mySeq = ++quoteSeq;
+  if (mode === "xmr") {
+    const grossUsd = amtSol * solUsdPrice;
+    const estFeeUsd = grossUsd * 0.015;
+    const netUsd = Math.max(0, grossUsd - estFeeUsd);
+    const estXmr = netUsd / xmrUsdPrice;
+    if (mySeq !== quoteSeq) return;
+    $("#get").textContent = estXmr.toFixed(4);
+    $("#net").textContent = `~${fmtUsd(netUsd)} after P2P spread`;
+    $("#fee").textContent = `0.30% fee + P2P (~${fmtUsd(estFeeUsd)})`;
+    $("#rate").textContent = `1 SOL ≈ ${(solUsdPrice / xmrUsdPrice).toFixed(4)} XMR`;
+    return;
+  }
+
+  try {
+    const perWalletSol = amtSol / Math.max(1, nWallets);
+    const q = await fetchLiveZecHybridQuote({
+      mode: mode === "zec" ? "sol_to_zec" : "sol_zec_sol",
+      amountSol: perWalletSol,
+    });
+    if (mySeq !== quoteSeq) return;
+    const totalOut = q.estimatedOutput * nWallets;
+    $("#get").textContent = totalOut.toFixed(4);
+    const feePct = (q.estimatedCostBps / 100).toFixed(2);
+    if (mode === "zec") {
+      if (q.estimatedOutput > 0) zecUsdPrice = (perWalletSol * solUsdPrice * 0.995) / q.estimatedOutput;
+      $("#net").textContent = `~${fmtUsd(totalOut * zecUsdPrice)} shielded ZEC`;
+      $("#fee").textContent = `${feePct}% all-in (incl. 0.50% SBF fee)`;
+      $("#rate").textContent = `1 ZEC ≈ ${fmtUsd(zecUsdPrice)}`;
+    } else {
+      $("#net").textContent =
+        nWallets > 1
+          ? `~${fmtUsd(totalOut * solUsdPrice)} across ${nWallets} wallets · auto-legs`
+          : `~${fmtUsd(totalOut * solUsdPrice)} net · auto-randomized legs`;
+      $("#fee").textContent = `${feePct}% all-in (incl. 0.50% SBF fee)`;
+      $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
+      visuals.updateTotalSol(totalOut);
+    }
+  } catch {
+    if (mySeq !== quoteSeq) return;
+    const fallbackOut = mode === "zec" ? (amtSol * solUsdPrice * 0.993) / zecUsdPrice : amtSol * 0.991;
+    $("#get").textContent = fallbackOut.toFixed(4);
+    $("#net").textContent = "Estimated (live quote retrying)";
+    $("#fee").textContent = "0.50% SBF fee + bridge";
+  }
+}
+
+async function fetchSolBalance(addr: string): Promise<number> {
+  const r = await fetch(SOL_RPC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [addr] }),
+  });
+  const j = (await r.json()) as { result?: { value?: number } };
+  return j.result?.value ?? 0;
+}
+
+async function fetchSapphireJobStatus(queueAddr: string, jobIdHex: string): Promise<{ status: number; walEpoch: number }> {
+  const cleanId = jobIdHex.replace(/^0x/i, "").padStart(64, "0");
+  const r = await fetch(DEFAULT_SAPPHIRE_RPC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "eth_call",
+      params: [{ to: queueAddr, data: `0x2081f4c8${cleanId}` }, "latest"],
+    }),
+  });
+  const j = (await r.json()) as { result?: string };
+  const hex = (j.result || "").replace(/^0x/i, "");
+  if (hex.length < 64 * 6) return { status: 0, walEpoch: 0 };
+  return {
+    status: Number(BigInt(`0x${hex.slice(0, 64)}`)),
+    walEpoch: Number(BigInt(`0x${hex.slice(64 * 5, 64 * 6)}`)),
+  };
+}
+
+interface DepositTarget {
+  amountSol: number;
+  depositAddr: string;
+  destAddr: string;
+  jobId: string;
+  delayMins: number;
+  recovery: ZecRecoveryKeyExport | XmrRecoveryKeyExport;
+}
+
+function openDepositDialog(params: {
+  targets: DepositTarget[];
+  totalSol: number;
+  queueAddr: string;
+  railLabel: string;
+}) {
+  const isMulti = params.targets.length > 1;
+  const first = params.targets[0];
+
+  const statusText = el("b", "", isMulti ? `Waiting for ${params.targets.length} deposits...` : "Waiting for your SOL deposit...");
+  const statusDetail = el(
+    "span",
+    "",
+    isMulti
+      ? `Pay all ${params.targets.length} attested addresses in 1 click below, or fund each address manually.`
+      : `Send exact ${first.amountSol} SOL to the attested one-time address above.`,
+  );
+  const statusBox = el("div", "status-box down", statusText, statusDetail);
+
+  const actions = el("div", "dlg-actions");
+  if (connectedWallet) {
+    const txChunks = Math.ceil(params.targets.length / MAX_TRANSFERS_PER_SOL_TX);
+    const payLabel = isMulti
+      ? txChunks > 1
+        ? `Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL in ${txChunks} txs)`
+        : `Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL) in 1 tx`
+      : `Pay ${first.amountSol} SOL with ${connectedWallet.name}`;
+    const payBtn = mkBtn(
+      "btn up go wide",
+      async () => {
+        payBtn.disabled = true;
+        try {
+          const allTransfers = params.targets.map((t) => ({
+            toBase58: t.depositAddr,
+            lamports: BigInt(Math.round(t.amountSol * 1e9)),
+          }));
+          const sigs: string[] = [];
+          for (let start = 0; start < allTransfers.length; start += MAX_TRANSFERS_PER_SOL_TX) {
+            const chunk = allTransfers.slice(start, start + MAX_TRANSFERS_PER_SOL_TX);
+            const idx = Math.floor(start / MAX_TRANSFERS_PER_SOL_TX) + 1;
+            payBtn.textContent =
+              txChunks > 1
+                ? `Approve tx ${idx}/${txChunks} in ${connectedWallet!.name}...`
+                : `Approve in ${connectedWallet!.name}...`;
+            const blockhash = await latestBlockhash(SOL_RPC_URL);
+            const unsigned = buildUnsignedMultiSolTransferTx(connectedWallet!.address, chunk, blockhash);
+            const sigBytes = await signAndSend(
+              connectedWallet!.wallet,
+              connectedWallet!.account,
+              unsigned,
+              "solana:mainnet",
+              SOL_RPC_URL,
+            );
+            sigs.push(signatureBytesToBase58(sigBytes));
+          }
+          payBtn.textContent = sigs.length > 1 ? `Sent all ${sigs.length} txs` : `Sent (${sigs[0].slice(0, 8)}...)`;
+          statusText.textContent = "Deposit transaction(s) broadcast — awaiting confirmation...";
+          statusDetail.textContent = `Latest Solana tx: ${sigs[sigs.length - 1]}`;
+        } catch (err) {
+          payBtn.disabled = false;
+          payBtn.textContent = payLabel;
+          statusDetail.textContent = (err as Error).message || "Wallet signature canceled.";
+        }
+      },
+      payLabel,
+    );
+    actions.append(payBtn);
+  }
+
+  const backupBtn = mkBtn(
+    "btn up wide",
+    () => {
+      const payload = isMulti
+        ? { version: 1, bundleCount: params.targets.length, createdAtIso: new Date().toISOString(), jobs: params.targets.map((t) => t.recovery) }
+        : first.recovery;
+      downloadJson(`neat-pq-recovery-${first.jobId.slice(2, 10)}.json`, payload);
+      backupBtn.textContent = "Recovery backup downloaded";
+    },
+    isMulti
+      ? `Download Bundled PQ Recovery Backup (${params.targets.length} jobs)`
+      : "Download Post-Quantum Recovery Backup (.json)",
+  );
+  actions.append(backupBtn);
+
+  const line = (k: string, v: string) => el("div", "", el("span", "", k), el("b", "", v));
+
+  if (!isMulti) {
+    const qrImg = el("img");
+    qrImg.alt = "Solana deposit QR";
+    qrImg.src = makeQrDataUrl(`solana:${first.depositAddr}?amount=${first.amountSol}`);
+    const copyAddrBtn = mkBtn("up", async () => {
+      await navigator.clipboard.writeText(first.depositAddr).catch(() => {});
+      copyAddrBtn.textContent = "Copied";
+      setTimeout(() => (copyAddrBtn.textContent = "Copy"), 1400);
+    }, "Copy");
+
+    showDialog(
+      "Fund your attested deposit address",
+      el("div", "qr-wrap", qrImg),
+      el("div", "to down", el("span", "ad", first.depositAddr), copyAddrBtn),
+      el(
+        "div",
+        "sum down",
+        line("Send exactly", `${first.amountSol} SOL`),
+        line("Rail", params.railLabel),
+        line("Destination", shortAddr(first.destAddr)),
+        line("Job ID", shortAddr(first.jobId)),
+      ),
+      statusBox,
+      actions,
+      el(
+        "div",
+        "dlg-note",
+        "Ed25519 enclave attestation verified. Save your recovery backup before closing — once your deposit confirms, you can close this tab safely.",
+      ),
+    );
+  } else {
+    const listWrap = el("div", "multi-deps");
+    params.targets.forEach((t, i) => {
+      const cBtn = mkBtn("up", async () => {
+        await navigator.clipboard.writeText(t.depositAddr).catch(() => {});
+        cBtn.textContent = "Copied";
+        setTimeout(() => (cBtn.textContent = "Copy"), 1400);
+      }, "Copy");
+      const pace = i === 0 ? "Window 1 (30–90m)" : `+${t.delayMins}m staggered`;
+      listWrap.append(
+        el(
+          "div",
+          "multi-dep-item down",
+          el("div", "multi-dep-head", el("span", "", `Wallet #${i + 1} (${shortAddr(t.destAddr)}) · ${pace}`), el("b", "", `${t.amountSol} SOL`)),
+          el("div", "to down", el("span", "ad", t.depositAddr), cBtn),
+        ),
+      );
+    });
+    showDialog(
+      `Fund ${params.targets.length} attested deposit addresses`,
+      listWrap,
+      el(
+        "div",
+        "sum down",
+        line("Total send", `${params.totalSol.toFixed(4)} SOL`),
+        line(
+          "Wallets",
+          `${params.targets.length} (${paceMode === "longer" ? "30–40m random gap" : "spread across ~1–2h"})`,
+        ),
+        line("Rail", params.railLabel),
+      ),
+      statusBox,
+      actions,
+      el(
+        "div",
+        "dlg-note",
+        "All Ed25519 enclave attestations verified. Download your bundled recovery backup before closing — everything settles automatically on-chain.",
+      ),
+    );
+  }
+
+  // Live on-chain polling across 1..N jobs
+  activePollTimer = window.setInterval(async () => {
+    try {
+      let fundedCount = 0;
+      let walCount = 0;
+      let doneCount = 0;
+      for (const t of params.targets) {
+        const [inBal, sap] = await Promise.all([
+          fetchSolBalance(t.depositAddr),
+          fetchSapphireJobStatus(params.queueAddr, t.jobId),
+        ]);
+        if (inBal >= Math.round(t.amountSol * 1e9 * 0.95) || sap.walEpoch > 0 || sap.status === 2) fundedCount++;
+        if (sap.walEpoch > 0 || sap.status === 2) walCount++;
+        if (sap.status === 2) doneCount++;
+      }
+      if (doneCount === params.targets.length) {
+        statusText.textContent = "All transfers completed & finalized on Oasis Sapphire";
+        statusDetail.textContent = "Every staggered exit landed cleanly with zero link to your source wallet.";
+        if (activePollTimer !== null) clearInterval(activePollTimer);
+      } else if (walCount > 0) {
+        statusText.textContent = isMulti
+          ? `Shielded in Zcash Ironwood (${walCount}/${params.targets.length} WAL verified, ${doneCount} completed)`
+          : "Shielded in Zcash Ironwood · Recovery WAL verified";
+        statusDetail.textContent = "Dwelling inside the shared Zcash pool before staggered direct Native SOL exits.";
+      } else if (fundedCount > 0) {
+        statusText.textContent = isMulti
+          ? `Deposits confirmed (${fundedCount}/${params.targets.length}) — enclave checkpointing...`
+          : "SOL deposit confirmed — enclave claiming & checkpointing...";
+        statusDetail.textContent = "Writing post-quantum WAL backup to Oasis Sapphire before routing.";
+      }
+    } catch {}
+  }, 15_000);
+}
+
+// Form submission — REAL live cryptographic sealing, PoW, & Ed25519 attestation check!
+async function handleSubmit() {
+  const goBtn = $<HTMLButtonElement>("#go");
+  if (goBtn.getAttribute("aria-disabled") === "true") {
+    $("#amt").focus();
+    return;
+  }
+  const amtSol = getAmountSol();
+  const cleanDests = destAddresses.map((s) => s.trim());
+
+  if (mode === "send") {
+    for (let i = 0; i < cleanDests.length; i++) {
+      if (!isSolAddr(cleanDests[i])) {
+        setErr(
+          cleanDests[i]
+            ? `Wallet #${i + 1} is not a valid Solana address.`
+            : cleanDests.length > 1
+              ? `Enter a valid Solana address for Wallet #${i + 1}.`
+              : "Enter a destination Solana address.",
+        );
+        return;
+      }
+    }
+  } else if (mode === "zec") {
+    if (!validateShieldedIronwoodU1Format(cleanDests[0])) {
+      setErr(cleanDests[0] ? "Enter a lowercase shielded Zcash Ironwood u1... address." : "Enter your shielded Zcash u1... address.");
+      return;
+    }
+  } else {
+    if (!isXmrAddr(cleanDests[0])) {
+      setErr(cleanDests[0] ? "Invalid Monero address (must start with 4 or 8)." : "Enter your Monero wallet address.");
+      return;
+    }
+  }
+
+  setErr();
+  const origLabel = goBtn.textContent || "Send privately";
+  goBtn.disabled = true;
+
+  try {
+    if (mode === "xmr") {
+      goBtn.textContent = "Sealing PQ envelope & solving PoW...";
+      if (!xmrHealth) {
+        xmrHealth = await fetchAndVerifyXmrEnclaveHealth({
+          relayUrl: DEFAULT_XMR_ROFL_RELAY_URL,
+          sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
+          sapphireXmrJobQueue: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
+        });
+      }
+      const sub = await submitSealedXmrSwapJob({
+        health: xmrHealth,
+        mode: "sol_to_xmr",
+        preferredBridgeCoin: "LTC",
+        destXmrAddress: cleanDests[0],
+      });
+      openDepositDialog({
+        targets: [
+          {
+            amountSol: amtSol,
+            depositAddr: sub.jobSolIngressAddr,
+            destAddr: cleanDests[0],
+            jobId: sub.jobId,
+            delayMins: 0,
+            recovery: sub.recovery,
+          },
+        ],
+        totalSol: amtSol,
+        queueAddr: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
+        railLabel: "Monero BasicSwap P2P (TDX)",
+      });
+    } else {
+      if (!zecHealth) {
+        goBtn.textContent = "Verifying Oasis Sapphire enclave...";
+        zecHealth = await fetchAndVerifyZecEnclaveHealth({
+          relayUrl: DEFAULT_ZEC_ROFL_RELAY_URL,
+          sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
+          sapphireZecJobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
+        });
+      }
+
+      const n = mode === "send" ? cleanDests.length : 1;
+      const shares = computeWalletSolShares(amtSol, n, splitMode, randomWeights);
+      const targets: DepositTarget[] = [];
+      const [gapLo, gapHi] = MULTI_GAP_SECS;
+      let cumulativeDelaySecs = 0;
+
+      for (let i = 0; i < n; i++) {
+        goBtn.textContent = n > 1 ? `Sealing wallet ${i + 1}/${n} (PQ + PoW)...` : "Sealing PQ envelope & solving PoW...";
+        let delaySecs = 0;
+        if (mode === "send") {
+          if (n > 1) {
+            if (paceMode === "longer") {
+              // Staggered: CSPRNG 30-40 min gap between every consecutive wallet
+              if (i > 0) {
+                cumulativeDelaySecs += gapLo + Math.floor(csprngFloat01() * (gapHi - gapLo + 1));
+              }
+              delaySecs = cumulativeDelaySecs;
+            } else {
+              // No gap: spread randomly across an extra 0-30m on top of the 60m shared Zcash dwell
+              // so all N wallets finish inside ~1-2 hours without clustering in the exact same block/minute!
+              delaySecs = Math.floor(csprngFloat01() * 1800);
+            }
+          } else {
+            delaySecs = paceMode === "longer" ? 28_800 + Math.floor(csprngFloat01() * 54_000) : 0;
+          }
+        }
+
+        // Always omit maxExitLegs so the enclave auto-decides randomized non-round exit legs!
+        const sub = await submitSealedZecSwapJob({
+          health: zecHealth,
+          mode: mode === "zec" ? "sol_to_zec" : "sol_zec_sol",
+          destSolAddress: mode === "send" ? cleanDests[i] : undefined,
+          destZecU1Address: mode === "zec" ? cleanDests[0] : undefined,
+          minDwellDelaySecs: delaySecs,
+        });
+        targets.push({
+          amountSol: shares[i],
+          depositAddr: sub.jobSolIngressAddr,
+          destAddr: cleanDests[i],
+          jobId: sub.jobId,
+          delayMins: Math.round(delaySecs / 60),
+          recovery: sub.recovery,
+        });
+      }
+
+      openDepositDialog({
+        targets,
+        totalSol: amtSol,
+        queueAddr: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
+        railLabel: mode === "zec" ? "Zcash Ironwood Shielded (u1)" : "Zcash Ironwood v4.3 (0.50% SBF)",
+      });
+    }
+  } catch (err) {
+    setErr((err as Error).message || "Failed to seal and submit job. Please retry.");
+  } finally {
+    goBtn.disabled = false;
+    goBtn.textContent = origLabel;
+  }
+}
+
+// Event bindings
+$("#amt").oninput = (e) => {
+  const inp = e.target as HTMLInputElement;
+  inp.value = inp.value.replace(/[^\d.,]/g, "");
+  scheduleQuote();
+};
+
+for (const b of Array.from(document.querySelectorAll<HTMLElement>("[data-m]"))) {
+  b.onclick = (e) => {
+    e.preventDefault();
+    const m = b.dataset.m as Mode;
+    if (m === "send" || m === "zec" || m === "xmr") {
+      setMode(m);
+      if (b.closest("footer")) scrollTo({ top: 0, behavior: "smooth" });
+    }
+  };
+}
+
+$("#add-wallet").onclick = () => {
+  if (mode !== "send" || destAddresses.length >= MAX_MULTI_WALLETS) return;
+  destAddresses.push("");
+  randomWeights.push(0.65 + csprngFloat01() * 0.7);
+  renderDestList();
+  scheduleQuote();
+  const inputs = document.querySelectorAll<HTMLInputElement>("#dest-list input");
+  inputs[inputs.length - 1]?.focus();
+};
+
+$("#paste-list").onclick = async () => {
+  if (mode !== "send") return;
+  try {
+    const raw = await navigator.clipboard.readText();
+    const parsed = raw
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => isSolAddr(s));
+    if (parsed.length === 0) {
+      setErr("Clipboard had no valid Solana addresses. Copy one address per line and try Paste list again.");
+      return;
+    }
+    const existing = destAddresses.map((s) => s.trim()).filter(Boolean);
+    const merged = [...existing, ...parsed].slice(0, MAX_MULTI_WALLETS);
+    destAddresses = merged;
+    randomWeights = merged.map((_, i) => randomWeights[i] ?? 0.65 + csprngFloat01() * 0.7);
+    setErr();
+    renderDestList();
+    scheduleQuote();
+  } catch {
+    setErr("Could not read clipboard. Grant clipboard permission or paste addresses individually.");
+  }
+};
+
+$("#split-mode").onclick = (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("button[data-split]");
+  if (!b) return;
+  splitMode = (b.dataset.split as SplitMode) || "random";
+  if (splitMode === "random") {
+    randomWeights = destAddresses.map(() => 0.65 + csprngFloat01() * 0.7);
+  }
+  pressGroup($("#split-mode"), b);
+  renderDestList();
+  scheduleQuote();
+};
+
+$("#when").onclick = (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("button[data-pace]");
+  if (!b) return;
+  paceMode = b.dataset.pace === "longer" ? "longer" : "normal";
+  pressGroup($("#when"), b);
+  renderDestList();
+};
+
+$("#ca").onclick = async () => {
+  await navigator.clipboard.writeText(NEAT_TOKEN_MINT).catch(() => {});
+  const s = $("#ca span");
+  s.textContent = "Copied";
+  setTimeout(() => (s.textContent = "62j4hT...9mMX"), 1400);
+};
+
+$("#form").onsubmit = (e) => {
+  e.preventDefault();
+  void handleSubmit();
+};
+
+// Boot
+setMode("send");
+void refreshSpotPrices();
+void verifyEnclaves();

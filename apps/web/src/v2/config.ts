@@ -34,6 +34,12 @@ export const DEFAULT_SAPPHIRE_JOB_QUEUE = "0xD6325BE49C5229aaF4FC4d949E7c3022d4A
 export const DEFAULT_SAPPHIRE_XMR_JOB_QUEUE = "0xa92DE118F1740e5F3b1E908637b0488c247a0883";
 export const DEFAULT_XMR_ROFL_APP_ID = "rofl1qpug7t5fvvac635nmwdwr95x9jhmam5spgt5wnsy";
 export const DEFAULT_XMR_ROFL_RELAY_URL = "https://p8080.m372.opf-mainnet-rofl-55.rofl.app";
+/** Verified live Oasis Sapphire Mainnet Zcash Ironwood (`v4.3`) silent Post-Quantum queue & Intel TDX enclave. */
+export const DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE = "0x0643D4De15c50cd92FB2DdB0504e76E7EFc85Bbc";
+export const DEFAULT_ZEC_ROFL_APP_ID = "rofl1qrcu3e3dvemydjpl5zt9ttc4725tp7adzqe579qq";
+export const DEFAULT_ZEC_ROFL_RELAY_URL = "https://p8080.m374.opf-mainnet-rofl-55.rofl.app";
+/** Verified live immutable Solana SBF 0.50% fee router (`Authority: none`, 0.25% Treasury + 0.25% $Neat auto-burn). */
+export const NEAT_SBF_FEE_ROUTER_PROGRAM = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
 export const DEFAULT_LEG1_APP_FEE_BPS = 30;
 /** Public `$Neat` SPL token mint (Tokenkeg, 6 decimals, mint/freeze authority revoked). */
 export const NEAT_TOKEN_MINT = "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";

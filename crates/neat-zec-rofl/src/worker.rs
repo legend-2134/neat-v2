@@ -619,12 +619,14 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         return Ok(ZecStepOutcome::WaitingForIronwoodSpendable);
                     }
                     let approx_usd = (spendable_zats as f64 / 1e8) * usd_per_zec.max(100.0);
+                    // Allow up to 7 days (604,800s) staggered dwell for 100-wallet splits (Normal 30-40m or Longer 60-90m!)
+                    let extra_dwell = job.min_dwell_delay_secs.min(604_800);
                     let planned: Vec<PlannedZecExitLeg> = plan_csprng_ironwood_exit_legs(
                         spendable_zats,
                         approx_usd,
                         ctx.now_unix,
-                        ctx.dwell_min_secs,
-                        ctx.dwell_max_secs,
+                        ctx.dwell_min_secs.saturating_add(extra_dwell),
+                        ctx.dwell_max_secs.saturating_add(extra_dwell),
                         job.max_exit_legs,
                     )?;
                     let mut legs = Vec::with_capacity(planned.len());

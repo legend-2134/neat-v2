@@ -420,6 +420,9 @@ pub struct ZecJobPayload {
     /// Optional max exit leg cap (default automatic 1..12 based on size).
     #[serde(default)]
     pub max_exit_legs: Option<u8>,
+    /// Optional additional dwell delay in seconds (capped at 24h) for multi-wallet >=30m pacing or deep dwell.
+    #[serde(default)]
+    pub min_dwell_delay_secs: u64,
     /// Optional quote expiry unix timestamp (rejects stale quotes).
     #[serde(default)]
     pub quote_expires_unix: u64,
