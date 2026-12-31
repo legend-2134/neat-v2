@@ -1987,10 +1987,6 @@ impl LiveBasicSwapDriver {
         if status != "SUCCESS" {
             return Err("leg1_bridge_not_yet_settled");
         }
-        // Serialize unlocked bids per bridge coin AFTER checking NEAR refunds
-        if self.ledger.has_unlocked_bid_on_coin(&rec.bridge_coin, job_id) {
-            return Err("another_unlocked_bid_active_on_coin");
-        }
         let actual_out = st_v
             .pointer("/swapDetails/amountOut")
             .and_then(|s| s.as_str())
@@ -2096,6 +2092,39 @@ impl LiveBasicSwapDriver {
         } else {
             None
         }
+    }
+
+    /// SQLite backup check for Chain A Lock confirmation (`chain_height`, `block_height`, or `conf > 0`).
+    fn query_sqlite_lock_a_confirmed(&self, bid_id: &str) -> bool {
+        if !self.basicswap_db_path.exists()
+            || bid_id.len() != 56
+            || !bid_id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return false;
+        }
+        let py_bin = if Path::new("/opt/venv/bin/python").exists() {
+            "/opt/venv/bin/python"
+        } else {
+            "python3"
+        };
+        let sql = "import sqlite3,sys; c=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True); r=c.execute('SELECT MAX(COALESCE(t.chain_height,0), COALESCE(t.block_height,0), COALESCE(t.conf,0)) FROM transactions t JOIN xmr_swaps s ON s.bid_id = t.bid_id AND s.a_lock_tx_id = t.txid WHERE lower(hex(s.bid_id))=lower(?) LIMIT 1',(sys.argv[2],)).fetchone(); print(int(r[0]) if r and r[0] is not None else 0)";
+        let Ok(out) = Command::new(py_bin)
+            .arg("-c")
+            .arg(sql)
+            .arg(&self.basicswap_db_path)
+            .arg(bid_id)
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            > 0
     }
 
     /// Read REAL BasicSwap `0.19.7` `xmr_swaps` + `bids` + `offers` + `xmr_offers` cryptographic
@@ -2491,6 +2520,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 self.attempt_reverse_bridge_refund(job_id, &mut rec, inbound_bridge)?;
                 return Err("basicswap_reverse_refund_completed");
             }
+            // Serialize new unlocked BasicSwap bids per bridge coin AFTER 4h reverse-refund check
+            // so a stalled bid on one job can NEVER block another user's auto-refund (fixes v3.7.1!).
+            if self.ledger.has_unlocked_bid_on_coin(&rec.bridge_coin, job_id) {
+                return Err("another_unlocked_bid_active_on_coin");
+            }
             let fee_reserve = bridge_miner_fee_reserve_atomic(bridge_coin)?;
             if inbound_bridge <= fee_reserve.saturating_mul(2) {
                 return Err("inbound_bridge_below_miner_fee");
@@ -2852,28 +2886,12 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
     }
 
     fn is_lock_a_confirmed_on_chain(&mut self, bid_id: &str) -> bool {
-        let Ok(v) = self.fetch_bid_extra_json(bid_id) else {
-            return false;
-        };
-        if let Some(txns) = v.get("txns").and_then(|t| t.as_array()) {
-            for t in txns {
-                let kind = t.get("type").and_then(|s| s.as_str()).unwrap_or("");
-                if kind.eq_ignore_ascii_case("Chain A Lock") || kind.contains("Lock A") {
-                    if t.get("conf").and_then(|n| n.as_u64()).unwrap_or(0) >= 1
-                        || t.get("confirmations").and_then(|n| n.as_u64()).unwrap_or(0) >= 1
-                    {
-                        return true;
-                    }
-                }
+        if let Ok(v) = self.fetch_bid_extra_json(bid_id) {
+            if bid_json_indicates_lock_a_confirmed(&v) {
+                return true;
             }
         }
-        // Fallback: if BasicSwap already progressed past Chain-A lock confirmation into Chain-B lock / Completed
-        let st = v
-            .get("bid_state")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        st.contains("script coin locked") || st.contains("redeem") || st == "completed"
+        self.query_sqlite_lock_a_confirmed(bid_id)
     }
 
     fn extract_post_lock_b_wal_update(
@@ -3178,12 +3196,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 .map_err(|_| "mode_b_xmr_wallet_err")?
                 .into_json()
                 .map_err(|_| "mode_b_xmr_wallet_json_err")?;
-            let max_lock_s = w_val
-                .get("max_lock_amount")
-                .or_else(|| w_val.get("balance"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("0");
-            let max_lock_xmr = parse_decimal_to_atomic(max_lock_s, 12).unwrap_or(0);
+            let max_lock_xmr = parse_json_decimal_atomic(
+                w_val.get("max_lock_amount").or_else(|| w_val.get("balance")),
+                12,
+            )
+            .unwrap_or(0);
             if max_lock_xmr < st.exit_xmr_piconero {
                 return Ok(LiveModeBStepResult::Waiting);
             }
@@ -3330,11 +3347,7 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 .map_err(|_| "mode_b_ltc_wallet_err")?
                 .into_json()
                 .map_err(|_| "mode_b_ltc_wallet_json_err")?;
-            let ltc_bal = parse_decimal_to_atomic(
-                ltc_w.get("balance").and_then(|v| v.as_str()).unwrap_or("0"),
-                8,
-            )
-            .unwrap_or(0);
+            let ltc_bal = parse_json_decimal_atomic(ltc_w.get("balance"), 8).unwrap_or(0);
             let fee_res = bridge_miner_fee_reserve_atomic("LTC")?;
             let min_ltc_ready = st.exit_ltc_expected_atomic.saturating_sub(fee_res.saturating_mul(2));
             if ltc_bal < min_ltc_ready || ltc_bal <= fee_res.saturating_mul(2) {
@@ -3512,6 +3525,65 @@ impl SealedCursorStore {
     }
 }
 
+/// Parses a BasicSwap JSON decimal field whether encoded as string, float, or unsigned int.
+fn parse_json_decimal_atomic(val: Option<&Value>, decimals: u32) -> Result<u128, &'static str> {
+    let s = val
+        .and_then(|b| {
+            b.as_str()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    b.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| format!("{f:.*}", decimals as usize))
+                })
+                .or_else(|| b.as_u64().map(|u| u.to_string()))
+        })
+        .unwrap_or_else(|| "0".to_string());
+    parse_decimal_to_atomic(&s, decimals)
+}
+
+/// Checks whether BasicSwap's `POST /json/bids/{bid_id} {"show_extra": true}` payload proves
+/// `Chain A Lock` has `>= 1` on-chain confirmation.
+/// BasicSwap `ui/util.py` emits `"confirms"` (not `"conf"` / `"confirmations"`), and post-lock
+/// XMR states advance through `"Script coin spend tx valid"`, `"Scriptless coin locked"`,
+/// `"Script coin lock released"`, `"Delaying"`, `"Script pre-refund tx in chain"`, etc.
+pub(crate) fn bid_json_indicates_lock_a_confirmed(v: &Value) -> bool {
+    if let Some(txns) = v.get("txns").and_then(|t| t.as_array()) {
+        for t in txns {
+            let kind = t.get("type").and_then(|s| s.as_str()).unwrap_or("");
+            if kind.eq_ignore_ascii_case("Chain A Lock") || kind.contains("Lock A") {
+                let confs = t
+                    .get("confirms")
+                    .or_else(|| t.get("conf"))
+                    .or_else(|| t.get("confirmations"))
+                    .and_then(|n| {
+                        n.as_u64()
+                            .or_else(|| n.as_i64().filter(|&x| x >= 0).map(|x| x as u64))
+                            .or_else(|| n.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+                    .unwrap_or(0);
+                if confs >= 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    let st = v
+        .get("bid_state")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    st.contains("script coin locked")
+        || st.contains("script coin spend tx valid")
+        || st.contains("scriptless coin locked")
+        || st.contains("script coin lock released")
+        || st.contains("script pre-refund tx in chain")
+        || st.contains("scriptless tx recovered")
+        || st == "delaying"
+        || st.contains("redeem")
+        || st == "completed"
+}
+
 /// Pure-std UTC Unix timestamp -> `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_unix_iso8601(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -3531,4 +3603,66 @@ pub fn format_unix_iso8601(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(test)]
+mod v371_lock_confirm_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_basicswap_confirms_field_and_post_lock_states() {
+        // BasicSwap ui/util.py real JSON key: "confirms"
+        let confirmed_tx = json!({
+            "bid_state": "Initiated",
+            "txns": [
+                {"type": "Chain A Lock", "txid": "aa".repeat(32), "confirms": 1}
+            ]
+        });
+        assert!(bid_json_indicates_lock_a_confirmed(&confirmed_tx));
+
+        // Unconfirmed pre-lock bid must stay false
+        let unconfirmed_tx = json!({
+            "bid_state": "Accepted",
+            "txns": [
+                {"type": "Chain A Lock", "txid": "aa".repeat(32), "confirms": 0}
+            ]
+        });
+        assert!(!bid_json_indicates_lock_a_confirmed(&unconfirmed_tx));
+
+        // All post-lock XMR states release the per-coin lock even if txns omitted
+        for st in [
+            "Script coin locked",
+            "Script coin spend tx valid",
+            "Scriptless coin locked",
+            "Script coin lock released",
+            "Script pre-refund tx in chain",
+            "Delaying",
+            "Script tx redeemed",
+            "Completed",
+        ] {
+            assert!(
+                bid_json_indicates_lock_a_confirmed(&json!({"bid_state": st})),
+                "expected confirmed for state {st}"
+            );
+        }
+        assert!(!bid_json_indicates_lock_a_confirmed(
+            &json!({"bid_state": "Sent"})
+        ));
+    }
+
+    #[test]
+    fn parses_string_and_numeric_wallet_balances() {
+        assert_eq!(
+            parse_json_decimal_atomic(Some(&json!("0.26723439")), 8).unwrap(),
+            26_723_439
+        );
+        assert_eq!(
+            parse_json_decimal_atomic(Some(&json!(0.26723439)), 8).unwrap(),
+            26_723_439
+        );
+        assert_eq!(
+            parse_json_decimal_atomic(Some(&json!(2)), 8).unwrap(),
+            200_000_000
+        );
+    }
 }
