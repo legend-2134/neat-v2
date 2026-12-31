@@ -298,7 +298,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.8.0",
+            version: "v3.8.1",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,

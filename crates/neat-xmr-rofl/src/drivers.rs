@@ -1507,15 +1507,20 @@ impl SolanaExecutionDriver for LiveSolanaExecutionDriver {
         if quantum_shielded {
             return Err("quantum_shield_bridge_not_yet_wired");
         }
-        // Reuse an existing Leg 1 quote ONLY if it still has >= 5 min before its NEAR deadline (fixes M3!)
+        // Reuse an existing Leg 1 quote ONLY if a non-empty deposit address was already persisted
+        // (stub records created by `set_origin_solana_addr` have empty `leg1_deposit_addr`)
+        // AND it still has >= 5 min before its NEAR deadline (fixes M3 & v3.8.0 stub-record bug!)
         let mut reuse_bridge_addr: Option<String> = None;
         if let Some(existing) = self.ledger.get(&self.job_id) {
-            if existing.leg1_quote_expires_unix == 0
-                || self.sapphire_now_unix.saturating_add(300) < existing.leg1_quote_expires_unix
+            if !existing.leg1_deposit_addr.is_empty()
+                && (existing.leg1_quote_expires_unix == 0
+                    || self.sapphire_now_unix.saturating_add(300) < existing.leg1_quote_expires_unix)
             {
                 return Ok(existing.leg1_deposit_addr);
             }
-            reuse_bridge_addr = Some(existing.bridge_deposit_addr);
+            if !existing.bridge_deposit_addr.is_empty() {
+                reuse_bridge_addr = Some(existing.bridge_deposit_addr);
+            }
         }
 
         let dest_asset = near_asset_id_for_bridge(bridge_coin)?;
