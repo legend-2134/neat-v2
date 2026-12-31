@@ -268,6 +268,11 @@ export async function submitRailgunPrivateSend(params: {
   };
 
   params.onStage?.("Sealing Railgun job & solving PoW...");
+  if (!params.enclave.attested || params.enclave.source !== "sapphire") {
+    throw new Error(
+      "SECURITY ALERT: Railgun enclave X25519 key could not be verified on Oasis Sapphire — refusing to seal spending keys to an unverified relay.",
+    );
+  }
   const sealedBytes = sealRoflJobPayload(params.enclave.x25519PubkeyHex, jobIdHex, payload);
   const pow = await solveHashcashPowAsync(
     jobIdBytes,
@@ -290,14 +295,28 @@ export async function submitRailgunPrivateSend(params: {
     depositAddr: depositQuote.depositAddress,
     recovery: {
       rail: "railgun-arbitrum-v2.5.1",
+      createdAt: new Date(nowUnix * 1000).toISOString(),
       jobId: jobIdHex,
+      transferIndex,
+      chainId: chainCfg.chainId,
       sapphireQueue: cfg.sapphireJobQueueAddress,
+      shieldFactoryAddress: chainCfg.shieldFactoryAddress,
+      exitRouterAddress: chainCfg.exitRouterAddress,
       predictedForwarder,
+      shieldParams: {
+        npk: shieldParams.npk,
+        encryptedBundle: shieldParams.encryptedBundle,
+        shieldKey: shieldParams.shieldKey,
+        recoveryAddr: shieldParams.recoveryAddr,
+        refundAfter: shieldParams.refundAfter,
+        maxKeeperTipUsdc: shieldParams.maxKeeperTipUsdc.toString(),
+      },
       ephemeral_seed_hex: ephemeral.ephemeralSeedHex,
+      split_seed_hex: ephemeral.keys.splitSeedHex,
       origin_recovery_eoa_address: ephemeral.keys.unshieldToOriginEoa.address,
       origin_recovery_eoa_private_key: ephemeral.keys.unshieldToOriginEoa.privateKey,
-      exit_recovery_eoa_address: ephemeral.keys.exitRecoveryEoa.address,
-      exit_recovery_eoa_private_key: ephemeral.keys.exitRecoveryEoa.privateKey,
+      exit_recovery_eoa_address: leg0RecoveryWallet.address,
+      exit_recovery_eoa_private_key: leg0RecoveryWallet.privateKey,
       solana_refund_address: effectiveRefundSol,
       ephemeral_solana_refund_secret_base58: ephemeral.ephemeralRefundSolSecretBase58,
     },

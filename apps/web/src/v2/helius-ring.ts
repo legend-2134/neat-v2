@@ -48,6 +48,7 @@ export const HELIUS_ATOMIC_CU_PRICE_MICRO_LAMPORTS = 25_000;
 export const DEFAULT_SOLANA_RPC_URLS = [
   "https://solana-rpc.publicnode.com",
   "https://api.mainnet-beta.solana.com",
+  "https://solana.drpc.org",
 ] as const;
 
 export interface HeliusUserRecord {
@@ -303,7 +304,11 @@ export async function lookupHeliusUserRecord(
     if (!Array.isArray(info.data) || info.data[1] !== "base64" || typeof info.data[0] !== "string") {
       continue;
     }
-    found.push(decodeBase64(info.data[0]));
+    try {
+      found.push(decodeBase64(info.data[0]));
+    } catch {
+      continue;
+    }
   }
 
   if (notRegistered >= required && found.length === 0) {

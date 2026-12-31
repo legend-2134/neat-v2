@@ -326,7 +326,7 @@ export async function discoverRoflEnclaveMetadata(
                 ? j.pow_difficulty_bits
                 : V2_DEFAULT_POW_DIFFICULTY_BITS,
             source: "relay",
-            attested: Boolean(cfg.roflAppId),
+            attested: false,
           };
         }
       }

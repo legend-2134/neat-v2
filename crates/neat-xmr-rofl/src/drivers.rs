@@ -99,14 +99,15 @@ fn is_maker_globally_quarantined(maker_addr: &str) -> bool {
     })
 }
 
-/// Bounded CSPRNG-jittered Chain A mining-fee reserve (eliminates deterministic `99,751` LTC change fingerprint!).
+/// Bounded CSPRNG-jittered Chain A mining-fee reserve (covers BasicSwap Lock A + Refund tx fees
+/// cleanly without borrowing from concurrent jobs' UTXOs, while randomizing change fingerprints).
 fn bridge_miner_fee_reserve_atomic(bridge_coin: &str) -> Result<u128, &'static str> {
     let mut r = [0u8; 4];
     OsRng.fill_bytes(&mut r);
     let jitter = u32::from_le_bytes(r) as u128;
     match bridge_coin {
-        "LTC" => Ok(12_000 + (jitter % 23_001)),  // 0.00012 .. 0.00035 LTC CSPRNG jitter
-        "BTC" => Ok(18_000 + (jitter % 14_001)),  // 0.00018 .. 0.00032 BTC CSPRNG jitter
+        "LTC" => Ok(150_000 + (jitter % 80_001)),  // 0.0015 .. 0.0023 LTC CSPRNG jitter
+        "BTC" => Ok(25_000 + (jitter % 15_001)),   // 0.00025 .. 0.00040 BTC CSPRNG jitter
         _ => Err("unsupported_bridge_coin"),
     }
 }
@@ -346,6 +347,15 @@ pub struct PerJobBridgeRecord {
     /// User-bound minimum net XMR output in piconero (fixes P1-4).
     #[serde(default)]
     pub min_xmr_out_piconero: u128,
+    /// Persisted pre-withdraw 1Click reverse-refund deposit address (prevents crash double-withdraw!).
+    #[serde(default)]
+    pub reverse_refund_pending_dep: String,
+    /// Persisted BasicSwap withdraw txid for reverse refund.
+    #[serde(default)]
+    pub reverse_refund_txid: String,
+    /// True once reverse LTC/BTC -> SOL refund withdraw succeeded (short-circuits retries!).
+    #[serde(default)]
+    pub reverse_refund_completed: bool,
 }
 
 #[derive(Clone)]
@@ -493,13 +503,16 @@ impl SealedBridgeLedger {
                 && active_job_ids.is_none_or(|set| set.contains(id))
                 && rec.bridge_coin == bridge_coin
                 && !rec.lock_a_confirmed
+                && !rec.reverse_refund_completed
+                && !rec.needs_reverse_refund
             {
+                // Reserve ONLY confirmed credited balance (or explicit reserved_bridge_atomic),
+                // NEVER pre-split quoted `expected_bridge_min_atomic` (prevents phantom reservations
+                // from unfunded/failed/refunded jobs freezing all funded jobs on the coin!).
                 let amt = if rec.credited_bridge_atomic > 0 {
                     rec.credited_bridge_atomic
-                } else if rec.reserved_bridge_atomic > 0 {
-                    rec.reserved_bridge_atomic
                 } else {
-                    rec.expected_bridge_min_atomic
+                    rec.reserved_bridge_atomic
                 };
                 total = total.saturating_add(amt);
             }
@@ -603,22 +616,30 @@ impl LiveSapphireQueueDriver {
                 }
             }
         }
-        let res = json_rpc_post(&self.sapphire_rpc_urls, "oasis_callDataPublicKey", json!([]), 15)?;
-        let key_hex = res
-            .get("key")
-            .and_then(|v| v.as_str())
-            .ok_or("sapphire_calldata_pk_missing")?;
-        let raw = hex::decode(key_hex.strip_prefix("0x").unwrap_or(key_hex))
-            .map_err(|_| "sapphire_calldata_pk_bad_hex")?;
-        if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
-            return Err("sapphire_calldata_pk_bad_len");
+        // Query all configured Sapphire RPCs and reject key disagreement (mitigates single-RPC MITM).
+        let mut observed: Vec<[u8; 32]> = Vec::new();
+        for rpc in &self.sapphire_rpc_urls {
+            let single = [rpc.clone()];
+            if let Ok(res) = json_rpc_post(&single, "oasis_callDataPublicKey", json!([]), 12) {
+                if let Some(key_hex) = res.get("key").and_then(|v| v.as_str()) {
+                    if let Ok(raw) = hex::decode(key_hex.strip_prefix("0x").unwrap_or(key_hex)) {
+                        if raw.len() == 32 && !raw.iter().all(|&b| b == 0) {
+                            let mut pk = [0u8; 32];
+                            pk.copy_from_slice(&raw);
+                            observed.push(pk);
+                        }
+                    }
+                }
+            }
         }
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(&raw);
+        let first = *observed.first().ok_or("sapphire_calldata_pk_missing")?;
+        if observed.iter().any(|pk| *pk != first) {
+            return Err("sapphire_calldata_pk_quorum_mismatch");
+        }
         if let Ok(mut g) = self.calldata_pubkey_cache.lock() {
-            *g = Some((pk, Instant::now()));
+            *g = Some((first, Instant::now()));
         }
-        Ok(pk)
+        Ok(first)
     }
 
     /// True end-to-end encrypted Oasis Sapphire `eth_call` (X25519 + Deoxys-II-256-128 CBOR envelope).
@@ -768,15 +789,15 @@ impl SapphireQueueDriver for LiveSapphireQueueDriver {
         self.appd
             .submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
         let expected_new = expected_epoch.saturating_add(1);
-        // Poll up to 9s for Sapphire public RPC to index the newly committed round
-        for attempt in 0..6 {
+        // Poll up to 24s (~4 Sapphire blocks) so 1-block RPC lag never causes a 2h lease_epoch_wait deadlock!
+        for attempt in 0..12 {
             if let Ok(info) = self.get_job_status_info(job_id) {
                 if info.lease_epoch == expected_new && info.lease_holder != [0u8; 20] {
                     return Ok(info.lease_epoch);
                 }
             }
-            if attempt < 5 {
-                std::thread::sleep(Duration::from_millis(1500));
+            if attempt < 11 {
+                std::thread::sleep(Duration::from_millis(2000));
             }
         }
         Err("sapphire_lease_claim_unconfirmed")
@@ -971,20 +992,29 @@ pub fn fetch_spot_bridge_per_xmr_atomic(bridge_coin: &str) -> Result<u128, &'sta
         return Err("spot_price_oracle_unavailable");
     }
     samples.sort_unstable();
-    // If >= 2 sources agree within 5%, take median; if 2 sources diverge > 5%, fail closed!
-    if samples.len() >= 2 {
+    // 2-of-3 agreeing pair median so 1 stale venue cannot DoS swaps when 2 venues agree within 5%.
+    let median = if samples.len() >= 3 {
+        let a = samples[0];
+        let b = samples[1];
+        let c = samples[2];
+        if c <= a.saturating_mul(105) / 100 {
+            b
+        } else if b <= a.saturating_mul(105) / 100 {
+            a.saturating_add(b) / 2
+        } else if c <= b.saturating_mul(105) / 100 {
+            b.saturating_add(c) / 2
+        } else {
+            return Err("spot_price_oracle_divergence");
+        }
+    } else if samples.len() == 2 {
         let lo = samples[0];
-        let hi = samples[samples.len() - 1];
+        let hi = samples[1];
         if hi > lo.saturating_mul(105) / 100 {
             return Err("spot_price_oracle_divergence");
         }
-    }
-    // True median: for 2 venues, average (lo + hi) / 2 instead of picking the max (fixes P1-4!)
-    let median = if samples.len() % 2 == 0 {
-        let mid = samples.len() / 2;
-        samples[mid - 1].saturating_add(samples[mid]) / 2
+        lo.saturating_add(hi) / 2
     } else {
-        samples[samples.len() / 2]
+        samples[0]
     };
     if let Ok(mut g) = cache.lock() {
         g.insert(bridge_coin.to_string(), (median, Instant::now()));
@@ -1245,11 +1275,14 @@ impl SolanaExecutionDriver for LiveSolanaExecutionDriver {
         if bal == 0 {
             return Ok(None);
         }
-        // Inspect ALL 3 pages (up to 60 sigs) without early-breaking on page 1 so 20 zero-lamport
-        // decoy txs cannot hijack refund origin or bypass sanctions screening (fixes P0-5!).
+        // Inspect up to 10 pages (200 sigs) and stop early only once a single deposit >= 50% of bal
+        // is found, preventing 60x 1-lamport dust txs from hijacking refund origin!
         let mut best_origin: Option<(u64, String)> = None;
         let mut before_sig: Option<String> = None;
-        for _page in 0..3 {
+        for _page in 0..10 {
+            if best_origin.as_ref().is_some_and(|(amt, _)| *amt >= bal / 2 && *amt >= crate::sol_splitter::MIN_SPLIT_DEPOSIT_LAMPORTS) {
+                break;
+            }
             let mut opts = json!({ "limit": 20, "commitment": "confirmed" });
             if let Some(ref b) = before_sig {
                 opts["before"] = json!(b);
@@ -1623,13 +1656,62 @@ impl SolanaExecutionDriver for LiveSolanaExecutionDriver {
                 needs_reverse_refund: false,
                 split_broadcast_unix: self.sapphire_now_unix,
                 min_xmr_out_piconero: self.min_xmr_out_piconero,
+                reverse_refund_pending_dep: String::new(),
+                reverse_refund_txid: String::new(),
+                reverse_refund_completed: false,
             },
         )?;
         Ok(dep.to_string())
     }
 
+    fn set_origin_solana_addr(&mut self, origin_solana_addr: &str) {
+        if origin_solana_addr.is_empty() || decode_solana_pubkey(origin_solana_addr).is_err() {
+            return;
+        }
+        if let Some(mut rec) = self.ledger.get(&self.job_id) {
+            if rec.origin_solana_addr.is_empty() {
+                rec.origin_solana_addr = origin_solana_addr.to_string();
+                let _ = self.ledger.upsert(self.job_id, rec);
+            }
+        } else {
+            let _ = self.ledger.upsert(
+                self.job_id,
+                PerJobBridgeRecord {
+                    bridge_coin: String::new(),
+                    bridge_deposit_addr: String::new(),
+                    leg1_deposit_addr: String::new(),
+                    leg1_refund_addr: self.leg1_refund_sol_addr.clone(),
+                    expected_bridge_min_atomic: 0,
+                    selected_offer_id: String::new(),
+                    dest_xmr_address: self.dest_xmr_address.clone(),
+                    bid_id: None,
+                    bid_placed_unix: 0,
+                    reserved_bridge_atomic: 0,
+                    leg1_quote_expires_unix: 0,
+                    lock_a_confirmed: false,
+                    maker_addr_from: String::new(),
+                    failed_makers: Vec::new(),
+                    bid_attempts: 0,
+                    origin_solana_addr: origin_solana_addr.to_string(),
+                    split_tx_sig: String::new(),
+                    refund_tx_sig: String::new(),
+                    credited_bridge_atomic: 0,
+                    bid_pending_offer_id: String::new(),
+                    needs_reverse_refund: false,
+                    split_broadcast_unix: 0,
+                    min_xmr_out_piconero: self.min_xmr_out_piconero,
+                    reverse_refund_pending_dep: String::new(),
+                    reverse_refund_txid: String::new(),
+                    reverse_refund_completed: false,
+                },
+            );
+        }
+    }
+
     fn has_prior_split_ledger(&self) -> bool {
-        self.ledger.get(&self.job_id).is_some()
+        self.ledger
+            .get(&self.job_id)
+            .is_some_and(|r| !r.leg1_deposit_addr.is_empty())
     }
 
     fn persisted_origin_solana_addr(&self) -> Option<String> {
@@ -1666,6 +1748,38 @@ impl SolanaExecutionDriver for LiveSolanaExecutionDriver {
         if let Some(mut rec) = self.ledger.get(&self.job_id) {
             rec.refund_tx_sig = sig.to_string();
             let _ = self.ledger.upsert(self.job_id, rec);
+        } else {
+            let _ = self.ledger.upsert(
+                self.job_id,
+                PerJobBridgeRecord {
+                    bridge_coin: String::new(),
+                    bridge_deposit_addr: String::new(),
+                    leg1_deposit_addr: String::new(),
+                    leg1_refund_addr: self.leg1_refund_sol_addr.clone(),
+                    expected_bridge_min_atomic: 0,
+                    selected_offer_id: String::new(),
+                    dest_xmr_address: self.dest_xmr_address.clone(),
+                    bid_id: None,
+                    bid_placed_unix: 0,
+                    reserved_bridge_atomic: 0,
+                    leg1_quote_expires_unix: 0,
+                    lock_a_confirmed: true,
+                    maker_addr_from: String::new(),
+                    failed_makers: Vec::new(),
+                    bid_attempts: 0,
+                    origin_solana_addr: String::new(),
+                    split_tx_sig: String::new(),
+                    refund_tx_sig: sig.to_string(),
+                    credited_bridge_atomic: 0,
+                    bid_pending_offer_id: String::new(),
+                    needs_reverse_refund: false,
+                    split_broadcast_unix: 0,
+                    min_xmr_out_piconero: self.min_xmr_out_piconero,
+                    reverse_refund_pending_dep: String::new(),
+                    reverse_refund_txid: String::new(),
+                    reverse_refund_completed: false,
+                },
+            );
         }
     }
 
@@ -1919,25 +2033,86 @@ impl LiveBasicSwapDriver {
         if v > 0 { Some(v) } else { None }
     }
 
-    /// Executes an automatic reverse NEAR Intents (`LTC/BTC -> SOL`) refund from BasicSwap back to
-    /// `rec.origin_solana_addr` when all makers fail or spot moves beyond slippage (fixes P1-2!).
+    /// Fetch confirmed single-coin BasicSwap wallet balance cleanly, falling back to `/json/wallets`
+    /// whenever `/json/wallets/{ticker}` returns an error object or omits `"balance"`.
+    fn fetch_basicswap_coin_balance_atomic(&self, bridge_coin: &str) -> Result<u128, &'static str> {
+        let wallet_agent = http_agent(20);
+        let ticker = bridge_coin.to_ascii_lowercase();
+        if let Ok(resp) = wallet_agent
+            .get(&format!("{}/json/wallets/{ticker}", self.basicswap_url))
+            .call()
+        {
+            if let Ok(w_single) = resp.into_json::<Value>() {
+                if w_single.get("error").is_none() && w_single.get("balance").is_some() {
+                    return parse_json_decimal_atomic(w_single.get("balance"), 8);
+                }
+            }
+        }
+        let w_resp = wallet_agent
+            .get(&format!("{}/json/wallets", self.basicswap_url))
+            .call()
+            .map_err(|_| "basicswap_wallets_err")?;
+        let wallets: Value = w_resp.into_json().map_err(|_| "basicswap_wallets_json_err")?;
+        let coin_obj = wallets.get(bridge_coin).ok_or("basicswap_wallet_coin_missing")?;
+        if coin_obj.get("error").is_some() || coin_obj.get("balance").is_none() {
+            return Err("basicswap_wallet_coin_err");
+        }
+        parse_json_decimal_atomic(coin_obj.get("balance"), 8)
+    }
+
+    /// Executes an idempotent, crash-safe automatic reverse NEAR Intents (`LTC/BTC -> SOL`) refund
+    /// from BasicSwap back to `rec.origin_solana_addr` when all makers fail or 4h timeout hits.
     fn attempt_reverse_bridge_refund(
         &self,
         job_id: &[u8; 32],
         rec: &mut PerJobBridgeRecord,
         spendable_bridge_atomic: u128,
     ) -> Result<(), &'static str> {
+        if rec.reverse_refund_completed {
+            return Ok(());
+        }
+        let agent = http_agent(15);
+        // Reconcile in-flight reverse refund before risking double-withdrawal (fixes B-1!)
+        if !rec.reverse_refund_pending_dep.is_empty() && !rec.reverse_refund_txid.is_empty() {
+            let st_url = format!(
+                "{NEAR_INTENTS_1CLICK_BASE}/v0/status?depositAddress={}",
+                rec.reverse_refund_pending_dep
+            );
+            if let Ok(resp) = agent.get(&st_url).call() {
+                if let Ok(sv) = resp.into_json::<Value>() {
+                    let st = sv.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                    if st == "SUCCESS" {
+                        rec.reverse_refund_completed = true;
+                        rec.credited_bridge_atomic = 0;
+                        rec.needs_reverse_refund = true;
+                        rec.bid_id = None;
+                        rec.lock_a_confirmed = true;
+                        self.ledger.upsert(*job_id, rec.clone())?;
+                        return Ok(());
+                    }
+                    if st == "REFUNDED" || st == "FAILED" {
+                        // Reset only after 1Click refund confirms; let next tick re-quote
+                        rec.reverse_refund_pending_dep.clear();
+                        rec.reverse_refund_txid.clear();
+                        self.ledger.upsert(*job_id, rec.clone())?;
+                        return Err("reverse_refund_1click_reset");
+                    }
+                }
+            }
+            return Err("reverse_refund_awaiting_1click_settlement");
+        }
         if rec.origin_solana_addr.is_empty() || decode_solana_pubkey(&rec.origin_solana_addr).is_err() {
             return Err("reverse_refund_missing_origin_solana_addr");
         }
         let origin_asset = near_asset_id_for_bridge(&rec.bridge_coin)?;
         let fee_reserve = bridge_miner_fee_reserve_atomic(&rec.bridge_coin)?;
-        if spendable_bridge_atomic <= fee_reserve.saturating_mul(2) {
+        let wallet_bal = self.fetch_basicswap_coin_balance_atomic(&rec.bridge_coin)?;
+        let capped_spendable = spendable_bridge_atomic.min(wallet_bal);
+        if capped_spendable <= fee_reserve.saturating_mul(2) {
             return Err("reverse_refund_below_miner_fee");
         }
-        let send_atomic = spendable_bridge_atomic.saturating_sub(fee_reserve);
+        let send_atomic = capped_spendable.saturating_sub(fee_reserve);
         let deadline_iso = format_unix_iso8601(self.sapphire_now_unix.saturating_add(3_600));
-        let agent = http_agent(15);
         let live_resp = agent
             .post(&format!("{NEAR_INTENTS_1CLICK_BASE}/v0/quote"))
             .set("Content-Type", "application/json")
@@ -1964,6 +2139,11 @@ impl LiveBasicSwapDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("reverse_near_deposit_missing")?;
+        // Persist pre-withdraw intent BEFORE calling BasicSwap /withdraw (fixes B-1!)
+        rec.reverse_refund_pending_dep = near_dep.to_string();
+        rec.needs_reverse_refund = true;
+        self.ledger.upsert(*job_id, rec.clone())?;
+
         let ticker = rec.bridge_coin.to_ascii_lowercase();
         let amount_str = format_atomic_to_decimal(send_atomic, 8);
         let w_resp = agent
@@ -1977,14 +2157,21 @@ impl LiveBasicSwapDriver {
             .map_err(|_| "basicswap_reverse_withdraw_err")?;
         let w_val: Value = w_resp.into_json().map_err(|_| "basicswap_reverse_withdraw_json_err")?;
         if w_val.get("error").is_some() {
+            rec.reverse_refund_pending_dep.clear();
+            let _ = self.ledger.upsert(*job_id, rec.clone());
             return Err("basicswap_reverse_withdraw_api_err");
         }
+        rec.reverse_refund_txid = w_val
+            .get("txid")
+            .and_then(|s| s.as_str())
+            .unwrap_or("submitted")
+            .to_string();
         rec.credited_bridge_atomic = 0;
-        rec.needs_reverse_refund = true;
         rec.bid_id = None;
         rec.lock_a_confirmed = true;
-        let _ = self.ledger.upsert(*job_id, rec.clone());
-        Ok(())
+        self.ledger.upsert(*job_id, rec.clone())?;
+        // Poll 1Click to settlement on subsequent ticks so failed reverse swaps never strand LTC
+        Err("reverse_refund_awaiting_1click_settlement")
     }
 
     /// Verify THIS job's NEAR Intents transfer succeeded & BasicSwap credited THIS job's unique
@@ -1995,8 +2182,6 @@ impl LiveBasicSwapDriver {
         rec: &mut PerJobBridgeRecord,
     ) -> Result<u128, &'static str> {
         let agent = http_agent(12);
-        // 1. Check NEAR Intents status FIRST (ABOVE `has_unlocked_bid_on_coin` so dead bids on another
-        //    job NEVER block Leg-1 SOL auto-refunds — fixes P0-3!).
         let st_url = format!(
             "{NEAR_INTENTS_1CLICK_BASE}/v0/status?depositAddress={}",
             rec.leg1_deposit_addr
@@ -2030,60 +2215,38 @@ impl LiveBasicSwapDriver {
             .filter(|&n| n > 0)
             .ok_or("near_intents_actual_out_missing")?;
 
-        // Use exact per-job `credited_bridge_atomic` on rebids (which reflects post-Lock-A refund fees)
-        // instead of stale historical NEAR `actual_out` (fixes P0-2 solo stranding & concurrent theft!).
         let required_bridge = if rec.bid_attempts > 0 && rec.credited_bridge_atomic > 0 {
             rec.credited_bridge_atomic
         } else {
             actual_out
         };
 
-        // 2. Verify BasicSwap wallet has >= required_bridge + total_reserved_for_other_jobs spendable!
-        // Query single-coin `/json/wallets/{ticker}` first (fast, avoids waiting on other coins' syncs)
-        // with fallback to `/json/wallets` (fixes v3.7.2 timeout / ghost-ledger deadlock!).
-        let wallet_agent = http_agent(20);
-        let ticker = rec.bridge_coin.to_ascii_lowercase();
-        let wallet_confirmed = if let Ok(w_single) = wallet_agent
-            .get(&format!("{}/json/wallets/{ticker}", self.basicswap_url))
-            .call()
-            .and_then(|r| r.into_json::<Value>().map_err(|_| ureq::Error::Status(500, ureq::Response::new(500, "json", "").unwrap())))
-        {
-            parse_json_decimal_atomic(w_single.get("balance"), 8)?
-        } else {
-            let w_resp = wallet_agent
-                .get(&format!("{}/json/wallets", self.basicswap_url))
-                .call()
-                .map_err(|_| "basicswap_wallets_err")?;
-            let wallets: Value = w_resp.into_json().map_err(|_| "basicswap_wallets_json_err")?;
-            let bal_val = wallets.get(&rec.bridge_coin).and_then(|c| c.get("balance"));
-            parse_json_decimal_atomic(bal_val, 8)?
-        };
+        // 2. Verify BasicSwap wallet has spendable balance cleanly (with bounded shared-wallet fee slack)
+        let wallet_confirmed = self.fetch_basicswap_coin_balance_atomic(&rec.bridge_coin)?;
         let reserved_others = self.ledger.total_reserved_for_other_jobs_scoped(
             &rec.bridge_coin,
             job_id,
             self.active_job_ids.as_ref(),
         );
-        if wallet_confirmed < required_bridge.saturating_add(reserved_others) {
+        let available_for_this_job = wallet_confirmed.saturating_sub(reserved_others);
+        let max_fee_variance = bridge_miner_fee_reserve_atomic(&rec.bridge_coin).unwrap_or(200_000);
+        if available_for_this_job.saturating_add(max_fee_variance) < required_bridge {
             return Err("leg1_bridge_tx_awaiting_basicswap_conf");
         }
-        // Fail-closed per-address confirmation on initial bid attempt, with Electrum lazy-cache &
-        // concurrent UTXO cross-spend resilience: once NEAR confirms `status == SUCCESS` +
-        // `destinationChainTxHashes` AND BasicSwap's own wallet confirms `wallet_confirmed >=
-        // required_bridge + reserved_others`, a stale SQLite `wallet_addresses.cached_balance`
-        // column can never deadlock a funded job.
+        let effective_bridge = required_bridge.min(available_for_this_job);
         if rec.bid_attempts == 0 && rec.credited_bridge_atomic == 0 {
             let addr_bal = self.query_sqlite_address_cached_balance(&rec.bridge_deposit_addr).unwrap_or(0);
             let has_dest_tx = st_v
                 .pointer("/swapDetails/destinationChainTxHashes/0/hash")
                 .and_then(|s| s.as_str())
                 .is_some_and(|s| !s.is_empty());
-            if addr_bal < required_bridge && !has_dest_tx {
+            if addr_bal < effective_bridge && !has_dest_tx {
                 return Err("leg1_bridge_addr_not_yet_credited");
             }
-            rec.credited_bridge_atomic = required_bridge;
+            rec.credited_bridge_atomic = effective_bridge;
             let _ = self.ledger.upsert(*job_id, rec.clone());
         }
-        Ok(required_bridge)
+        Ok(effective_bridge)
     }
 
     /// Queries BasicSwap `POST /json/bids/{bid_id}` with `{"show_extra": true}` so `XMR_SWAP`
@@ -2150,7 +2313,7 @@ impl LiveBasicSwapDriver {
         } else {
             "python3"
         };
-        let sql = "import sqlite3,sys; c=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True); r=c.execute('SELECT MAX(COALESCE(t.chain_height,0), COALESCE(t.block_height,0), COALESCE(t.conf,0)) FROM transactions t JOIN xmr_swaps s ON s.bid_id = t.bid_id AND s.a_lock_tx_id = t.txid WHERE lower(hex(s.bid_id))=lower(?) LIMIT 1',(sys.argv[2],)).fetchone(); print(int(r[0]) if r and r[0] is not None else 0)";
+        let sql = "import sqlite3,sys; c=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True); r=c.execute('SELECT COALESCE(t.block_height,0) FROM transactions t JOIN xmr_swaps s ON s.bid_id = t.bid_id AND s.a_lock_tx_id = t.txid WHERE lower(hex(s.bid_id))=lower(?) LIMIT 1',(sys.argv[2],)).fetchone(); print(int(r[0]) if r and r[0] is not None else 0)";
         let Ok(out) = Command::new(py_bin)
             .arg("-c")
             .arg(sql)
@@ -2524,15 +2687,80 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
         lease_epoch: u64,
         bridge_coin: &str,
     ) -> Result<(PreLockWalTranscript, String, u128), &'static str> {
+        self.prepare_pre_lock_a_with_context(job_id, lease_epoch, bridge_coin, "", 0)
+    }
+
+    fn prepare_pre_lock_a_with_context(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        bridge_coin: &str,
+        origin_solana_fallback: &str,
+        deposit_sapphire_unix_fallback: u64,
+    ) -> Result<(PreLockWalTranscript, String, u128), &'static str> {
         let mut rec = self
             .ledger
             .get(job_id)
             .ok_or("missing_per_job_bridge_ledger")?;
+        if rec.reverse_refund_completed {
+            return Err("basicswap_reverse_refund_completed");
+        }
+        // Hydrate missing origin_solana_addr / split_broadcast_unix from cursor so 30s Solana confirm
+        // timeouts or pre-v3.7 records can NEVER block the 4h reverse refund (fixes A-2!).
+        let mut hydrated = false;
+        if rec.origin_solana_addr.is_empty()
+            && !origin_solana_fallback.is_empty()
+            && decode_solana_pubkey(origin_solana_fallback).is_ok()
+        {
+            rec.origin_solana_addr = origin_solana_fallback.to_string();
+            hydrated = true;
+        }
+        if rec.split_broadcast_unix == 0 && deposit_sapphire_unix_fallback > 0 {
+            rec.split_broadcast_unix = deposit_sapphire_unix_fallback;
+            hydrated = true;
+        }
+        if hydrated {
+            let _ = self.ledger.upsert(*job_id, rec.clone());
+        }
 
-        // Step A (idempotent 1-active-bid-per-job with crash reconciliation & reverse-refund fallback):
+        // Continue any in-flight reverse refund BEFORE touching bids or reservation checks!
+        if !rec.reverse_refund_pending_dep.is_empty() && !rec.reverse_refund_txid.is_empty() {
+            let credited_now = rec.credited_bridge_atomic;
+            self.attempt_reverse_bridge_refund(job_id, &mut rec, credited_now)?;
+            return Err("basicswap_reverse_refund_completed");
+        }
+
+        // Step A (idempotent 1-active-bid-per-job with crash reconciliation, 30m pre-lock stall timeout & reverse-refund fallback):
         let bid_id = if let Some(existing_bid) = rec.bid_id.clone() {
             if self.check_bid_rebid_needed(job_id, &existing_bid) {
                 return Err("basicswap_bid_reset_for_rebid");
+            }
+            // Enforce 30-minute pre-lock negotiation deadline so a 0-capital malicious maker
+            // accepting a bid and ghosting can NEVER deadlock the coin forever (fixes A-3/B-4!).
+            if !rec.lock_a_confirmed
+                && rec.bid_placed_unix > 0
+                && self.sapphire_now_unix >= rec.bid_placed_unix.saturating_add(1_800)
+                && self.query_sqlite_xmr_swap_txid(&existing_bid, "a_lock_tx_id").is_none()
+            {
+                let agent = http_agent(10);
+                let _ = agent
+                    .post(&format!("{}/json/bids/{existing_bid}", self.basicswap_url))
+                    .set("Content-Type", "application/json")
+                    .send_json(json!({ "abandon": true }));
+                if !rec.maker_addr_from.is_empty() {
+                    record_global_maker_failure(&rec.maker_addr_from);
+                    if !rec.failed_makers.iter().any(|m| m == &rec.maker_addr_from) {
+                        rec.failed_makers.push(rec.maker_addr_from.clone());
+                    }
+                }
+                rec.bid_id = None;
+                rec.bid_pending_offer_id.clear();
+                rec.bid_attempts = rec.bid_attempts.saturating_add(1);
+                if rec.bid_attempts >= MAX_BASICSWAP_REBID_ATTEMPTS {
+                    rec.needs_reverse_refund = true;
+                }
+                let _ = self.ledger.upsert(*job_id, rec.clone());
+                return Err("basicswap_stalled_prelock_bid_abandoned");
             }
             existing_bid
         } else if !rec.bid_pending_offer_id.is_empty() {
@@ -2550,7 +2778,8 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 return Err("basicswap_pending_bid_reconciled_empty");
             }
         } else {
-            let inbound_bridge = self.verify_job_bridge_inbound(job_id, &mut rec)?;
+            // Check 4h reverse-refund timeout BEFORE strict `reserved_others` check so another
+            // stalled job can NEVER block this job's reverse refund (fixes A-1!).
             let split_timed_out = rec.split_broadcast_unix > 0
                 && self.sapphire_now_unix
                     >= rec
@@ -2560,9 +2789,37 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 || rec.bid_attempts >= MAX_BASICSWAP_REBID_ATTEMPTS
                 || split_timed_out
             {
-                self.attempt_reverse_bridge_refund(job_id, &mut rec, inbound_bridge)?;
+                let own_bridge = if rec.credited_bridge_atomic > 0 {
+                    rec.credited_bridge_atomic
+                } else {
+                    // Fetch NEAR actual_out directly without being blocked by other jobs' reservations
+                    let agent = http_agent(12);
+                    let st_v: Value = agent
+                        .get(&format!(
+                            "{NEAR_INTENTS_1CLICK_BASE}/v0/status?depositAddress={}",
+                            rec.leg1_deposit_addr
+                        ))
+                        .call()
+                        .map_err(|_| "near_intents_status_err")?
+                        .into_json()
+                        .map_err(|_| "near_intents_status_json_err")?;
+                    let status = st_v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                    if status == "REFUNDED" || status == "FAILED" {
+                        return Err("near_intents_leg1_refunded");
+                    }
+                    if status != "SUCCESS" {
+                        return Err("leg1_bridge_not_yet_settled");
+                    }
+                    st_v.pointer("/swapDetails/amountOut")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or("near_intents_actual_out_missing")?
+                };
+                self.attempt_reverse_bridge_refund(job_id, &mut rec, own_bridge)?;
                 return Err("basicswap_reverse_refund_completed");
             }
+            let inbound_bridge = self.verify_job_bridge_inbound(job_id, &mut rec)?;
             // Serialize new unlocked BasicSwap bids per bridge coin AFTER 4h reverse-refund check
             // so a stalled bid on one job can NEVER block another user's auto-refund (fixes v3.7.1!).
             if self.ledger.has_unlocked_bid_on_coin_scoped(
@@ -3163,12 +3420,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 .map_err(|_| "mode_b_xmr_wallet_err")?
                 .into_json()
                 .map_err(|_| "mode_b_xmr_wallet_json_err")?;
-            let max_lock_s = w_val
-                .get("max_lock_amount")
-                .or_else(|| w_val.get("balance"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("0");
-            let spendable_xmr = parse_decimal_to_atomic(max_lock_s, 12).unwrap_or(0);
+            let spendable_xmr = parse_json_decimal_atomic(
+                w_val.get("max_lock_amount").or_else(|| w_val.get("balance")),
+                12,
+            )
+            .unwrap_or(0);
             let min_needed = st.redeemed_xmr_piconero.saturating_sub(1_000_000_000);
             if spendable_xmr < min_needed || spendable_xmr < 6_000_000_000 {
                 return Ok(LiveModeBStepResult::Waiting);
@@ -3213,8 +3469,8 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
             st.churn_txid = txid;
             st.churn_min_height = tip.saturating_add(10);
             st.exit_not_before_unix = now_unix.saturating_add(300 + (r2 % 601));
-            // Reserve 0.0005 XMR for churn tx fee subtracted by `subfee: true`
-            st.exit_xmr_piconero = churn_send.saturating_sub(500_000_000);
+            // Reserve 0.0015 XMR for churn tx fee + BasicSwap XMR lock tx fee so Phase 2 never stalls
+            st.exit_xmr_piconero = churn_send.saturating_sub(1_500_000_000);
             return Ok(LiveModeBStepResult::Progressed);
         }
 
@@ -3274,13 +3530,26 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
             let best = offers
                 .iter()
                 .filter_map(|o| {
-                    if o.get("auto_accept_type").and_then(|n| n.as_u64()) != Some(1) {
-                        return None;
-                    }
-                    if o.get("is_expired").and_then(|b| b.as_bool()).unwrap_or(true)
+                    if o.get("coin_from").and_then(|s| s.as_str()) != Some("Litecoin")
+                        || o.get("coin_to").and_then(|s| s.as_str()) != Some("Monero")
+                        || o.get("auto_accept_type").and_then(|n| n.as_u64()) != Some(1)
+                        || o.get("is_expired").and_then(|b| b.as_bool()).unwrap_or(true)
                         || o.get("is_revoked").and_then(|b| b.as_bool()).unwrap_or(true)
+                        || o.get("is_own_offer").and_then(|b| b.as_bool()).unwrap_or(true)
                     {
                         return None;
+                    }
+                    // Fail-closed BIP-68 timelock checks on reverse XMR->LTC offers (fixes B-3!)
+                    let raw_lt1 = o.get("lock_time_1").and_then(|n| n.as_u64())?;
+                    let lt1_secs = decode_bip68_lock_time_secs(raw_lt1, "LTC")?;
+                    if !(14_400..=24 * 3_600).contains(&lt1_secs) {
+                        return None;
+                    }
+                    if let Some(raw_lt2) = o.get("lock_time_2").and_then(|n| n.as_u64()) {
+                        let lt2_secs = decode_bip68_lock_time_secs(raw_lt2, "LTC")?;
+                        if lt2_secs > 12 * 3_600 {
+                            return None;
+                        }
                     }
                     let oid = o.get("offer_id").and_then(|s| s.as_str())?;
                     let maker = o.get("addr_from").and_then(|s| s.as_str()).unwrap_or("");
@@ -3387,14 +3656,14 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
             if state != "completed" {
                 return Ok(LiveModeBStepResult::Waiting);
             }
-            // Verify spendable LTC arrived in BasicSwap LTC wallet before quoting 1Click
-            let ltc_w: Value = agent
-                .get(&format!("{}/json/wallets/ltc", self.basicswap_url))
-                .call()
-                .map_err(|_| "mode_b_ltc_wallet_err")?
-                .into_json()
-                .map_err(|_| "mode_b_ltc_wallet_json_err")?;
-            let ltc_bal = parse_json_decimal_atomic(ltc_w.get("balance"), 8).unwrap_or(0);
+            // Subtract LTC reserved for other concurrent active entry jobs (fixes B-3 cross-job theft!)
+            let ltc_total = self.fetch_basicswap_coin_balance_atomic("LTC").unwrap_or(0);
+            let reserved_others = self.ledger.total_reserved_for_other_jobs_scoped(
+                "LTC",
+                job_id,
+                self.active_job_ids.as_ref(),
+            );
+            let ltc_bal = ltc_total.saturating_sub(reserved_others);
             let fee_res = bridge_miner_fee_reserve_atomic("LTC")?;
             let min_ltc_ready = st.exit_ltc_expected_atomic.saturating_sub(fee_res.saturating_mul(2));
             if ltc_bal < min_ltc_ready || ltc_bal <= fee_res.saturating_mul(2) {
@@ -3626,6 +3895,8 @@ pub(crate) fn bid_json_indicates_lock_a_confirmed(v: &Value) -> bool {
         || st.contains("script coin lock released")
         || st.contains("script pre-refund tx in chain")
         || st.contains("scriptless tx recovered")
+        || st.contains("refunding")
+        || st.contains("swiping")
         || st == "delaying"
         || st.contains("redeem")
         || st == "completed"
@@ -3747,6 +4018,9 @@ mod v371_lock_confirm_tests {
             needs_reverse_refund: false,
             split_broadcast_unix: 1,
             min_xmr_out_piconero: 0,
+            reverse_refund_pending_dep: String::new(),
+            reverse_refund_txid: String::new(),
+            reverse_refund_completed: false,
         };
         ledger.upsert(ghost_id, rec).unwrap();
         let mut active = HashSet::new();

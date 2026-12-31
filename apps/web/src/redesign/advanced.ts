@@ -149,7 +149,9 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     if (poolId === "railgun") {
       const h = host.getRailgunHealth();
       if (!h) return ["warn", "Verifying…"];
-      return h.x25519PubkeyHex ? ["ok", "Attested · Burned Admin"] : ["err", "Unverified"];
+      return h.x25519PubkeyHex && h.attested && h.source === "sapphire"
+        ? ["ok", "Attested · Burned Admin"]
+        : ["err", "Unverified"];
     }
     if (poolId === "monero") {
       const h = host.getXmrHealth();
@@ -168,7 +170,12 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
   function healthFor(poolId: string): { pqPubkeyCommitmentHex: string; onChainCommitmentVerified: boolean } | null {
     if (poolId === "railgun") {
       const h = host.getRailgunHealth();
-      return h ? { pqPubkeyCommitmentHex: h.x25519PubkeyHex, onChainCommitmentVerified: true } : null;
+      return h
+        ? {
+            pqPubkeyCommitmentHex: h.x25519PubkeyHex,
+            onChainCommitmentVerified: Boolean(h.attested && h.source === "sapphire"),
+          }
+        : null;
     }
     if (poolId === "monero") return host.getXmrHealth();
     if (poolId === "zcash-ironwood" || poolId === "helius-rings") return host.getZecHealth();
@@ -418,13 +425,28 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     out.replaceChildren();
     for (const entry of list) {
       const e = entry && typeof entry === "object" ? entry : {};
+      if (e.rail === "railgun-arbitrum-v2.5.1" && typeof e.jobId === "string" && JOB_ID_RE.test(e.jobId)) {
+        const hasShield = Boolean(e.shieldParams && typeof e.shieldParams === "object");
+        const hasExitKey = typeof e.exit_recovery_eoa_private_key === "string" && e.exit_recovery_eoa_private_key.length > 10;
+        const st = el(
+          "span",
+          `rv-st ${hasShield && hasExitKey ? "" : "rv-bad"}`,
+          hasShield && hasExitKey
+            ? `Railgun backup valid · forwarder ${typeof e.predictedForwarder === "string" ? shortHex(e.predictedForwarder, 6, 4) : "saved"}`
+            : "Railgun backup incomplete (missing shieldParams/key)",
+        );
+        out.append(el("div", "rv-job", el("b", "", `Railgun · ${shortHex(e.jobId, 8, 6)}`), st));
+        continue;
+      }
       const rail = e.rail === "zcash-ironwood-v4" ? "zec" : e.version === "neat-xmr-recovery-v3.3" ? "xmr" : null;
+      const expectedQueue = rail === "zec" ? DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE : DEFAULT_SAPPHIRE_XMR_JOB_QUEUE;
       const valid =
         rail !== null &&
         typeof e.jobId === "string" &&
         JOB_ID_RE.test(e.jobId) &&
         typeof e.sapphireJobQueue === "string" &&
-        ADDR_RE.test(e.sapphireJobQueue);
+        ADDR_RE.test(e.sapphireJobQueue) &&
+        e.sapphireJobQueue.toLowerCase() === expectedQueue.toLowerCase();
       if (!valid) {
         out.append(el("div", "rv-job", el("span", "rv-st rv-bad", "Unsupported or malformed entry")));
         continue;
@@ -615,7 +637,12 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     if (on && !wasActive) {
       scrollTo({ top: 0 });
     } else if (!on && wasActive) {
-      const id = decodeURIComponent(location.hash.slice(1));
+      let id = "";
+      try {
+        id = decodeURIComponent(location.hash.slice(1));
+      } catch {
+        id = "";
+      }
       const target = id && id !== "top" ? document.getElementById(id) : null;
       if (target) requestAnimationFrame(() => target.scrollIntoView());
       else scrollTo({ top: 0 });

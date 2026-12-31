@@ -33,6 +33,64 @@ use crate::worker::ZecJobCursor;
 const MAX_PENDING_QUEUE_CAPACITY: u64 = 500;
 const SEEN_JOB_ID_TTL_SECS: u64 = 3600;
 const SEEN_JOB_ID_MAX_ENTRIES: usize = 8192;
+const STATUS_CACHE_TTL_SECS: u64 = 10;
+const STATUS_CACHE_MAX_ENTRIES: usize = 4096;
+
+static CACHED_PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn update_cached_pending_count(count: u64) {
+    CACHED_PENDING_COUNT.store(count, Ordering::Relaxed);
+}
+
+/// Adaptive Hashcash PoW difficulty scaling up as pending queue fills (mitigates 500-job queue fill DoS).
+pub fn effective_pow_difficulty_bits(base_bits: u32) -> u32 {
+    let pending = CACHED_PENDING_COUNT.load(Ordering::Relaxed);
+    let bump = (pending / 100).min(6) as u32;
+    base_bits.saturating_add(bump).min(28)
+}
+
+struct IpTokenBucket {
+    buckets: HashMap<[u8; 32], (f64, Instant)>,
+    burst: f64,
+    refill_per_sec: f64,
+}
+
+impl IpTokenBucket {
+    fn new(burst: f64, refill_per_sec: f64) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            burst,
+            refill_per_sec,
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr) -> bool {
+        use sha2::{Digest, Sha256};
+        let key: [u8; 32] = Sha256::digest(ip.to_string().as_bytes()).into();
+        let now = Instant::now();
+        if self.buckets.len() > 8192 {
+            self.buckets.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 600);
+        }
+        let entry = self.buckets.entry(key).or_insert((self.burst, now));
+        let dt = now.duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + dt * self.refill_per_sec).min(self.burst);
+        entry.1 = now;
+        if entry.0 >= 1.0 {
+            entry.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedStatusEntry {
+    status: &'static str,
+    stage: &'static str,
+    wal_epoch: u64,
+    fetched_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct ZecRelayState {
@@ -144,11 +202,11 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.4.2-ironwood-helius",
+            version: "v4.5.0-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
-            pow_difficulty_bits: st.pow_difficulty_bits,
+            pow_difficulty_bits: effective_pow_difficulty_bits(st.pow_difficulty_bits),
             neat_x25519_pubkey: format!("0x{}", hex::encode(st.pq_keypair.public_key.x25519_public_key)),
             neat_mlkem768_pubkey: format!("0x{}", hex::encode(&st.pq_keypair.public_key.ml_kem768_public_key)),
             neat_attest_ed25519_pubkey: format!("0x{}", hex::encode(st.pq_keypair.attest_ed25519_pubkey)),
@@ -182,7 +240,7 @@ impl Drop for InflightGuard {
 
 async fn submit_job(
     State(st): State<ZecRelayState>,
-    ConnectInfo(_addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<SubmitZecJobReq>,
 ) -> Response {
@@ -198,10 +256,29 @@ async fn submit_job(
     if ct_bytes.len() > MAX_SEALED_PAYLOAD_BYTES {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "payload_too_large" })).into_response());
     }
+    let req_pow_bits = effective_pow_difficulty_bits(st.pow_difficulty_bits);
     let pow_hdr = headers.get("x-neat-pow").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if verify_pow_header(&id_raw, &ct_bytes, pow_hdr, st.pow_difficulty_bits).is_err() {
+    if verify_pow_header(&id_raw, &ct_bytes, pow_hdr, req_pow_bits).is_err() {
         return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "invalid_pow" })).into_response());
     }
+    // Post-PoW per-IP token bucket + bounded submit concurrency (mitigates queue-fill & pool starvation)
+    static SUBMIT_RL: std::sync::OnceLock<Mutex<IpTokenBucket>> = std::sync::OnceLock::new();
+    let allowed = SUBMIT_RL
+        .get_or_init(|| Mutex::new(IpTokenBucket::new(20.0, 0.5)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(addr.ip());
+    if !allowed {
+        return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "rate_limited" })).into_response());
+    }
+    static SUBMIT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let Ok(_submit_permit) = SUBMIT_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+        .try_acquire_owned()
+    else {
+        return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "submit_busy" })).into_response());
+    };
 
     let Ok(mut plain) = st.pq_keypair.open_hybrid_pq(&id_raw, &ct_bytes, PqEnvelopeContext::Job) else {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "pq_decrypt_failed" })).into_response());
@@ -328,10 +405,46 @@ async fn submit_job(
     )
 }
 
-async fn get_job_status(State(st): State<ZecRelayState>, AxumPath(job_id_str): AxumPath<String>) -> Response {
+async fn get_job_status(
+    State(st): State<ZecRelayState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    AxumPath(job_id_str): AxumPath<String>,
+) -> Response {
     let Ok(id_raw) = parse_bytes32_hex(&job_id_str) else {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "invalid_job_id" })).into_response());
     };
+
+    // Per-IP rate limiting + 10s bounded status cache + 16-permit concurrency semaphore
+    // (closes whitehat Finding #2: GET /v1/zec/jobs/:job_id Tokio blocking-pool & RPC amplification!).
+    static STATUS_RL: std::sync::OnceLock<Mutex<IpTokenBucket>> = std::sync::OnceLock::new();
+    let allowed = STATUS_RL
+        .get_or_init(|| Mutex::new(IpTokenBucket::new(30.0, 2.0)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(addr.ip());
+    if !allowed {
+        return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "status_rate_limited" })).into_response());
+    }
+
+    static STATUS_CACHE: std::sync::OnceLock<Mutex<HashMap<[u8; 32], CachedStatusEntry>>> =
+        std::sync::OnceLock::new();
+    let cache_lock = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache_lock.lock() {
+        if let Some(hit) = g.get(&id_raw) {
+            if hit.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS {
+                return with_cors(
+                    Json(ZecJobStatusResp {
+                        job_id: format!("0x{}", hex::encode(id_raw)),
+                        status: hit.status,
+                        stage: hit.stage,
+                        wal_epoch: hit.wal_epoch,
+                    })
+                    .into_response(),
+                );
+            }
+        }
+    }
+
     let local_stage = st
         .job_cursors
         .lock()
@@ -344,22 +457,52 @@ async fn get_job_status(State(st): State<ZecRelayState>, AxumPath(job_id_str): A
         .unwrap_or("awaiting_deposit");
 
     if let Some(sap) = st.sapphire.clone() {
-        if let Ok(Ok(info)) = tokio::task::spawn_blocking(move || sap.get_job_status_info(&id_raw)).await {
-            let (status, stage) = match info.status {
-                XMR_STATUS_PENDING => ("pending", local_stage),
-                XMR_STATUS_COMPLETED => ("completed", "completed"),
-                XMR_STATUS_ABORTED_TO_ORIGIN => ("aborted", "aborted"),
-                _ => ("unknown", "unknown"),
-            };
-            return with_cors(
-                Json(ZecJobStatusResp {
-                    job_id: format!("0x{}", hex::encode(id_raw)),
-                    status,
-                    stage,
-                    wal_epoch: info.latest_transcript_epoch,
-                })
-                .into_response(),
-            );
+        static STATUS_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let Ok(_permit) = STATUS_SEM
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
+            .clone()
+            .try_acquire_owned()
+        else {
+            return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "status_busy" })).into_response());
+        };
+        match tokio::task::spawn_blocking(move || sap.get_job_status_info(&id_raw)).await {
+            Ok(Ok(info)) => {
+                let (status, stage) = match info.status {
+                    XMR_STATUS_PENDING => ("pending", local_stage),
+                    XMR_STATUS_COMPLETED => ("completed", "completed"),
+                    XMR_STATUS_ABORTED_TO_ORIGIN => ("aborted", "aborted"),
+                    _ => ("unknown", "unknown"),
+                };
+                if let Ok(mut g) = cache_lock.lock() {
+                    if g.len() >= STATUS_CACHE_MAX_ENTRIES {
+                        g.retain(|_, v| v.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS);
+                        if g.len() >= STATUS_CACHE_MAX_ENTRIES {
+                            g.clear();
+                        }
+                    }
+                    g.insert(
+                        id_raw,
+                        CachedStatusEntry {
+                            status,
+                            stage,
+                            wal_epoch: info.latest_transcript_epoch,
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                }
+                return with_cors(
+                    Json(ZecJobStatusResp {
+                        job_id: format!("0x{}", hex::encode(id_raw)),
+                        status,
+                        stage,
+                        wal_epoch: info.latest_transcript_epoch,
+                    })
+                    .into_response(),
+                );
+            }
+            _ => {
+                return with_cors((StatusCode::SERVICE_UNAVAILABLE, Json(ErrResp { error: "sapphire_status_unavailable" })).into_response());
+            }
         }
     }
     with_cors(

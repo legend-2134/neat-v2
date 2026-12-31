@@ -147,26 +147,31 @@ fn cbor_parse(buf: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal, &'st
         0 | 1 => Ok(CborVal::Other),
         2 => {
             let n = usize::try_from(len).map_err(|_| "cbor_len")?;
-            if *pos + n > buf.len() {
+            let end = pos.checked_add(n).ok_or("cbor_bstr_oob")?;
+            if end > buf.len() {
                 return Err("cbor_bstr_oob");
             }
-            let v = buf[*pos..*pos + n].to_vec();
-            *pos += n;
+            let v = buf[*pos..end].to_vec();
+            *pos = end;
             Ok(CborVal::Bytes(v))
         }
         3 => {
             let n = usize::try_from(len).map_err(|_| "cbor_len")?;
-            if *pos + n > buf.len() {
+            let end = pos.checked_add(n).ok_or("cbor_tstr_oob")?;
+            if end > buf.len() {
                 return Err("cbor_tstr_oob");
             }
-            let s = std::str::from_utf8(&buf[*pos..*pos + n])
+            let s = std::str::from_utf8(&buf[*pos..end])
                 .map_err(|_| "cbor_utf8")?
                 .to_string();
-            *pos += n;
+            *pos = end;
             Ok(CborVal::Text(s))
         }
         4 => {
             let n = usize::try_from(len).map_err(|_| "cbor_len")?;
+            if n > 256 {
+                return Err("cbor_array_too_large");
+            }
             for _ in 0..n {
                 let _ = cbor_parse(buf, pos, depth + 1)?;
             }
@@ -174,6 +179,9 @@ fn cbor_parse(buf: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal, &'st
         }
         5 => {
             let n = usize::try_from(len).map_err(|_| "cbor_len")?;
+            if n > 256 {
+                return Err("cbor_map_too_large");
+            }
             let mut entries = Vec::with_capacity(n.min(16));
             for _ in 0..n {
                 let k = match cbor_parse(buf, pos, depth + 1)? {
@@ -250,14 +258,16 @@ impl SapphireEncryptedCall {
 
     /// Decrypt Sapphire's `eth_call` CBOR response (`{ "unknown": { "nonce", "data" } }` ->
     /// inner `{ "ok": bstr(evm_return_bytes) }`).
+    /// STRICTLY rejects unencrypted top-level `{ "ok": bstr }` replies so a hostile Sapphire RPC
+    /// can NEVER spoof `getJobPayload` or `getJobStatus` without possessing the ephemeral Deoxys-II key!
     pub fn open_response(&self, resp_cbor: &[u8]) -> Result<Vec<u8>, &'static str> {
         let mut pos = 0usize;
         let top = cbor_parse(resp_cbor, &mut pos, 0)?;
         let CborVal::Map(top_map) = top else {
             return Err("sapphire_resp_not_map");
         };
-        if let Some(CborVal::Bytes(ok_raw)) = map_get(&top_map, "ok") {
-            return Ok(ok_raw.clone());
+        if matches!(map_get(&top_map, "ok"), Some(CborVal::Bytes(_))) {
+            return Err("sapphire_resp_unencrypted_rejected");
         }
         if map_get(&top_map, "fail").is_some() {
             return Err("sapphire_call_reverted");
@@ -297,6 +307,29 @@ impl SapphireEncryptedCall {
             }
             _ => Err("sapphire_inner_unexpected"),
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unencrypted_plaintext_ok_response_and_cbor_overflow() {
+        let call = SapphireEncryptedCall::seal(&[7u8; 32], b"hello").unwrap();
+        // Craft plaintext CBOR `{ "ok": bstr(b"spoofed") }`
+        let mut spoof = Vec::new();
+        cbor_push_head(5, 1, &mut spoof);
+        cbor_push_tstr("ok", &mut spoof);
+        cbor_push_bstr(b"spoofed", &mut spoof);
+        assert_eq!(call.open_response(&spoof), Err("sapphire_resp_unencrypted_rejected"));
+
+        // Craft malicious CBOR bstr with length u64::MAX - 2 (must error, never panic!)
+        let mut overflow = vec![0x5b]; // major 2, ai 27 (8-byte len)
+        overflow.extend_from_slice(&(u64::MAX - 2).to_be_bytes());
+        overflow.extend_from_slice(&[0xaa; 8]);
+        let mut pos = 0usize;
+        assert!(matches!(cbor_parse(&overflow, &mut pos, 0), Err("cbor_bstr_oob")));
     }
 }
 

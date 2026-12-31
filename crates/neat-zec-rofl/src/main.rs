@@ -199,7 +199,13 @@ async fn main() -> ExitCode {
     };
     let exit_gas_sponsor_sol = "none_direct_native_sol".to_string();
 
-    let initial_cursors = cursor_store.load();
+    let initial_cursors = match cursor_store.load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("neat-zec-rofl: REFUSING boot on corrupted sealed cursor store ({e})");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut initial_finalizer = CoarseFinalizeBatcher::default();
     for (&jid, cur) in &initial_cursors {
         if let ZecJobCursor::PendingFinalize {
@@ -251,6 +257,8 @@ async fn main() -> ExitCode {
                     if let Ok(mut headers) = sap_arc.fetch_all_pending_headers() {
                         let active_ids: HashSet<[u8; 32]> = headers.iter().map(|h| h.job_id).collect();
                         payload_cache.retain(|id, _| active_ids.contains(id));
+                        expire_attempt_unix.retain(|id, _| active_ids.contains(id));
+                        neat_zec_rofl::http::update_cached_pending_count(headers.len() as u64);
 
                         // Prune confirmed terminal jobs
                         let stale_ids: Vec<[u8; 32]> = cursors_bg
@@ -302,17 +310,20 @@ async fn main() -> ExitCode {
                                 .unwrap_or(ZecJobCursor::AwaitingDeposit);
 
                             // Expire unfunded never-leased jobs strictly past 2h Solidity UNFUNDED_TTL_SECS
-                            // with 10-min per-job backoff so reverted calls can never burn ROSE (fixes P1-2!).
+                            // ONLY AFTER confirming ingress SOL balance is below refund floor (fixes P0-3!).
                             if matches!(cur, ZecJobCursor::AwaitingDeposit)
                                 && hdr.lease_epoch == 0
                                 && sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS)
                             {
-                                let last_try = expire_attempt_unix.get(&jid).copied().unwrap_or(0);
-                                if sapphire_now >= last_try.saturating_add(600) {
-                                    expire_attempt_unix.insert(jid, sapphire_now);
-                                    let _ = sap_arc.expire_unfunded_job(&jid);
+                                let bal = exec_bg.get_sol_balance_for_job(&jid).unwrap_or(u64::MAX);
+                                if bal < 1_000_000 {
+                                    let last_try = expire_attempt_unix.get(&jid).copied().unwrap_or(0);
+                                    if sapphire_now >= last_try.saturating_add(600) {
+                                        expire_attempt_unix.insert(jid, sapphire_now);
+                                        let _ = sap_arc.expire_unfunded_job(&jid);
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
 
                             // Proactive lease renewal strictly when we own the active epoch AND job is still active
@@ -501,7 +512,8 @@ async fn main() -> ExitCode {
                                 let j = (u64::from_le_bytes(r) as usize) % (i + 1);
                                 phase_c_jobs.swap(i, j);
                             }
-                            const MAX_CONCURRENT_EXITS: usize = 4;
+                            // Cap concurrent zingolib-cli Halo2 provers to 2 inside 4 GiB / 2-CPU TDX VM (fixes P1-5!).
+                            const MAX_CONCURRENT_EXITS: usize = 2;
                             for chunk in phase_c_jobs.chunks(MAX_CONCURRENT_EXITS) {
                                 let tick_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now_sys);
                                 hb_bg.store(tick_now, Ordering::Relaxed);
@@ -592,6 +604,17 @@ async fn main() -> ExitCode {
                                 match sap_arc.get_job_status_info(&jid) {
                                     Ok(info) if info.status == 1 && info.lease_epoch == le => {
                                         valid_items.push((jid, le, st));
+                                    }
+                                    Ok(info) if info.status == 1 && info.lease_epoch > 0 && info.lease_epoch != le => {
+                                        // Reconcile drifted lease_epoch so PendingFinalize never loops forever (fixes P2-3!)
+                                        finalizer.update_epoch(&jid, info.lease_epoch);
+                                        if let Ok(mut g) = cursors_bg.lock() {
+                                            if let Some(c) = g.remove(&jid) {
+                                                g.insert(jid, c.with_updated_lease_epoch(info.lease_epoch));
+                                                let _ = store_bg.save(&g);
+                                            }
+                                        }
+                                        valid_items.push((jid, info.lease_epoch, st));
                                     }
                                     Ok(info) if info.status != 1 => {
                                         stale_drop.push(jid);

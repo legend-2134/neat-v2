@@ -445,6 +445,9 @@ pub trait SolanaExecutionDriver {
 
     fn screen_origin(&mut self, origin_solana_addr: &str) -> Result<OriginScreenVerdict, &'static str>;
 
+    /// Persist verified origin_solana_addr before split broadcast (default no-op for unit mocks).
+    fn set_origin_solana_addr(&mut self, _origin_solana_addr: &str) {}
+
     fn request_leg1_deposit_address(
         &mut self,
         bridge_coin: &str,
@@ -496,6 +499,19 @@ pub trait BasicSwapExecutionDriver {
         lease_epoch: u64,
         bridge_coin: &str,
     ) -> Result<(PreLockWalTranscript, String, u128), &'static str>;
+
+    /// Context-aware `prepare_pre_lock_a` passing cursor fallback `origin_solana_addr` and
+    /// `deposit_sapphire_unix` so 30s Solana confirmation timeouts never strand 4h reverse refunds.
+    fn prepare_pre_lock_a_with_context(
+        &mut self,
+        job_id: &[u8; 32],
+        lease_epoch: u64,
+        bridge_coin: &str,
+        _origin_solana_fallback: &str,
+        _deposit_sapphire_unix_fallback: u64,
+    ) -> Result<(PreLockWalTranscript, String, u128), &'static str> {
+        self.prepare_pre_lock_a(job_id, lease_epoch, bridge_coin)
+    }
 
     /// Broadcasts `Lock Tx A` — returns the exact broadcast txid which MUST equal `wal.lock_a_txid_hex`!
     fn broadcast_lock_tx_a(&mut self, bid_id: &str) -> Result<String, &'static str>;
@@ -874,7 +890,11 @@ pub fn advance_xmr_job_step<
                 });
             }
             let current_bal = solana.observed_balance(&ingress_addr)?;
-            if current_bal == 0 && solana.has_prior_split_ledger() {
+            let min_refund =
+                SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
+            // Recover when bal < min_refund (not only == 0) so 1-lamport dust cannot brick recovery (fixes B-5!)
+            if current_bal < min_refund && solana.has_prior_split_ledger() {
+                solana.set_origin_solana_addr(&origin_solana_addr);
                 return Ok(JobStepOutcome::Progressed {
                     next_cursor: JobStepCursor::SplitBroadcast {
                         lease_epoch,
@@ -885,8 +905,9 @@ pub fn advance_xmr_job_step<
                     },
                 });
             }
-            // Re-inspect deposit origin on top-up so a dust decoy cannot bypass screening or hijack refunds (P0-5!)
-            if current_bal > deposit_lamports {
+            // Only re-inspect deposit origin on substantial top-up (>= MIN_SPLIT_DEPOSIT_LAMPORTS)
+            // so 60x 1-lamport dust txs can NEVER overwrite origin_solana_addr and steal refunds (fixes B-2!)
+            if current_bal >= deposit_lamports.saturating_add(MIN_SPLIT_DEPOSIT_LAMPORTS) {
                 if let Ok(Some(fresh_dep)) = solana.inspect_deposit(&ingress_addr) {
                     if !fresh_dep.origin_solana_addr.is_empty() {
                         origin_solana_addr = fresh_dep.origin_solana_addr;
@@ -898,8 +919,6 @@ pub fn advance_xmr_job_step<
             } else {
                 deposit_lamports.min(current_bal)
             };
-            let min_refund =
-                SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS);
             if active_lamports < min_refund {
                 return Ok(JobStepOutcome::WaitingForDeposit);
             }
@@ -960,6 +979,7 @@ pub fn advance_xmr_job_step<
             }
 
             // Pre-flight Leg 1 quote + live BasicSwap liquidity/slippage check BEFORE renewing/splitting!
+            solana.set_origin_solana_addr(&origin_solana_addr);
             let prelim = compute_sol_fee_split(active_lamports)?;
             let leg1_addr = solana.request_leg1_deposit_address(
                 &job.preferred_bridge_coin,
@@ -994,9 +1014,14 @@ pub fn advance_xmr_job_step<
             ..
         } => {
             // Check BasicSwap inbound arrival / bid negotiation BEFORE burning a Sapphire renewLease tx!
-            let (wal, expected_lock_script, expected_min_lock_amount) =
-                match basicswap.prepare_pre_lock_a(&job_id, lease_epoch, &job.preferred_bridge_coin)
-                {
+            let (wal, expected_lock_script, expected_min_lock_amount) = match basicswap
+                .prepare_pre_lock_a_with_context(
+                    &job_id,
+                    lease_epoch,
+                    &job.preferred_bridge_coin,
+                    &origin_solana_addr,
+                    deposit_sapphire_unix,
+                ) {
                     Ok(v) => v,
                     Err("basicswap_reverse_refund_completed") => {
                         // Reverse LTC/BTC -> SOL refund succeeded after maker/slippage exhaustion (fixes P1-2!)

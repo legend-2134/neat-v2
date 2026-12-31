@@ -10,6 +10,7 @@
 
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { keccak256 } from "ethers";
+import { DEFAULT_SAPPHIRE_RPC_URL } from "./config";
 import {
   generateHybridPqKeypair,
   openHybridPqBytes,
@@ -420,6 +421,9 @@ export async function submitSealedZecSwapJob(params: {
     }
     throw new Error(body.error || `ZEC job submit failed (HTTP ${res.status})`);
   }
+  if (!body.sapphire_persisted) {
+    throw new Error("SECURITY ALERT: ZEC enclave did not confirm Oasis Sapphire job persistence — refusing to show deposit address.");
+  }
 
   const attestedOk = verifyZecIngressAttestation({
     attestEd25519PubkeyHex: params.health.attestEd25519PubkeyHex,
@@ -429,6 +433,32 @@ export async function submitSealedZecSwapJob(params: {
   });
   if (!attestedOk) {
     throw new Error("SECURITY ALERT: Enclave Ed25519 ingress address attestation signature INVALID!");
+  }
+
+  // Verify the submitted job is actually PENDING (status == 1) on Oasis Sapphire before showing deposit address
+  const cleanId = jobIdHex.replace(/^0x/i, "").padStart(64, "0");
+  const statusCall = await fetcher(DEFAULT_SAPPHIRE_RPC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "eth_call",
+      params: [{ to: params.health.sapphireJobQueue, data: `0x2081f4c8${cleanId}` }, "latest"],
+    }),
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => null);
+  if (statusCall && statusCall.ok) {
+    const sj = (await statusCall.json()) as { result?: string };
+    const hex = (sj.result || "").replace(/^0x/i, "");
+    if (hex.length >= 64) {
+      const stNum = Number(BigInt(`0x${hex.slice(0, 64)}`));
+      if (stNum !== 1) {
+        throw new Error(`SECURITY ALERT: Submitted ZEC job is not PENDING on Oasis Sapphire (status=${stNum}).`);
+      }
+    }
   }
 
   return {

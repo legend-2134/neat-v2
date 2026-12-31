@@ -19,7 +19,7 @@ const origin = (u) => {
   if (x.protocol !== "https:" && x.hostname !== "localhost" && x.hostname !== "127.0.0.1") throw new Error(`${u}: https required`);
   return x.origin;
 };
-const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com").map(origin);
+const solana = list("CSP_SOLANA_RPC", "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com,https://solana.drpc.org").map(origin);
 const thor = list("CSP_THORNODE", "https://gateway.liquify.com,https://rest.cosmos.directory").map(origin);
 const monero = list("CSP_MONERO", "https://node.sethforprivacy.com,https://mainnet.xmr.kernal.eu:18089,https://stagenet.xmr.kernal.eu:38089").map(origin);
 const defaultZkRail = [

@@ -43,6 +43,22 @@ pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSe
             }
         ]
     });
+    #[derive(serde::Deserialize)]
+    struct GpaResp {
+        result: Option<Vec<GpaItem>>,
+        error: Option<serde_json::Value>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GpaItem {
+        account: GpaAccount,
+    }
+    #[derive(serde::Deserialize)]
+    struct GpaAccount {
+        data: (String, String),
+    }
+
+    const MAX_GPA_BODY_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB hard cap (kills unbounded into_json OOM!)
+
     // Prefer endpoints that allow getProgramAccounts (e.g. api.mainnet-beta.solana.com) by trying all URLs
     for url in rpc_urls.iter().rev() {
         let Ok(resp) = agent
@@ -52,21 +68,28 @@ pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSe
         else {
             continue;
         };
-        let Ok(v) = resp.into_json::<Value>() else {
-            continue;
-        };
-        if v.get("error").is_some() {
+        let mut limited = Vec::new();
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(resp.into_reader(), MAX_GPA_BODY_BYTES + 1),
+            &mut limited,
+        )
+        .is_err()
+            || (limited.len() as u64) > MAX_GPA_BODY_BYTES
+        {
             continue;
         }
-        let Some(arr) = v.get("result").and_then(|r| r.as_array()) else {
+        let Ok(parsed) = serde_json::from_slice::<GpaResp>(&limited) else {
+            continue;
+        };
+        if parsed.error.is_some() {
+            continue;
+        }
+        let Some(arr) = parsed.result else {
             continue;
         };
         let mut owners = HashSet::with_capacity(arr.len());
         for item in arr {
-            let Some(b64) = item.pointer("/account/data/0").and_then(|s| s.as_str()) else {
-                continue;
-            };
-            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&item.account.data.0) else {
                 continue;
             };
             if raw.len() == 32 {

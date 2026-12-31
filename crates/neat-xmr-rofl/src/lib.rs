@@ -969,6 +969,9 @@ mod tests {
             needs_reverse_refund: false,
             split_broadcast_unix: 1_800_000_000,
             min_xmr_out_piconero: 0,
+            reverse_refund_pending_dep: String::new(),
+            reverse_refund_txid: String::new(),
+            reverse_refund_completed: false,
         };
         ledger.upsert([0x44u8; 32], rec.clone()).unwrap();
         assert!(ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));

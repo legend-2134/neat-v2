@@ -4,7 +4,7 @@
 
 services:
   neat-xmr-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:fa67b65550c8fca36031ec505f2efba90aca2373babce501f811f447a3a2d912"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:7ee071b092df4fde1f23c20a7dd09676dc1ef5c76fcd74f2c1eb74299fbeee3f"
     platform: linux/amd64
     user: "0:0"
     restart: always
@@ -28,7 +28,7 @@ services:
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
       - SAPPHIRE_XMR_JOB_QUEUE=0xa92DE118F1740e5F3b1E908637b0488c247a0883
       - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
-      - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://node.monerodevs.org:18089,https://mainnet.xmr.kernal.eu:18089
+      - MONERO_RPC_URLS=https://xmr-node.cakewallet.com:18081,https://xmr-node-eu.cakewallet.com:18081,https://node.monerodevs.org:18089,https://mainnet.xmr.kernal.eu:18089
       - STATE_DIR=/data
       - DATADIRS=/coindata
       - POLL_INTERVAL_SECS=15

@@ -331,12 +331,44 @@ pub fn build_spl_close_ata_tx(
     build_and_sign_sol_legacy_tx(owner, recent_blockhash, keys, vec![(tok_idx, vec![1, dest_idx, 0], vec![9u8])])
 }
 
-/// Replaces the 64-byte signature slot (bytes 1..65) of a single-signer Jupiter VersionedTransaction.
+/// Validates that the single-signer Jupiter VersionedTransaction has `signer` as static account
+/// key #0 (fee payer) for both legacy and v0 (`0x80`) messages, then writes the Ed25519 signature.
 fn sign_single_signer_jupiter_vtx(raw_vtx: &[u8], signer: &SigningKey) -> Result<Vec<u8>, &'static str> {
-    if raw_vtx.len() < 66 || raw_vtx[0] != 1 {
+    if raw_vtx.len() < 65 + 4 + 32 || raw_vtx[0] != 1 {
         return Err("jupiter_vtx_unexpected_sig_count");
     }
     let msg = &raw_vtx[65..];
+    // Parse header offset: v0 messages start with 0x80 prefix byte before the 3-byte MessageHeader
+    let header_off = if (msg[0] & 0x80) != 0 { 1usize } else { 0usize };
+    if msg.len() < header_off + 3 + 1 + 32 {
+        return Err("jupiter_vtx_truncated_msg");
+    }
+    let num_req_sigs = msg[header_off];
+    if num_req_sigs != 1 {
+        return Err("jupiter_vtx_unexpected_req_sigs");
+    }
+    // Compact-u16 static account keys length starts at header_off + 3
+    let mut off = header_off + 3;
+    let mut key_count = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if off >= msg.len() || shift > 14 {
+            return Err("jupiter_vtx_bad_compact_u16");
+        }
+        let b = msg[off];
+        off += 1;
+        key_count |= ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    if key_count == 0 || msg.len() < off + 32 {
+        return Err("jupiter_vtx_missing_fee_payer");
+    }
+    if &msg[off..off + 32] != signer.verifying_key().as_bytes() {
+        return Err("jupiter_vtx_fee_payer_mismatch");
+    }
     let sig = signer.sign(msg).to_bytes();
     let mut out = raw_vtx.to_vec();
     out[1..65].copy_from_slice(&sig);
@@ -403,18 +435,30 @@ impl LiveSapphireZecDriver {
                 }
             }
         }
-        let res = json_rpc_post(&self.sapphire_rpc_urls, "oasis_callDataPublicKey", json!([]), 15)?;
-        let key_hex = res.get("key").and_then(|v| v.as_str()).ok_or("sapphire_pk_missing")?;
-        let raw = hex::decode(key_hex.strip_prefix("0x").unwrap_or(key_hex)).map_err(|_| "sapphire_pk_hex")?;
-        if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
-            return Err("sapphire_pk_len");
+        // Query all configured Sapphire RPCs and reject key disagreement (mitigates single-RPC MITM).
+        let mut observed: Vec<[u8; 32]> = Vec::new();
+        for rpc in &self.sapphire_rpc_urls {
+            let single = [rpc.clone()];
+            if let Ok(res) = json_rpc_post(&single, "oasis_callDataPublicKey", json!([]), 12) {
+                if let Some(key_hex) = res.get("key").and_then(|v| v.as_str()) {
+                    if let Ok(raw) = hex::decode(key_hex.strip_prefix("0x").unwrap_or(key_hex)) {
+                        if raw.len() == 32 && !raw.iter().all(|&b| b == 0) {
+                            let mut pk = [0u8; 32];
+                            pk.copy_from_slice(&raw);
+                            observed.push(pk);
+                        }
+                    }
+                }
+            }
         }
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(&raw);
+        let first = *observed.first().ok_or("sapphire_pk_missing")?;
+        if observed.iter().any(|pk| *pk != first) {
+            return Err("sapphire_pk_quorum_mismatch");
+        }
         if let Ok(mut g) = self.calldata_pubkey_cache.lock() {
-            *g = Some((pk, Instant::now()));
+            *g = Some((first, Instant::now()));
         }
-        Ok(pk)
+        Ok(first)
     }
 
     fn eth_call_confidential_at(&self, calldata: &[u8], block_tag: &str) -> Result<Vec<u8>, &'static str> {
@@ -795,60 +839,83 @@ impl LiveZecExecutionDriver {
     fn has_confirmed_full_sbf_fee(&self, ingress_addr: &str, deposit_lamports: u64) -> Result<bool, &'static str> {
         let min_treasury = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
         let min_burn = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
-        let sigs = json_rpc_post(
-            &self.solana_rpc_urls,
-            "getSignaturesForAddress",
-            json!([ingress_addr, {"limit": 16, "commitment": "confirmed"}]),
-            10,
-        )?;
-        let arr = sigs.as_array().ok_or("sol_fee_sigs_not_array")?;
         let mut total_treasury: i64 = 0;
         let mut total_burn: i64 = 0;
-        for item in arr {
-            if !item.get("err").is_none_or(Value::is_null) {
-                continue;
+        let mut before_sig: Option<String> = None;
+        // Paginate up to 5 pages (80 sigs) so 16 dust txs cannot hide SBF fee payment (fixes P0-3!).
+        for _page in 0..5 {
+            if total_treasury >= min_treasury && total_burn >= min_burn {
+                return Ok(true);
             }
-            let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else { continue };
-            let tx = json_rpc_post(
+            let mut opts = json!({"limit": 16, "commitment": "confirmed"});
+            if let Some(ref b) = before_sig {
+                opts["before"] = json!(b);
+            }
+            let sigs = json_rpc_post(
                 &self.solana_rpc_urls,
-                "getTransaction",
-                json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]),
+                "getSignaturesForAddress",
+                json!([ingress_addr, opts]),
                 10,
             )?;
-            let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            let key_strs: Vec<&str> = keys
-                .iter()
-                .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
-                .collect();
-            if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID)
-                && !key_strs.contains(&PREV_NEAT_FEE_ROUTER_PROGRAM_ID)
-            {
-                continue;
+            let arr = sigs.as_array().ok_or("sol_fee_sigs_not_array")?;
+            if arr.is_empty() {
+                break;
             }
-            let (Some(pre), Some(post)) = (
-                tx.pointer("/meta/preBalances").and_then(|v| v.as_array()),
-                tx.pointer("/meta/postBalances").and_then(|v| v.as_array()),
-            ) else {
-                continue;
-            };
-            if let Some(ti) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_TREASURY_SOL_ADDR) {
-                if let (Some(a), Some(b)) = (pre.get(ti).and_then(|v| v.as_i64()), post.get(ti).and_then(|v| v.as_i64())) {
-                    if b > a {
-                        total_treasury = total_treasury.saturating_add(b - a);
+            before_sig = arr.last().and_then(|e| e.get("signature")).and_then(|s| s.as_str()).map(ToString::to_string);
+            for item in arr {
+                if !item.get("err").is_none_or(Value::is_null) {
+                    continue;
+                }
+                let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else { continue };
+                let tx = json_rpc_post(
+                    &self.solana_rpc_urls,
+                    "getTransaction",
+                    json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]),
+                    10,
+                )?;
+                let Some(keys) = tx.pointer("/transaction/message/accountKeys").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let key_strs: Vec<&str> = keys
+                    .iter()
+                    .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
+                    .collect();
+                if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID)
+                    && !key_strs.contains(&PREV_NEAT_FEE_ROUTER_PROGRAM_ID)
+                {
+                    continue;
+                }
+                let (Some(pre), Some(post)) = (
+                    tx.pointer("/meta/preBalances").and_then(|v| v.as_array()),
+                    tx.pointer("/meta/postBalances").and_then(|v| v.as_array()),
+                ) else {
+                    continue;
+                };
+                if let Some(ti) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_TREASURY_SOL_ADDR) {
+                    if let (Some(a), Some(b)) = (pre.get(ti).and_then(|v| v.as_i64()), post.get(ti).and_then(|v| v.as_i64())) {
+                        if b > a {
+                            total_treasury = total_treasury.saturating_add(b - a);
+                        }
+                    }
+                }
+                if let Some(bi) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_BURN_COLLECTOR_SOL_ADDR) {
+                    if let (Some(a), Some(b)) = (pre.get(bi).and_then(|v| v.as_i64()), post.get(bi).and_then(|v| v.as_i64())) {
+                        if b > a {
+                            total_burn = total_burn.saturating_add(b - a);
+                        }
                     }
                 }
             }
-            if let Some(bi) = key_strs.iter().position(|&k| k == crate::sol_splitter::NEAT_BURN_COLLECTOR_SOL_ADDR) {
-                if let (Some(a), Some(b)) = (pre.get(bi).and_then(|v| v.as_i64()), post.get(bi).and_then(|v| v.as_i64())) {
-                    if b > a {
-                        total_burn = total_burn.saturating_add(b - a);
-                    }
-                }
+            if arr.len() < 16 {
+                break;
             }
         }
         Ok(total_treasury >= min_treasury && total_burn >= min_burn)
+    }
+
+    pub fn get_sol_balance_for_job(&self, job_id: &[u8; 32]) -> Result<u64, &'static str> {
+        let key = self.ingress_sol_seed.derive_job_key(job_id)?;
+        self.get_sol_balance(&key.address_base58())
     }
 
     fn get_sol_balance(&self, addr: &str) -> Result<u64, &'static str> {
@@ -888,7 +955,12 @@ impl LiveZecExecutionDriver {
                 "userPublicKey": user_pk,
                 "wrapAndUnwrapSol": true,
                 "dynamicComputeUnitLimit": true,
-                "prioritizationFeeLamports": "auto",
+                "prioritizationFeeLamports": {
+                    "priorityLevelWithMaxLamports": {
+                        "maxLamports": 1_000_000,
+                        "priorityLevel": "medium"
+                    }
+                },
             }))
             .map_err(|_| "jup_swap_http_err")?
             .into_json::<Value>()
@@ -896,6 +968,17 @@ impl LiveZecExecutionDriver {
         let b64 = resp.get("swapTransaction").and_then(|s| s.as_str()).ok_or("jup_swap_tx_missing")?;
         let raw = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "jup_swap_b64_err")?;
         let signed = sign_single_signer_jupiter_vtx(&raw, signer)?;
+        // Pre-simulate signed Jupiter vtx before broadcasting (defense-in-depth against malformed/draining blobs)
+        let sim_b64 = base64::engine::general_purpose::STANDARD.encode(&signed);
+        let sim = json_rpc_post(
+            &self.solana_rpc_urls,
+            "simulateTransaction",
+            json!([sim_b64, {"encoding": "base64", "sigVerify": true, "commitment": "confirmed"}]),
+            12,
+        )?;
+        if sim.pointer("/value/err").is_some_and(|e| !e.is_null()) {
+            return Err("jup_swap_simulation_failed");
+        }
         self.send_and_confirm_sol_tx(&signed)
     }
 
@@ -1161,60 +1244,77 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         if bal < ZEC_MIN_DEPOSIT_LAMPORTS {
             return Ok(None);
         }
-        // Inspect finalized signatures and aggregate EXACT lamports per sender across BOTH
-        // top-level instructions AND inner CPI instructions (fixes P0-2 dust-poisoning theft & CPI deposits!).
-        let sigs = json_rpc_post(
-            &self.solana_rpc_urls,
-            "getSignaturesForAddress",
-            json!([addr, {"limit": 20, "commitment": "finalized"}]),
-            12,
-        )?;
-        let Some(arr) = sigs.as_array() else {
-            return Ok(None);
-        };
+        // Paginate finalized signatures up to 10 pages (200 sigs) so 20x 1-lamport dust txs can NEVER
+        // evict the victim's real deposit (fixes P0-3!).
         let mut per_sender: HashMap<String, u64> = HashMap::new();
-        let mut record_ix = |ix: &Value| {
-            if ix.get("program").and_then(|s| s.as_str()) == Some("system")
-                && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
-                && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
-            {
-                if let (Some(src), Some(amt)) = (
-                    ix.pointer("/parsed/info/source").and_then(|s| s.as_str()),
-                    ix.pointer("/parsed/info/lamports").and_then(|v| v.as_u64()),
-                ) {
-                    if amt > 0 {
-                        *per_sender.entry(src.to_string()).or_insert(0) += amt;
-                    }
-                }
+        let mut before_sig: Option<String> = None;
+        for _page in 0..10 {
+            if per_sender.values().any(|&amt| amt >= bal / 2 && amt >= ZEC_MIN_DEPOSIT_LAMPORTS) {
+                break;
             }
-        };
-        for item in arr {
-            if !item.get("err").is_none_or(Value::is_null) {
-                continue;
+            let mut opts = json!({"limit": 20, "commitment": "finalized"});
+            if let Some(ref b) = before_sig {
+                opts["before"] = json!(b);
             }
-            let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else {
-                continue;
-            };
-            if let Ok(tx) = json_rpc_post(
+            let sigs = json_rpc_post(
                 &self.solana_rpc_urls,
-                "getTransaction",
-                json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}]),
+                "getSignaturesForAddress",
+                json!([addr, opts]),
                 12,
-            ) {
-                if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
-                    for ix in ixs {
-                        record_ix(ix);
+            )?;
+            let Some(arr) = sigs.as_array() else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            before_sig = arr.last().and_then(|e| e.get("signature")).and_then(|s| s.as_str()).map(ToString::to_string);
+            let mut record_ix = |ix: &Value| {
+                if ix.get("program").and_then(|s| s.as_str()) == Some("system")
+                    && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
+                    && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
+                {
+                    if let (Some(src), Some(amt)) = (
+                        ix.pointer("/parsed/info/source").and_then(|s| s.as_str()),
+                        ix.pointer("/parsed/info/lamports").and_then(|v| v.as_u64()),
+                    ) {
+                        if amt > 0 {
+                            *per_sender.entry(src.to_string()).or_insert(0) += amt;
+                        }
                     }
                 }
-                if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
-                    for grp in inners {
-                        if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
-                            for ix in ixs {
-                                record_ix(ix);
+            };
+            for item in arr {
+                if !item.get("err").is_none_or(Value::is_null) {
+                    continue;
+                }
+                let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                if let Ok(tx) = json_rpc_post(
+                    &self.solana_rpc_urls,
+                    "getTransaction",
+                    json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}]),
+                    12,
+                ) {
+                    if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
+                        for ix in ixs {
+                            record_ix(ix);
+                        }
+                    }
+                    if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
+                        for grp in inners {
+                            if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
+                                for ix in ixs {
+                                    record_ix(ix);
+                                }
                             }
                         }
                     }
                 }
+            }
+            if arr.len() < 20 {
+                break;
             }
         }
         // Strictly ignore sub-threshold dust senders (< ZEC_MIN_DEPOSIT_LAMPORTS) so a 1-lamport
@@ -1239,8 +1339,14 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
 
     fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, lamports: u64) -> Result<String, &'static str> {
         let key: JobSolIngressKey = self.ingress_sol_seed.derive_job_key(job_id)?;
+        // Drain full live balance so 1-lamport dust can NEVER cause InsufficientFundsForRent (fixes P0-3!).
+        let live_bal = self.get_sol_balance(&key.address_base58()).unwrap_or(lamports);
+        let drain_amt = live_bal.max(lamports);
+        if drain_amt <= SOLANA_BASE_TX_FEE_LAMPORTS {
+            return Err("refund_balance_below_tx_fee");
+        }
         let bh = self.latest_sol_blockhash()?;
-        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, lamports, origin)?;
+        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, drain_amt, origin)?;
         self.send_and_confirm_sol_tx(&raw)
     }
 
@@ -1338,8 +1444,9 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let ingress_pk = ingress_sk.verifying_key().to_bytes();
         let ingress_addr = ingress_key.address_base58();
 
-        // Tightened reserve: 0.004 SOL for ATA rent + Jupiter priority fees + SPL transfer + ATA close (reclaimed!)
-        let fee_split_reserve = 4_000_000u64;
+        // Full reserve: 0.008 SOL covers BOTH ATAs (2x 2.04M) + rent floor (0.89M) + capped Jupiter
+        // priority fee (<=1M) + SPL transfer so post-Jupiter ATA creation NEVER fails (fixes P0-2!).
+        let fee_split_reserve = 8_000_000u64;
         if deposit_lamports <= fee_split_reserve + 50_000_000 {
             return Err("sol_deposit_below_bridge_floor");
         }
@@ -1350,37 +1457,48 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let jitter_secs = 5 + (u32::from_le_bytes(jr) as u64 % 14);
         std::thread::sleep(Duration::from_secs(jitter_secs));
 
-        let fee_50bps = (deposit_lamports * NEAT_TOTAL_FEE_BPS) / 10_000;
         let fee_already_paid = self.has_confirmed_full_sbf_fee(&ingress_addr, deposit_lamports)?;
         let cur_sol_bal = self.get_sol_balance(&ingress_addr)?;
+        let mint_pk_pre = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
+        let existing_zats_pre = self.get_spl_balance_zats(&ingress_pk, &mint_pk_pre).unwrap_or(0);
+        // Check post-Jupiter Omni-ZEC balance BEFORE computing swap_budget so crash-recovery ALWAYS
+        // enters HybridJupiterOmni instead of falling through to DirectOneClickRfq (fixes P0-2!).
+        let force_hybrid_recovery =
+            fee_already_paid && existing_zats_pre >= 100_000 && cur_sol_bal < deposit_lamports / 2;
+        let effective_gross = cur_sol_bal.max(deposit_lamports);
+        let fee_50bps = (effective_gross * NEAT_TOTAL_FEE_BPS) / 10_000;
         let swap_budget = if fee_already_paid {
             cur_sol_bal.saturating_sub(fee_split_reserve)
         } else {
-            deposit_lamports
+            effective_gross
                 .saturating_sub(fee_50bps)
                 .saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
                 .saturating_sub(fee_split_reserve)
         };
-        let quote_res = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, swap_budget, 100);
-        let jup_impact_bps = quote_res.as_ref().ok().and_then(|q| {
-            q.get("priceImpactPct")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<f64>().ok())
-                .map(|pct| (pct.abs() * 10_000.0).round() as u64)
-        });
-        let rail = select_ingress_rail(jup_impact_bps);
+        let rail = if force_hybrid_recovery {
+            ZecIngressRail::HybridJupiterOmni
+        } else {
+            let quote_res = self.jupiter_quote(WSOL_MINT, OMNI_ZEC_SOL_MINT, swap_budget, 100);
+            let jup_impact_bps = quote_res.as_ref().ok().and_then(|q| {
+                q.get("priceImpactPct")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|pct| (pct.abs() * 10_000.0).round() as u64)
+            });
+            select_ingress_rail(jup_impact_bps)
+        };
 
         let deadline = iso8601_utc_plus_secs(7200);
         match rail {
             ZecIngressRail::DirectOneClickRfq => {
-                // Request live 1Click Direct RFQ SOL -> ZEC(u1)
+                // Drain exact live `cur_sol_bal` so 1-lamport dust can NEVER cause InsufficientFundsForRent (fixes P0-3!).
+                let drain_sol = cur_sol_bal;
+                let drain_fee_50bps = (drain_sol * NEAT_TOTAL_FEE_BPS) / 10_000;
                 let net_sol = if fee_already_paid {
-                    self.get_sol_balance(&ingress_addr)
-                        .unwrap_or(deposit_lamports)
-                        .saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
+                    drain_sol.saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
                 } else {
-                    deposit_lamports
-                        .saturating_sub(fee_50bps)
+                    drain_sol
+                        .saturating_sub(drain_fee_50bps)
                         .saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
                 };
                 let q_resp = http_agent(20)
@@ -1410,9 +1528,9 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                 }
                 let bh = self.latest_sol_blockhash()?;
                 let raw_tx = if fee_already_paid {
-                    crate::sol_splitter::build_signed_sol_clean_payout_tx(&ingress_key, &bh, net_sol + SOLANA_BASE_TX_FEE_LAMPORTS, &dep_addr)?.0
+                    crate::sol_splitter::build_signed_sol_clean_payout_tx(&ingress_key, &bh, drain_sol, &dep_addr)?.0
                 } else {
-                    build_signed_sol_fee_split_tx(&ingress_key, &bh, deposit_lamports, &dep_addr)?.0
+                    build_signed_sol_fee_split_tx(&ingress_key, &bh, drain_sol, &dep_addr)?.0
                 };
                 let sig = self.send_and_confirm_sol_tx(&raw_tx)?;
                 let _ = http_agent(10)
@@ -1487,12 +1605,8 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     .post(&format!("{}/v0/deposit/submit", self.oneclick_api_base.trim_end_matches('/')))
                     .set("Content-Type", "application/json")
                     .send_json(json!({ "txHash": xfer_sig, "depositAddress": dep_addr }));
-                // Best-effort close empty ingress Omni-ZEC ATA so rent isn't stranded (P1-3)
-                if let Ok(bh_cl) = self.latest_sol_blockhash() {
-                    if let Ok(cl_tx) = build_spl_close_ata_tx(&ingress_sk, &mint_pk, &ingress_pk, &bh_cl) {
-                        let _ = self.send_and_confirm_sol_tx(&cl_tx);
-                    }
-                }
+                // Keep ingress Omni-ZEC ATA open until 1Click confirms SUCCESS so a 1Click refund
+                // can never bounce to a closed ATA (fixes P0-4!).
                 Ok((fee_sig, rail, dep_addr))
             }
         }
@@ -1869,12 +1983,54 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                             }
                             return Err("helius_exit_balance_depleted");
                         }
+                        // Retry ONCE with elevated 160,000 CU limit before ever considering plaintext
+                        // fallback so transient CU spikes never silently downgrade privacy (fixes P1-3!).
+                        let retry_cu: u32 = 160_000;
+                        let retry_fee = compute_helius_deposit_total_fee(retry_cu, cu_price)?;
+                        if fresh_bal >= retry_fee.saturating_add(100_000) {
+                            let bh_retry = self.latest_sol_blockhash()?;
+                            let (retry_tx, retry_net, retry_sig) = build_signed_helius_sol_deposit_tx(
+                                &exit_key,
+                                &bh_retry,
+                                fresh_bal,
+                                dest_sol_addr,
+                                &verified_reg.owner_hash,
+                                retry_cu,
+                                cu_price,
+                            )?;
+                            match self.send_and_confirm_sol_tx_classified(&retry_tx) {
+                                Ok(sig) => {
+                                    return Ok(ExitLegSettleOutcome::Settled {
+                                        lamports: retry_net,
+                                        sig,
+                                    });
+                                }
+                                Err("sol_tx_confirm_timeout") => {
+                                    let sent_now = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(now_unix);
+                                    return Ok(ExitLegSettleOutcome::PendingWithSig {
+                                        sig: retry_sig,
+                                        since_unix: sent_now,
+                                    });
+                                }
+                                Err("sol_tx_transient_retry") => {
+                                    return Ok(ExitLegSettleOutcome::Pending);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let fb_bal = self.get_sol_balance(&exit_addr)?;
+                        if fb_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
+                            return Err("helius_exit_balance_depleted");
+                        }
                         let dest_bal = self.get_sol_balance(dest_sol_addr).unwrap_or(0);
                         let bh2 = self.latest_sol_blockhash()?;
                         let (fb_tx, fb_net) = build_signed_sol_clean_payout_tx_flexible(
                             &exit_key,
                             &bh2,
-                            fresh_bal,
+                            fb_bal,
                             dest_sol_addr,
                             dest_bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
                         )?;

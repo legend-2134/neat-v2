@@ -291,39 +291,39 @@ impl SealedZecCursorStore {
         })
     }
 
-    pub fn load(&self) -> HashMap<[u8; 32], ZecJobCursor> {
-        let Ok(raw) = fs::read(&self.path) else {
-            return HashMap::new();
-        };
+    /// Fail-closed cursor store loader: returns empty map ONLY when no file exists yet;
+    /// refuses silent overwrite on decrypt/parse corruption so in-flight jobs are never wiped!
+    pub fn load(&self) -> Result<HashMap<[u8; 32], ZecJobCursor>, &'static str> {
+        if !self.path.exists() {
+            return Ok(HashMap::new());
+        }
+        let raw = fs::read(&self.path).map_err(|_| "cursor_read_err")?;
         if raw.len() < 4 + 12 + 16 || &raw[..4] != CURSOR_MAGIC {
-            return HashMap::new();
+            return Err("cursor_magic_invalid");
         }
-        let Ok(cipher) = Aes256Gcm::new_from_slice(&*self.key) else {
-            return HashMap::new();
-        };
-        let Ok(plain) = cipher.decrypt(
-            Nonce::from_slice(&raw[4..16]),
-            Payload {
-                msg: &raw[16..],
-                aad: CURSOR_MAGIC,
-            },
-        ) else {
-            return HashMap::new();
-        };
-        let Ok(str_map) = serde_json::from_slice::<HashMap<String, ZecJobCursor>>(&plain) else {
-            return HashMap::new();
-        };
-        let mut out = HashMap::new();
+        let cipher = Aes256Gcm::new_from_slice(&*self.key).map_err(|_| "cursor_key_err")?;
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&raw[4..16]),
+                Payload {
+                    msg: &raw[16..],
+                    aad: CURSOR_MAGIC,
+                },
+            )
+            .map_err(|_| "cursor_decrypt_err")?;
+        let str_map = serde_json::from_slice::<HashMap<String, ZecJobCursor>>(&plain)
+            .map_err(|_| "cursor_json_err")?;
+        let mut out = HashMap::with_capacity(str_map.len());
         for (k, v) in str_map {
-            if let Ok(b) = hex::decode(k.trim_start_matches("0x")) {
-                if b.len() == 32 {
-                    let mut id = [0u8; 32];
-                    id.copy_from_slice(&b);
-                    out.insert(id, v);
-                }
+            let b = hex::decode(k.trim_start_matches("0x")).map_err(|_| "cursor_job_id_hex_err")?;
+            if b.len() != 32 {
+                return Err("cursor_job_id_len_err");
             }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&b);
+            out.insert(id, v);
         }
-        out
+        Ok(out)
     }
 
     pub fn save(&self, map: &HashMap<[u8; 32], ZecJobCursor>) -> Result<(), &'static str> {
@@ -616,13 +616,37 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
         ZecJobCursor::IngressDispatched {
             lease_epoch,
             origin_solana_addr,
+            deposit_lamports,
             oneclick_in_deposit,
             per_job_u1_addr,
             wallet_birthday,
             wal_state_hash,
             ..
         } => {
-            let done = exec.check_oneclick_ingress_complete(&oneclick_in_deposit)?;
+            let done = match exec.check_oneclick_ingress_complete(&oneclick_in_deposit) {
+                Ok(v) => v,
+                Err("oneclick_ingress_failed_or_refunded") => {
+                    // Sweep refunded SOL from ingress_addr back to origin_solana_addr and abort cleanly (fixes P0-4!).
+                    if !origin_solana_addr.is_empty()
+                        && exec
+                            .refund_solana_to_origin(&job_id, &origin_solana_addr, deposit_lamports)
+                            .is_ok()
+                    {
+                        finalizer.push(
+                            job_id,
+                            lease_epoch,
+                            XMR_STATUS_ABORTED_TO_ORIGIN,
+                            ctx.now_unix,
+                        );
+                        return Ok(ZecStepOutcome::ReadyToFinalize {
+                            lease_epoch,
+                            final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                        });
+                    }
+                    return Ok(ZecStepOutcome::WaitingForIngressConfirmation);
+                }
+                Err(e) => return Err(e),
+            };
             if !done {
                 return Ok(ZecStepOutcome::WaitingForIngressConfirmation);
             }
@@ -793,9 +817,12 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         }
                         Err(e) => return Err(e),
                     }
-                    // Ensure previous leg change note is spendable before sending next leg
+                    // Ensure previous leg change note + ZIP-317 fee reserve is spendable before sending next leg
                     let (_, spendable, _) = exec.sync_per_job_ironwood_balance(&job_id)?;
-                    if !leg.is_final_drain && spendable < leg.amount_zats {
+                    let min_leg_spendable = leg
+                        .amount_zats
+                        .saturating_add(crate::planner::ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG);
+                    if !leg.is_final_drain && spendable < min_leg_spendable {
                         break;
                     }
                     if spendable == 0 {

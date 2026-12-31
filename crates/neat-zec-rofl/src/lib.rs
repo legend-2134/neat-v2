@@ -490,7 +490,7 @@ mod tests {
         );
         store.save(&map).unwrap();
         let loaded = store.load();
-        assert_eq!(loaded, map);
+        assert_eq!(loaded, Ok(map));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut batcher = CoarseFinalizeBatcher::default();

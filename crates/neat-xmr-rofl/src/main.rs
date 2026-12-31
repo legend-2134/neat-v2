@@ -400,9 +400,9 @@ async fn main() -> ExitCode {
                 .unwrap_or_else(|_| {
                     MultiGatewayBroadcastRotator::new(vec![
                         "https://xmr-node.cakewallet.com:18081".to_string(),
-                        "https://monero.stackwallet.com:18081".to_string(),
-                        "https://node.sethforprivacy.com:443".to_string(),
+                        "https://xmr-node-eu.cakewallet.com:18081".to_string(),
                         "https://node.monerodevs.org:18089".to_string(),
+                        "https://mainnet.xmr.kernal.eu:18089".to_string(),
                     ])
                     .expect("static gateway list")
                 });
@@ -518,6 +518,14 @@ async fn main() -> ExitCode {
                             let mut expired_this_tick: usize = 0;
 
                             for hdr in headers {
+                                // Refresh heartbeat inside per-job loop so large queues never trip false worker_stalled (fixes B-7!)
+                                hb_for_bg.store(
+                                    SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0),
+                                    Ordering::Relaxed,
+                                );
                                 let sapphire_now = if hdr.lease_epoch > 0 {
                                     sapphire_arc.latest_sapphire_timestamp()
                                 } else {
@@ -563,6 +571,32 @@ async fn main() -> ExitCode {
                                                 continue;
                                             }
                                         }
+                                    }
+                                }
+
+                                // Sync stale PendingFinalize epoch so 2h CoarseFinalizeBatcher never loops on StaleLeaseEpoch (fixes B-8!)
+                                if let JobStepCursor::PendingFinalize {
+                                    lease_epoch,
+                                    final_status,
+                                    completed_epoch,
+                                } = cur
+                                {
+                                    if hdr.lease_epoch > 0 && lease_epoch != hdr.lease_epoch {
+                                        cur = JobStepCursor::PendingFinalize {
+                                            lease_epoch: hdr.lease_epoch,
+                                            final_status,
+                                            completed_epoch,
+                                        };
+                                        if let Ok(mut m) = cursors_for_bg.lock() {
+                                            m.insert(hdr.job_id, cur.clone());
+                                            let _ = store_for_bg.save(&m);
+                                        }
+                                        finalizer.push_with_epoch(
+                                            hdr.job_id,
+                                            hdr.lease_epoch,
+                                            final_status,
+                                            completed_epoch,
+                                        );
                                     }
                                 }
 
@@ -638,7 +672,9 @@ async fn main() -> ExitCode {
                                     }
                                 };
 
-                                // Extract user's hidden destination XMR addr & min_xmr_out in RAM
+                                // Extract user's hidden destination XMR addr & min_xmr_out in RAM.
+                                // NEVER pass user-supplied dest_xmr_address for Mode B (`SolXmrSol`) so it
+                                // cannot hijack enclave subaddress redemption (fixes B-3!).
                                 let (dest_xmr_addr, min_xmr_out) = open_hybrid_pq_bytes(
                                     &pq_for_bg,
                                     &hdr.job_id,
@@ -647,7 +683,14 @@ async fn main() -> ExitCode {
                                 )
                                 .ok()
                                 .and_then(|pt| serde_json::from_slice::<XmrJobPayload>(&pt).ok())
-                                .map(|j| (j.dest_xmr_address.clone().unwrap_or_default(), j.min_xmr_out_piconero))
+                                .map(|j| {
+                                    let xmr_addr = if j.mode == neat_xmr_rofl::wal::XmrRouteMode::SolToXmr {
+                                        j.dest_xmr_address.clone().unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    (xmr_addr, j.min_xmr_out_piconero)
+                                })
                                 .unwrap_or_default();
 
                                 let refund_addr = sol_seed_for_bg

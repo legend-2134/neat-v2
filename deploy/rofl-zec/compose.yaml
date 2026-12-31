@@ -3,7 +3,7 @@
 
 services:
   neat-zec-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:4208740245ed781251c3ce80e83224ee1c92621295360851a161ec1a05ae8ec2"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:1c3292a2161fbcceadc293e12319d9fc4330c6a9d5a6e66b80aab409de13abad"
     platform: linux/amd64
     user: "0:0"
     restart: always
@@ -23,7 +23,7 @@ services:
       - POW_DIFFICULTY_BITS=22
       - SAPPHIRE_RPC_URL=https://sapphire.oasis.io,https://1rpc.io/oasis/sapphire
       - SAPPHIRE_ZEC_JOB_QUEUE=0x0643D4De15c50cd92FB2DdB0504e76E7EFc85Bbc
-      - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com
+      - SOLANA_RPC_URL=https://solana-rpc.publicnode.com,https://api.mainnet-beta.solana.com,https://solana.drpc.org
       - ZINGO_CLI_BIN=/usr/local/bin/zingolib-cli
       - ZCASH_INDEXER_URLS=https://zec.rocks:443,https://na.zec.rocks:443,https://eu.zec.rocks:443
       - STATE_DIR=/data

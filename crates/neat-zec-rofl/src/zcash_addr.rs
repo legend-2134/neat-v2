@@ -398,8 +398,10 @@ pub fn parse_mainnet_zcash_address(addr: &str) -> Result<ZcashAddressKind, &'sta
         let mut prev_type: Option<u64> = None;
         while pos < tlv.len() {
             let rtype = read_compact_size(tlv, &mut pos)?;
-            let rlen = read_compact_size(tlv, &mut pos)? as usize;
-            if pos + rlen > tlv.len() {
+            let rlen_u64 = read_compact_size(tlv, &mut pos)?;
+            let rlen = usize::try_from(rlen_u64).map_err(|_| "zcash_u1_rlen_overflow")?;
+            let next_pos = pos.checked_add(rlen).ok_or("zcash_u1_rlen_overflow")?;
+            if next_pos > tlv.len() {
                 return Err("zcash_u1_truncated_receiver");
             }
             if let Some(pt) = prev_type {

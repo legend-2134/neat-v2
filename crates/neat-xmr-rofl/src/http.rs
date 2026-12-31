@@ -298,7 +298,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.7.2",
+            version: "v3.8.0",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -635,6 +635,25 @@ async fn submit_job_inner(
             }
         }
     }
+
+    // Bound concurrent POST /v1/xmr/jobs blocking tasks so floods cannot starve Tokio pool (fixes B-7!)
+    static SUBMIT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let _submit_permit = match SUBMIT_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+        .try_acquire_owned()
+    {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrResp {
+                    error: "submit_busy",
+                }),
+            )
+                .into_response();
+        }
+    };
 
     // Fail-closed Sapphire live queue capacity check (fixes P0-9 / Codex DoS finding!)
     if let Some(sapphire_cap) = st.sapphire.clone() {
