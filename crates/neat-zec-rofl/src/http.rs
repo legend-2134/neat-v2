@@ -202,7 +202,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.5.0-ironwood-helius",
+            version: "v4.6.0-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",

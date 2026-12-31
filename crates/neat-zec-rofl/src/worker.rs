@@ -667,12 +667,31 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     let approx_usd = (spendable_zats as f64 / 1e8) * usd_per_zec.max(100.0);
                     // Allow up to 7 days (604,800s) staggered dwell for 100-wallet splits (Normal 30-40m or Longer 60-90m!)
                     let extra_dwell = job.min_dwell_delay_secs.min(604_800);
+                    let is_helius = job.exit_to_helius_ring || job.helius_ring_owner_hash_hex.is_some();
+                    // Hardened v4.6.0: Unlink + Shield enforces >= 1h..3h Ironwood dwell floor AND
+                    // >= 2 staggered legs whenever >= $18 (unless caller explicitly requested max_exit_legs == 1),
+                    // defeating narrow-window timing & single-leg amount correlation on low-volume ring1GaL!
+                    let eff_dwell_min = if is_helius {
+                        ctx.dwell_min_secs.max(3_600).saturating_add(extra_dwell)
+                    } else {
+                        ctx.dwell_min_secs.saturating_add(extra_dwell)
+                    };
+                    let eff_dwell_max = if is_helius {
+                        ctx.dwell_max_secs.max(10_800).saturating_add(extra_dwell)
+                    } else {
+                        ctx.dwell_max_secs.saturating_add(extra_dwell)
+                    };
+                    let eff_usd = if is_helius && approx_usd >= 18.0 {
+                        approx_usd.max(25.0)
+                    } else {
+                        approx_usd
+                    };
                     let planned: Vec<PlannedZecExitLeg> = plan_csprng_ironwood_exit_legs(
                         spendable_zats,
-                        approx_usd,
+                        eff_usd,
                         ctx.now_unix,
-                        ctx.dwell_min_secs.saturating_add(extra_dwell),
-                        ctx.dwell_max_secs.saturating_add(extra_dwell),
+                        eff_dwell_min,
+                        eff_dwell_max,
                         job.max_exit_legs,
                     )?;
                     let mut legs = Vec::with_capacity(planned.len());

@@ -729,7 +729,7 @@ function setMode(m: Mode) {
     h1Spans[0].textContent = "Unlink and shield into";
     h1Spans[1].textContent = "Helius Privacy Rings";
     heroSub.textContent =
-      "Breaks the wallet link through Zcash's $4B+ shielded pool, then deposits straight into the receiver's native Solana Helius Privacy Ring balance.";
+      "Breaks the wallet link through Zcash's $4B+ shielded pool (1–3h+ multi-leg dwell & rounded SOL denominations), then deposits straight into Helius Privacy Rings. Note: Helius records your destination address on deposit (view_tag) and hides all future spends via ZK proofs — never register your destination wallet from your sender wallet.";
     gl.textContent = "Receiver gets (Shielded)";
     gcImg.src = "/i/sol.png";
     gcTxt.textContent = "SOL";

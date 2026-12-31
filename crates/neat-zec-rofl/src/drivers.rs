@@ -39,7 +39,8 @@ use crate::sapphire_queue::{
     encode_submit_job, encode_verify_read_auth, PendingSapphireXmrJobHeader, SapphireJobStatusInfo,
 };
 use crate::sol_splitter::{
-    build_signed_helius_sol_deposit_tx, build_signed_sol_clean_payout_tx_flexible,
+    build_signed_helius_sol_deposit_tx_exact, build_signed_sol_clean_payout_tx_flexible,
+    compute_quantized_helius_deposit_lamports,
     build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx,
     build_signed_sol_origin_refund_tx, compute_helius_deposit_total_fee, EnclaveSolIngressSeed,
     JobSolIngressKey, HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS, HELIUS_DEPOSIT_CU_LIMIT,
@@ -1895,9 +1896,9 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     });
                 }
 
-                // 1. CSPRNG 60..=900s dwell jitter between 1Click arrival & Helius deposit (fixes P0-4!).
+                // 1. CSPRNG 300..=2700s (5–45m) dwell jitter between 1Click arrival & Helius deposit (v4.6.0!).
                 if helius_shield_not_before_unix == 0 {
-                    let jitter_secs = 60u64 + (OsRng.next_u64() % 841u64);
+                    let jitter_secs = 300u64 + (OsRng.next_u64() % 2_401u64);
                     return Ok(ExitLegSettleOutcome::ScheduleHeliusJitter(
                         now_unix.saturating_add(jitter_secs),
                     ));
@@ -1906,22 +1907,20 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     return Ok(ExitLegSettleOutcome::Pending);
                 }
 
-                // 2. Unlink + Shield: derive per-leg ephemeral TDX exit EOA and check fresh balance.
+                // 2. Unlink + Shield: derive per-leg ephemeral TDX exit EOA and check prior settlement FIRST
+                //    (mandatory because v4.6.0 leaves a realistic rent-exempt non-zero post-balance on exit_addr!).
                 let sk = self.derive_exit_signing_key(job_id, leg_index)?;
                 let exit_key = JobSolIngressKey::from_secret_bytes(sk.to_bytes());
                 let exit_addr = exit_key.address_base58();
+                if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
+                    return Ok(ExitLegSettleOutcome::Settled {
+                        lamports: lamports_out,
+                        sig: confirmed_sig,
+                    });
+                }
                 let bal = self.get_sol_balance(&exit_addr)?;
 
-                let cu_price = self.fetch_helius_priority_fee_micro_lamports();
-                let total_fee = compute_helius_deposit_total_fee(HELIUS_DEPOSIT_CU_LIMIT, cu_price)?;
-
-                if bal < total_fee.saturating_add(100_000) {
-                    if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
-                        return Ok(ExitLegSettleOutcome::Settled {
-                            lamports: lamports_out,
-                            sig: confirmed_sig,
-                        });
-                    }
+                if bal < SOLANA_BASE_TX_FEE_LAMPORTS.saturating_add(100_000) {
                     if bal > SOLANA_BASE_TX_FEE_LAMPORTS {
                         let dest_bal = self.get_sol_balance(dest_sol_addr).unwrap_or(0);
                         if dest_bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS {
@@ -1943,17 +1942,22 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     return Ok(ExitLegSettleOutcome::Pending);
                 }
 
-                // 3. Re-derive canonical BN254 `owner_hash` strictly INSIDE TDX via 2-RPC Solana quorum (fixes P0-1!).
+                // 3. Re-derive canonical BN254 `owner_hash` strictly INSIDE TDX via 2-RPC Solana quorum.
+                //    Primary attempt uses an EXACT 1-instruction organic Helius Deposit tx (`fee = 5,000` lamports,
+                //    ZERO static ComputeBudget fingerprint) + human-rounded SOL denomination + non-zero postBal!
                 let verified_reg = fetch_verified_helius_owner_hash_quorum(&self.solana_rpc_urls, dest_sol_addr)?;
+                let quantized_amt = compute_quantized_helius_deposit_lamports(bal, SOLANA_BASE_TX_FEE_LAMPORTS)?;
                 let bh = self.latest_sol_blockhash()?;
-                let (raw_tx, net_shielded, expected_sig) = build_signed_helius_sol_deposit_tx(
+                let (raw_tx, net_shielded, expected_sig) = build_signed_helius_sol_deposit_tx_exact(
                     &exit_key,
                     &bh,
                     bal,
+                    quantized_amt,
                     dest_sol_addr,
                     &verified_reg.owner_hash,
-                    HELIUS_DEPOSIT_CU_LIMIT,
-                    cu_price,
+                    false, // 1-instruction organic Helius SDK shape!
+                    0,
+                    0,
                 )?;
 
                 match self.send_and_confirm_sol_tx_classified(&raw_tx) {
@@ -1973,28 +1977,32 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                     }
                     Err("sol_tx_transient_retry") => Ok(ExitLegSettleOutcome::Pending),
                     Err("sol_tx_helius_ix_rejected" | "sol_tx_failed_onchain") => {
+                        if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
+                            return Ok(ExitLegSettleOutcome::Settled {
+                                lamports: net_shielded,
+                                sig: confirmed_sig,
+                            });
+                        }
                         let fresh_bal = self.get_sol_balance(&exit_addr)?;
                         if fresh_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
-                            if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
-                                return Ok(ExitLegSettleOutcome::Settled {
-                                    lamports: net_shielded,
-                                    sig: confirmed_sig,
-                                });
-                            }
                             return Err("helius_exit_balance_depleted");
                         }
-                        // Retry ONCE with elevated 160,000 CU limit before ever considering plaintext
-                        // fallback so transient CU spikes never silently downgrade privacy (fixes P1-3!).
-                        let retry_cu: u32 = 160_000;
+                        // Retry ONCE with randomized ComputeBudget (115k..=165k CU) + live priority fee
+                        // before ever considering plaintext fallback (kills static 100k CU fingerprint!).
+                        let cu_price = self.fetch_helius_priority_fee_micro_lamports();
+                        let retry_cu: u32 = 115_000 + ((OsRng.next_u32() % 51) * 1_000);
                         let retry_fee = compute_helius_deposit_total_fee(retry_cu, cu_price)?;
                         if fresh_bal >= retry_fee.saturating_add(100_000) {
+                            let retry_amt = compute_quantized_helius_deposit_lamports(fresh_bal, retry_fee)?;
                             let bh_retry = self.latest_sol_blockhash()?;
-                            let (retry_tx, retry_net, retry_sig) = build_signed_helius_sol_deposit_tx(
+                            let (retry_tx, retry_net, retry_sig) = build_signed_helius_sol_deposit_tx_exact(
                                 &exit_key,
                                 &bh_retry,
                                 fresh_bal,
+                                retry_amt,
                                 dest_sol_addr,
                                 &verified_reg.owner_hash,
+                                true,
                                 retry_cu,
                                 cu_price,
                             )?;

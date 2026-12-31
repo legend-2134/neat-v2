@@ -443,11 +443,179 @@ pub fn compute_helius_deposit_total_fee(cu_limit: u32, cu_price_micro_lamports: 
         .ok_or("helius_fee_overflow")
 }
 
-/// Build a signed 3-instruction Solana transaction matching upstream Helius SDK shape:
-///   Ix 0: `ComputeBudget::SetComputeUnitLimit(cu_limit)`
-///   Ix 1: `ComputeBudget::SetComputeUnitPrice(cu_price_micro_lamports)`
-///   Ix 2: Helius Privacy Ring proofless Native SOL `deposit` (`tag = 15`, 78 bytes)
-/// Deposits `deposit_lamports - total_fee` so the exit EOA drains cleanly to exact `0` lamports.
+/// Computes a human-rounded Helius deposit amount (0.01 SOL step for >= 0.05 SOL; 0.005 SOL step
+/// for 0.02..0.05 SOL) leaving a realistic rent-exempt non-zero post-balance (`>= 0.00089088 SOL`)
+/// on the exit EOA — killing BOTH the 9-decimal dust-free sweep fingerprint (`0.095813079 SOL`)
+/// AND the `postBal == 0` virgin-EOA drain fingerprint!
+pub fn compute_quantized_helius_deposit_lamports(
+    available_lamports: u64,
+    total_fee: u64,
+) -> Result<u64, &'static str> {
+    if available_lamports < total_fee.saturating_add(100_000) {
+        return Err("helius_deposit_too_small");
+    }
+    let step: u64 = if available_lamports >= 50_000_000 {
+        10_000_000 // 0.01 SOL clean human denomination (max residual ~0.0109 SOL)
+    } else if available_lamports >= 20_000_000 {
+        5_000_000 // 0.005 SOL clean human denomination
+    } else {
+        return Ok(available_lamports - total_fee);
+    };
+    let max_with_rent = available_lamports
+        .saturating_sub(total_fee)
+        .saturating_sub(SOLANA_RENT_EXEMPT_MIN_LAMPORTS);
+    let rounded = (max_with_rent / step) * step;
+    if rounded >= step {
+        Ok(rounded)
+    } else {
+        Ok(available_lamports - total_fee)
+    }
+}
+
+/// Build a signed Helius Privacy Ring proofless Native SOL `deposit` (`tag = 15`, 78 bytes).
+/// - When `include_compute_budget == false`: emits an EXACT **1-instruction legacy tx** (`ix=1`,
+///   `ring1GaL` only, `fee = 5,000` lamports) matching organic mainnet Helius SDK deposits!
+/// - When `include_compute_budget == true`: emits 3-instruction ComputeBudget + Deposit tx
+///   (used only on congestion retry with randomized `cu_limit`).
+pub fn build_signed_helius_sol_deposit_tx_exact(
+    payer: &JobSolIngressKey,
+    recent_blockhash: &[u8; 32],
+    available_lamports: u64,
+    explicit_deposit_lamports: u64,
+    recipient_sol_addr: &str,
+    owner_hash: &[u8; 32],
+    include_compute_budget: bool,
+    cu_limit: u32,
+    cu_price_micro_lamports: u64,
+) -> Result<(Vec<u8>, u64, String), &'static str> {
+    let total_fee = if include_compute_budget {
+        compute_helius_deposit_total_fee(cu_limit, cu_price_micro_lamports)?
+    } else {
+        SOLANA_BASE_TX_FEE_LAMPORTS
+    };
+    if explicit_deposit_lamports < 100_000 {
+        return Err("helius_deposit_too_small");
+    }
+    let required = explicit_deposit_lamports
+        .checked_add(total_fee)
+        .ok_or("helius_fee_overflow")?;
+    if available_lamports < required {
+        return Err("helius_deposit_too_small");
+    }
+    let remainder = available_lamports - required;
+    // Never leave an unspendable sub-rent dust balance (Solana rejects 0 < postBal < rent_exempt_min)
+    if remainder > 0 && remainder < SOLANA_RENT_EXEMPT_MIN_LAMPORTS {
+        return Err("helius_remainder_below_rent_exempt");
+    }
+    if *owner_hash == [0u8; 32] || *owner_hash >= crate::pq_crypto::BN254_SCALAR_ORDER_BE {
+        return Err("helius_owner_hash_non_canonical");
+    }
+    let recipient_pk = decode_solana_pubkey(recipient_sol_addr)?;
+    let tree_pk = decode_solana_pubkey(HELIUS_STATE_TREE_ADDR)?;
+    let sol_if_pk = decode_solana_pubkey(HELIUS_SOL_INTERFACE_ADDR)?;
+    let spp_pk = decode_solana_pubkey(HELIUS_SPR_PROGRAM_ID)?;
+
+    let mut ix_data = Vec::with_capacity(78);
+    ix_data.push(HELIUS_IX_TAG_DEPOSIT); // 15
+    ix_data.push(1); // assets.len = 1
+    ix_data.push(0); // DepositAssetKind::Sol
+    ix_data.push(1); // deposits.len = 1
+    ix_data.push(0); // asset_index = 0
+    ix_data.extend_from_slice(&recipient_pk); // canonical view_tag for registered Solana owner
+    ix_data.extend_from_slice(owner_hash); // owner = canonical BN254 owner_hash
+    ix_data.extend_from_slice(&explicit_deposit_lamports.to_le_bytes()); // amount
+    ix_data.push(0); // memo = None
+    debug_assert_eq!(ix_data.len(), 78);
+
+    let mut msg = Vec::with_capacity(3 + 1 + 6 * 32 + 32 + 1 + 32 + 90);
+    if !include_compute_budget {
+        // Organic 1-instruction Helius Deposit tx (`fee = 5,000` lamports, ZERO ComputeBudget fingerprint!):
+        //   [0] payer (writable signer)
+        //   [1] tree (writable non-signer)
+        //   [2] sol_interface (writable non-signer)
+        //   [3] system_program (readonly non-signer)
+        //   [4] spp_program (readonly non-signer)
+        let keys = [
+            payer.pubkey_bytes,
+            tree_pk,
+            sol_if_pk,
+            SOLANA_SYSTEM_PROGRAM_ID,
+            spp_pk,
+        ];
+        // Header: num_required_signatures=1, num_readonly_signed=0, num_readonly_unsigned=2
+        msg.push(1);
+        msg.push(0);
+        msg.push(2);
+        push_short_vec_u16(&mut msg, keys.len());
+        for k in &keys {
+            msg.extend_from_slice(k);
+        }
+        msg.extend_from_slice(recent_blockhash);
+        push_short_vec_u16(&mut msg, 1);
+        // Ix 0: Helius Privacy Ring Deposit (`spp_program` idx 4)
+        msg.push(4);
+        push_short_vec_u16(&mut msg, 5);
+        msg.push(1);
+        msg.push(0);
+        msg.push(4);
+        msg.push(3);
+        msg.push(2);
+        push_short_vec_u16(&mut msg, ix_data.len());
+        msg.extend_from_slice(&ix_data);
+    } else {
+        let cb_pk = decode_solana_pubkey(SOLANA_COMPUTE_BUDGET_PROGRAM_ID)?;
+        let keys = [
+            payer.pubkey_bytes,
+            tree_pk,
+            sol_if_pk,
+            SOLANA_SYSTEM_PROGRAM_ID,
+            spp_pk,
+            cb_pk,
+        ];
+        // Header: num_required_signatures=1, num_readonly_signed=0, num_readonly_unsigned=3
+        msg.push(1);
+        msg.push(0);
+        msg.push(3);
+        push_short_vec_u16(&mut msg, keys.len());
+        for k in &keys {
+            msg.extend_from_slice(k);
+        }
+        msg.extend_from_slice(recent_blockhash);
+        push_short_vec_u16(&mut msg, 3);
+        // Ix 0: ComputeBudget::SetComputeUnitLimit (tag 2, u32 LE)
+        msg.push(5);
+        push_short_vec_u16(&mut msg, 0);
+        push_short_vec_u16(&mut msg, 5);
+        msg.push(2u8);
+        msg.extend_from_slice(&cu_limit.to_le_bytes());
+        // Ix 1: ComputeBudget::SetComputeUnitPrice (tag 3, u64 LE)
+        msg.push(5);
+        push_short_vec_u16(&mut msg, 0);
+        push_short_vec_u16(&mut msg, 9);
+        msg.push(3u8);
+        msg.extend_from_slice(&cu_price_micro_lamports.to_le_bytes());
+        // Ix 2: Helius Privacy Ring Deposit (`spp_program` idx 4)
+        msg.push(4);
+        push_short_vec_u16(&mut msg, 5);
+        msg.push(1);
+        msg.push(0);
+        msg.push(4);
+        msg.push(3);
+        msg.push(2);
+        push_short_vec_u16(&mut msg, ix_data.len());
+        msg.extend_from_slice(&ix_data);
+    }
+
+    let sig = payer.signing_key().sign(&msg).to_bytes();
+    let sig_b58 = bs58::encode(sig).into_string();
+    let mut tx = Vec::with_capacity(1 + 64 + msg.len());
+    push_short_vec_u16(&mut tx, 1);
+    tx.extend_from_slice(&sig);
+    tx.extend_from_slice(&msg);
+    Ok((tx, explicit_deposit_lamports, sig_b58))
+}
+
+/// Build a signed 3-instruction Solana transaction (backwards-compatible sweep helper).
 pub fn build_signed_helius_sol_deposit_tx(
     payer: &JobSolIngressKey,
     recent_blockhash: &[u8; 32],
@@ -461,92 +629,17 @@ pub fn build_signed_helius_sol_deposit_tx(
     if deposit_lamports < total_fee.saturating_add(100_000) {
         return Err("helius_deposit_too_small");
     }
-    if *owner_hash == [0u8; 32] || *owner_hash >= crate::pq_crypto::BN254_SCALAR_ORDER_BE {
-        return Err("helius_owner_hash_non_canonical");
-    }
-    let recipient_pk = decode_solana_pubkey(recipient_sol_addr)?;
-    let tree_pk = decode_solana_pubkey(HELIUS_STATE_TREE_ADDR)?;
-    let sol_if_pk = decode_solana_pubkey(HELIUS_SOL_INTERFACE_ADDR)?;
-    let spp_pk = decode_solana_pubkey(HELIUS_SPR_PROGRAM_ID)?;
-    let cb_pk = decode_solana_pubkey(SOLANA_COMPUTE_BUDGET_PROGRAM_ID)?;
-    let net_lamports = deposit_lamports - total_fee;
-
-    // Legacy Solana Message account key ordering:
-    //   [0] payer (writable signer)
-    //   [1] tree (writable non-signer)
-    //   [2] sol_interface (writable non-signer)
-    //   [3] system_program (readonly non-signer)
-    //   [4] spp_program (readonly non-signer)
-    //   [5] compute_budget_program (readonly non-signer)
-    let keys = [
-        payer.pubkey_bytes,
-        tree_pk,
-        sol_if_pk,
-        SOLANA_SYSTEM_PROGRAM_ID,
-        spp_pk,
-        cb_pk,
-    ];
-
-    let mut ix_data = Vec::with_capacity(78);
-    ix_data.push(HELIUS_IX_TAG_DEPOSIT); // 15
-    ix_data.push(1); // assets.len = 1
-    ix_data.push(0); // DepositAssetKind::Sol
-    ix_data.push(1); // deposits.len = 1
-    ix_data.push(0); // asset_index = 0
-    ix_data.extend_from_slice(&recipient_pk); // view_tag = recipient Solana pubkey
-    ix_data.extend_from_slice(owner_hash); // owner = canonical BN254 owner_hash
-    ix_data.extend_from_slice(&net_lamports.to_le_bytes()); // amount
-    ix_data.push(0); // memo = None
-    debug_assert_eq!(ix_data.len(), 78);
-
-    let mut msg = Vec::with_capacity(3 + 1 + 6 * 32 + 32 + 1 + 32 + 90);
-    // Header: num_required_signatures=1, num_readonly_signed=0, num_readonly_unsigned=3
-    msg.push(1);
-    msg.push(0);
-    msg.push(3);
-
-    push_short_vec_u16(&mut msg, keys.len());
-    for k in &keys {
-        msg.extend_from_slice(k);
-    }
-    msg.extend_from_slice(recent_blockhash);
-
-    // 3 instructions: SetComputeUnitLimit, SetComputeUnitPrice, Helius Deposit
-    push_short_vec_u16(&mut msg, 3);
-
-    // Ix 0: ComputeBudget::SetComputeUnitLimit (tag 2, u32 LE)
-    msg.push(5); // compute_budget_program idx
-    push_short_vec_u16(&mut msg, 0); // 0 accounts
-    push_short_vec_u16(&mut msg, 5);
-    msg.push(2u8);
-    msg.extend_from_slice(&cu_limit.to_le_bytes());
-
-    // Ix 1: ComputeBudget::SetComputeUnitPrice (tag 3, u64 LE)
-    msg.push(5); // compute_budget_program idx
-    push_short_vec_u16(&mut msg, 0); // 0 accounts
-    push_short_vec_u16(&mut msg, 9);
-    msg.push(3u8);
-    msg.extend_from_slice(&cu_price_micro_lamports.to_le_bytes());
-
-    // Ix 2: Helius Privacy Ring Deposit (`spp_program` idx 4)
-    // Accounts: [tree (1), depositor (0), spp_program (4), system_program (3), sol_interface (2)]
-    msg.push(4);
-    push_short_vec_u16(&mut msg, 5);
-    msg.push(1);
-    msg.push(0);
-    msg.push(4);
-    msg.push(3);
-    msg.push(2);
-    push_short_vec_u16(&mut msg, ix_data.len());
-    msg.extend_from_slice(&ix_data);
-
-    let sig = payer.signing_key().sign(&msg).to_bytes();
-    let sig_b58 = bs58::encode(sig).into_string();
-    let mut tx = Vec::with_capacity(1 + 64 + msg.len());
-    push_short_vec_u16(&mut tx, 1);
-    tx.extend_from_slice(&sig);
-    tx.extend_from_slice(&msg);
-    Ok((tx, net_lamports, sig_b58))
+    build_signed_helius_sol_deposit_tx_exact(
+        payer,
+        recent_blockhash,
+        deposit_lamports,
+        deposit_lamports - total_fee,
+        recipient_sol_addr,
+        owner_hash,
+        true,
+        cu_limit,
+        cu_price_micro_lamports,
+    )
 }
 
 /// Build a signed compliance-abort refund transaction returning `100%` of `deposit_lamports - 5000`

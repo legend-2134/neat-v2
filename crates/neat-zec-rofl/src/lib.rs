@@ -594,7 +594,9 @@ mod tests {
         };
         use crate::pq_crypto::{parse_helius_owner_hash_hex, BN254_SCALAR_ORDER_BE};
         use crate::sol_splitter::{
-            build_signed_helius_sol_deposit_tx, compute_helius_deposit_total_fee,
+            build_signed_helius_sol_deposit_tx, build_signed_helius_sol_deposit_tx_exact,
+            compute_helius_deposit_total_fee, compute_quantized_helius_deposit_lamports,
+            SOLANA_BASE_TX_FEE_LAMPORTS, SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
             decode_solana_pubkey, HELIUS_DEFAULT_CU_PRICE_MICRO_LAMPORTS, HELIUS_DEPOSIT_CU_LIMIT,
             HELIUS_IX_TAG_DEPOSIT,
         };
@@ -653,6 +655,36 @@ mod tests {
         assert!(!sig_b58.is_empty());
         assert_eq!(tx[tx.len() - 78], HELIUS_IX_TAG_DEPOSIT);
         assert_eq!(tx[tx.len() - 1], 0); // memo = None
+
+        // 2b. v4.6.0 Organic 1-instruction Helius deposit tx + human-rounded SOL quantization (non-zero rent-exempt postBal)
+        let q1 = compute_quantized_helius_deposit_lamports(95_820_579, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
+        assert_eq!(q1, 90_000_000); // 0.09 SOL clean round deposit, leaving 0.005815579 SOL (>= rent-exempt!)
+        assert!(95_820_579 - q1 - SOLANA_BASE_TX_FEE_LAMPORTS >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS);
+        let q2 = compute_quantized_helius_deposit_lamports(50_500_000, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
+        assert_eq!(q2, 40_000_000); // steps down to preserve rent-exempt remainder!
+        assert!(50_500_000 - q2 - SOLANA_BASE_TX_FEE_LAMPORTS >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS);
+        let q3 = compute_quantized_helius_deposit_lamports(1_547_312_000, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
+        assert_eq!(q3, 1_540_000_000);
+        let (org_tx, org_net, org_sig) = build_signed_helius_sol_deposit_tx_exact(
+            &exit_key,
+            &bh,
+            95_820_579,
+            q1,
+            REAL_SOL_DEST,
+            &oh,
+            false, // 1-instruction organic Helius tx (ZERO ComputeBudget ixs!)
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(org_net, 90_000_000);
+        assert!(!org_sig.is_empty());
+        assert!(org_tx.len() < tx.len()); // strictly smaller than 3-ix ComputeBudget tx
+        assert_eq!(org_tx[org_tx.len() - 78], HELIUS_IX_TAG_DEPOSIT);
+        // Header after 1 + 64 sig bytes: [1, 0, 2, 5 (keys)]
+        assert_eq!(&org_tx[65..69], &[1, 0, 2, 5]);
+        // Instruction count immediately after 5*32 keys + 32 blockhash = 69 + 192 = 261
+        assert_eq!(org_tx[261], 1); // EXACTLY 1 instruction (`ring1GaL` only)!
 
         // 3. Payload validation allows exit_to_helius_ring ONLY on SolZecSol (v2), keeps legacy v4.4.0 compat, & rejects unknown fields
         let rec_kp = derive_hybrid_pq_keypair(&[0x55u8; 32]).unwrap();
