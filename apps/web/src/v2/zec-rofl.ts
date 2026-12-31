@@ -34,7 +34,7 @@ function bytesToHex(bytes: Uint8Array): string {
 
 export type ZecRouteMode = "sol_to_zec" | "sol_zec_sol";
 
-export const NEAT_FEE_ROUTER_PROGRAM_ID = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
+export const NEAT_FEE_ROUTER_PROGRAM_ID = "4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY";
 export const NEAT_ZEC_FEE_BPS = 50; // 0.25% Treasury + 0.25% $Neat Burn (immutable Solana SBF!)
 export const OMNI_ZEC_SOL_MINT = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";

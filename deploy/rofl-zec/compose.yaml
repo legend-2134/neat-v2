@@ -3,7 +3,7 @@
 
 services:
   neat-zec-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:918d5bbe4492244cb369e3567290d36fa62b57bac04163daac5d517514781572"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:59734e5c0ac1fb8f115518b0679cc71039f3e9b807259003fbd82042ec737001"
     platform: linux/amd64
     user: "0:0"
     restart: always

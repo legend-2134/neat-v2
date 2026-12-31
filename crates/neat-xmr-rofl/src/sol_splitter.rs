@@ -13,15 +13,17 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Immutable Neat Solana Treasury address (`15 bps` = `0.15%`).
+/// Immutable, OtterSec-verified Solana SBF 0.50% Fee Router (embedded security.txt, `Authority: none`).
+pub const NEAT_FEE_ROUTER_PROGRAM_ID: &str = "4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY";
+/// Immutable Neat Solana Treasury address (`25 bps` = `0.25%`).
 pub const NEAT_TREASURY_SOL_ADDR: &str = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
-/// Immutable `$Neat` SPL automated buy-and-burn collector address (`15 bps` = `0.15%`).
+/// Immutable `$Neat` SPL automated buy-and-burn collector address (`25 bps` = `0.25%`).
 pub const NEAT_BURN_COLLECTOR_SOL_ADDR: &str = "4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k";
 /// Solana System Program ID (`11111111111111111111111111111111` = 32 zero bytes).
 pub const SOLANA_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 
-pub const NEAT_TREASURY_FEE_BPS: u64 = 15;
-pub const NEAT_BURN_FEE_BPS: u64 = 15;
+pub const NEAT_TREASURY_FEE_BPS: u64 = 25;
+pub const NEAT_BURN_FEE_BPS: u64 = 25;
 pub const SOLANA_BASE_TX_FEE_LAMPORTS: u64 = 5_000;
 /// Solana 0-byte System Account rent-exempt minimum (`~0.000891 SOL`).
 /// Both `NEAT_TREASURY_SOL_ADDR` and `NEAT_BURN_COLLECTOR_SOL_ADDR` MUST remain funded above this
@@ -46,18 +48,20 @@ pub fn compute_sol_fee_split(deposit_lamports: u64) -> Result<SolFeeSplitAllocat
     if deposit_lamports < MIN_SPLIT_DEPOSIT_LAMPORTS {
         return Err("deposit_below_minimum");
     }
+    let route_amount = deposit_lamports
+        .checked_sub(SOLANA_BASE_TX_FEE_LAMPORTS)
+        .ok_or("deposit_insufficient_for_fees")?;
     let treasury_lamports =
-        ((deposit_lamports as u128 * NEAT_TREASURY_FEE_BPS as u128) / 10_000u128) as u64;
+        ((route_amount as u128 * NEAT_TREASURY_FEE_BPS as u128) / 10_000u128) as u64;
     let burn_lamports =
-        ((deposit_lamports as u128 * NEAT_BURN_FEE_BPS as u128) / 10_000u128) as u64;
-    let total_deduction = treasury_lamports
+        ((route_amount as u128 * NEAT_BURN_FEE_BPS as u128) / 10_000u128) as u64;
+    let total_fee = treasury_lamports
         .checked_add(burn_lamports)
-        .and_then(|v| v.checked_add(SOLANA_BASE_TX_FEE_LAMPORTS))
         .ok_or("fee_overflow")?;
-    if deposit_lamports <= total_deduction {
+    if route_amount <= total_fee {
         return Err("deposit_insufficient_for_fees");
     }
-    let forward_lamports = deposit_lamports - total_deduction;
+    let forward_lamports = route_amount - total_fee;
     Ok(SolFeeSplitAllocation {
         deposit_lamports,
         treasury_lamports,
@@ -262,21 +266,77 @@ pub fn build_signed_sol_fee_split_tx_with_sinks(
     Ok((tx, alloc))
 }
 
-/// Convenience wrapper using canonical `NEAT_TREASURY_SOL_ADDR` + `NEAT_BURN_COLLECTOR_SOL_ADDR`.
+/// Build a signed legacy Solana transaction invoking the immutable on-chain SBF `neat-fee-router`
+/// (`4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY`, OtterSec-verified, embedded security.txt, `Authority: none`),
+/// atomically splitting `0.50%` (`25 bps` Treasury + `25 bps` `$Neat` Burn) and forwarding `99.50%`
+/// to `forward_dest_addr`.
+fn build_fee_router_sbf_tx(
+    payer: &JobSolIngressKey,
+    recent_blockhash: &[u8; 32],
+    amount_lamports: u64,
+    forward_dest: [u8; 32],
+) -> Result<Vec<u8>, &'static str> {
+    let prog_id = decode_solana_pubkey(NEAT_FEE_ROUTER_PROGRAM_ID)?;
+    let treasury = decode_solana_pubkey(NEAT_TREASURY_SOL_ADDR)?;
+    let burn = decode_solana_pubkey(NEAT_BURN_COLLECTOR_SOL_ADDR)?;
+    if forward_dest == treasury
+        || forward_dest == burn
+        || forward_dest == payer.pubkey_bytes
+        || forward_dest == SOLANA_SYSTEM_PROGRAM_ID
+        || forward_dest == prog_id
+    {
+        return Err("forward_dest_collides_with_fee_sink");
+    }
+    let keys: Vec<[u8; 32]> = vec![
+        payer.pubkey_bytes,
+        treasury,
+        burn,
+        forward_dest,
+        SOLANA_SYSTEM_PROGRAM_ID,
+        prog_id,
+    ];
+    let mut msg = Vec::with_capacity(128 + keys.len() * 32 + 32);
+    msg.push(1);
+    msg.push(0);
+    msg.push(2);
+    push_short_vec_u16(&mut msg, keys.len());
+    for k in &keys {
+        msg.extend_from_slice(k);
+    }
+    msg.extend_from_slice(recent_blockhash);
+    push_short_vec_u16(&mut msg, 1);
+    msg.push(5); // prog_idx
+    push_short_vec_u16(&mut msg, 5);
+    msg.push(0);
+    msg.push(1);
+    msg.push(2);
+    msg.push(3);
+    msg.push(4);
+    push_short_vec_u16(&mut msg, 9);
+    msg.push(1u8);
+    msg.extend_from_slice(&amount_lamports.to_le_bytes());
+
+    let sig = payer.signing_key().sign(&msg).to_bytes();
+    let mut tx = Vec::with_capacity(1 + 64 + msg.len());
+    push_short_vec_u16(&mut tx, 1);
+    tx.extend_from_slice(&sig);
+    tx.extend_from_slice(&msg);
+    Ok(tx)
+}
+
+/// Convenience wrapper invoking the immutable on-chain `neat-fee-router` SBF program (`0.25%` Treasury
+/// + `0.25%` `$Neat` Burn + `99.50%` forwarded atomically to `forward_dest_addr`).
 pub fn build_signed_sol_fee_split_tx(
     payer: &JobSolIngressKey,
     recent_blockhash: &[u8; 32],
     deposit_lamports: u64,
     forward_dest_addr: &str,
 ) -> Result<(Vec<u8>, SolFeeSplitAllocation), &'static str> {
-    build_signed_sol_fee_split_tx_with_sinks(
-        payer,
-        recent_blockhash,
-        deposit_lamports,
-        NEAT_TREASURY_SOL_ADDR,
-        NEAT_BURN_COLLECTOR_SOL_ADDR,
-        forward_dest_addr,
-    )
+    let alloc = compute_sol_fee_split(deposit_lamports)?;
+    let forward = decode_solana_pubkey(forward_dest_addr)?;
+    let route_amount = deposit_lamports.saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS);
+    let tx = build_fee_router_sbf_tx(payer, recent_blockhash, route_amount, forward)?;
+    Ok((tx, alloc))
 }
 
 /// Build a clean single-output `Wallet B` payout transaction with ZERO static Neat fee-sink tags

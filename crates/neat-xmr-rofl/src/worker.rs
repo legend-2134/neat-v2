@@ -79,6 +79,52 @@ pub struct TrackedMoneroOutput {
     pub is_coinbase: bool,
 }
 
+/// Crash-safe live Mode B (`SOL -> XMR -> Subaddress Churn -> Reverse PTLC XMR->LTC -> 1Click SOL`) state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeBLiveExitState {
+    pub lease_epoch: u64,
+    pub wal_state_hash: [u8; 32],
+    pub redeemed_xmr_piconero: u128,
+    pub dest_solana_wallet: String,
+    #[serde(default)]
+    pub churn_subaddr: String,
+    #[serde(default)]
+    pub churn_txid: String,
+    #[serde(default)]
+    pub churn_min_height: u64,
+    #[serde(default)]
+    pub exit_not_before_unix: u64,
+    #[serde(default)]
+    pub exit_xmr_piconero: u128,
+    #[serde(default)]
+    pub exit_bid_id: String,
+    #[serde(default)]
+    pub exit_bid_pending_offer_id: String,
+    #[serde(default)]
+    pub exit_bid_placed_unix: u64,
+    #[serde(default)]
+    pub exit_maker_addr: String,
+    #[serde(default)]
+    pub exit_ltc_expected_atomic: u128,
+    #[serde(default)]
+    pub failed_exit_makers: Vec<String>,
+    #[serde(default)]
+    pub exit_bid_attempts: u32,
+    #[serde(default)]
+    pub oneclick_out_ltc_dep: String,
+    #[serde(default)]
+    pub oneclick_out_send_atomic: u128,
+    #[serde(default)]
+    pub oneclick_out_txid: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveModeBStepResult {
+    Waiting,
+    Progressed,
+    Completed,
+}
+
 /// Persisted, enclave-sealed step cursor enabling 100% crash-safe, idempotent resume across
 /// restarts & replica failover without ever double-spending or overwriting an on-chain WAL (C1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +200,7 @@ pub enum JobStepCursor {
         wal_state_hash: [u8; 32],
         expected_sol_lamports: u64,
     },
+    ModeBLiveExit(ModeBLiveExitState),
     PendingFinalize {
         lease_epoch: u64,
         final_status: u8,
@@ -174,6 +221,7 @@ impl JobStepCursor {
             | Self::ModeBExitSwapped { lease_epoch, .. }
             | Self::ModeBResidualHandled { lease_epoch, .. }
             | Self::PendingFinalize { lease_epoch, .. } => Some(*lease_epoch),
+            Self::ModeBLiveExit(st) => Some(st.lease_epoch),
         }
     }
 
@@ -307,6 +355,10 @@ impl JobStepCursor {
                 wal_state_hash,
                 expected_sol_lamports,
             },
+            Self::ModeBLiveExit(mut st) => {
+                st.lease_epoch = new_epoch;
+                Self::ModeBLiveExit(st)
+            }
             Self::PendingFinalize {
                 final_status,
                 completed_epoch,
@@ -559,6 +611,22 @@ pub trait BasicSwapExecutionDriver {
         residual_output: &TrackedMoneroOutput,
         dest_xmr_address: &str,
     ) -> Result<MoneroTxHygieneInput, &'static str>;
+
+    /// Returns true on live BasicSwap drivers that execute real on-chain Mode B churn + reverse
+    /// `XMR -> LTC` PTLC + `LTC -> SOL` 1Click settlement via `advance_live_mode_b_exit`.
+    fn supports_live_mode_b_exit(&self) -> bool {
+        false
+    }
+
+    /// Advances live Mode B exit by one crash-safe step.
+    fn advance_live_mode_b_exit(
+        &mut self,
+        _job_id: &[u8; 32],
+        _state: &mut ModeBLiveExitState,
+        _now_unix: u64,
+    ) -> Result<LiveModeBStepResult, &'static str> {
+        Err("live_mode_b_exit_unsupported")
+    }
 }
 
 /// Choose a disjoint Mode B exit bridge coin (`exit != entry`), never repeating the entry asset.
@@ -1162,15 +1230,18 @@ pub fn advance_xmr_job_step<
                 }
             }
 
-            // For Mode A, verify BasicSwap actually completed the 10-conf XMR sweep BEFORE completing!
-            if job.mode == XmrRouteMode::SolToXmr && !basicswap.is_swap_completed(&bid_id) {
+            // Verify BasicSwap actually completed the 10-conf XMR sweep BEFORE advancing Mode A or live Mode B!
+            if (job.mode == XmrRouteMode::SolToXmr
+                || (job.mode == XmrRouteMode::SolXmrSol && basicswap.supports_live_mode_b_exit()))
+                && !basicswap.is_swap_completed(&bid_id)
+            {
                 return Ok(JobStepOutcome::WaitingForCounterpartyLock);
             }
 
             match job.mode {
                 XmrRouteMode::SolToXmr => {
                     // Do NOT fire an unbatched `renew_lease` right at Mode A completion — proactive
-                    // renewal in main.rs keeps the lease alive across the 15-min UTC flush (fixes P0-8!).
+                    // renewal in main.rs keeps the lease alive across the coarse UTC flush (fixes P0-8!).
                     let user_xmr = job
                         .dest_xmr_address
                         .as_deref()
@@ -1184,7 +1255,12 @@ pub fn advance_xmr_job_step<
                     })
                 }
                 XmrRouteMode::SolXmrSol => {
-                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
+                    let dest_sol = job
+                        .dest_solana_wallet
+                        .as_deref()
+                        .ok_or("missing_dest_solana_wallet")?
+                        .trim()
+                        .to_string();
                     // Mode B redeems STRICTLY to an enclave-held job subaddress (Claude C2)
                     let enclave_subaddr = basicswap.derive_enclave_job_subaddress(&job_id)?;
                     if validate_mainnet_monero_address(&enclave_subaddr)?
@@ -1193,6 +1269,32 @@ pub fn advance_xmr_job_step<
                         return Err("enclave_redeem_must_be_mainnet_subaddress");
                     }
                     let redeemed = basicswap.complete_atomic_swap(&bid_id, &enclave_subaddr)?;
+                    if basicswap.supports_live_mode_b_exit() {
+                        return Ok(JobStepOutcome::Progressed {
+                            next_cursor: JobStepCursor::ModeBLiveExit(ModeBLiveExitState {
+                                lease_epoch,
+                                wal_state_hash,
+                                redeemed_xmr_piconero: redeemed.balance_piconero,
+                                dest_solana_wallet: dest_sol,
+                                churn_subaddr: String::new(),
+                                churn_txid: String::new(),
+                                churn_min_height: 0,
+                                exit_not_before_unix: 0,
+                                exit_xmr_piconero: 0,
+                                exit_bid_id: String::new(),
+                                exit_bid_pending_offer_id: String::new(),
+                                exit_bid_placed_unix: 0,
+                                exit_maker_addr: String::new(),
+                                exit_ltc_expected_atomic: 0,
+                                failed_exit_makers: Vec::new(),
+                                exit_bid_attempts: 0,
+                                oneclick_out_ltc_dep: String::new(),
+                                oneclick_out_send_atomic: 0,
+                                oneclick_out_txid: String::new(),
+                            }),
+                        });
+                    }
+                    sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
                     isolation.bind_output_to_job(job_id, redeemed.global_rct_idx)?;
 
                     let total_hops = random_u64_inclusive(
@@ -1497,6 +1599,28 @@ pub fn advance_xmr_job_step<
                 final_status: XMR_STATUS_COMPLETED,
                 wal_state_hash: Some(wal_state_hash),
             })
+        }
+
+        JobStepCursor::ModeBLiveExit(mut st) => {
+            match basicswap.advance_live_mode_b_exit(&job_id, &mut st, ctx.sapphire_now_unix)? {
+                LiveModeBStepResult::Waiting => Ok(JobStepOutcome::WaitingForEgressSol),
+                LiveModeBStepResult::Progressed => Ok(JobStepOutcome::Progressed {
+                    next_cursor: JobStepCursor::ModeBLiveExit(st),
+                }),
+                LiveModeBStepResult::Completed => {
+                    finalizer.push(
+                        job_id,
+                        st.lease_epoch,
+                        XMR_STATUS_COMPLETED,
+                        ctx.sapphire_now_unix,
+                    );
+                    Ok(JobStepOutcome::ReadyToFinalize {
+                        lease_epoch: st.lease_epoch,
+                        final_status: XMR_STATUS_COMPLETED,
+                        wal_state_hash: Some(st.wal_state_hash),
+                    })
+                }
+            }
         }
 
         JobStepCursor::PendingFinalize {

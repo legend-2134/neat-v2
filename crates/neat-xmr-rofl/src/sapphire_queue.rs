@@ -10,7 +10,7 @@ pub const XMR_STATUS_PENDING: u8 = 1;
 pub const XMR_STATUS_COMPLETED: u8 = 2;
 pub const XMR_STATUS_ABORTED_TO_ORIGIN: u8 = 3;
 
-pub const XMR_FINALIZE_EPOCH_SECS: u64 = 900; // 15-min UTC boundary
+pub const XMR_FINALIZE_EPOCH_SECS: u64 = 7_200; // 2-hour UTC boundary (kills Sapphire archive wave oracle)
 pub const XMR_BATCH_FINALIZE_MAX_ITEMS: usize = 8;
 pub const XMR_UNFUNDED_TTL_SECS: u64 = 7_200; // 2h unfunded job expiry
 

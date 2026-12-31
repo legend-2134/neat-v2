@@ -6,7 +6,7 @@ namespace NeatV2
 # Neat v4.3 Zcash Ironwood + Immutable Solana SBF Fee Router Formal Verification
 
 Zero-`sorry` Lean 4 machine-checked proofs covering:
-1. Immutable Solana SBF Fee Router (`FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR`, `Authority: none`, 0.50% = 25 bps Treasury + 25 bps `$Neat` Auto-Burn).
+1. Immutable Solana SBF Fee Router (`4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY`, OtterSec Verified, On-Chain `security.txt`, `Authority: none`, 0.50% = 25 bps Treasury + 25 bps `$Neat` Auto-Burn).
 2. `neat-zec-rofl` v4.3 exit planner (`u8` non-truncation above 1.28 ZEC, shielded conservation, non-draining residual).
 3. Shared 30-minute UTC dwell epoch + 60-minute full overlap + 1–100 multi-wallet `30–40m` stagger separation.
 4. Claude-audited crash-safety guards: pre-broadcast marker double-send prevention (`3600s` cooldown + fail-closed `value_transfers`) and post-refund confirmation gating (no premature leg shrinking).

@@ -315,20 +315,24 @@ async fn main() -> ExitCode {
                                 continue;
                             }
 
-                            // Proactive lease renewal strictly when we own the active epoch
-                            if let Some(local_ep) = cur.lease_epoch() {
-                                if local_ep == hdr.lease_epoch && hdr.lease_expires_at <= sapphire_now + 600 {
-                                    if hdr.lease_expires_at > sapphire_now {
-                                        let _ = sap_mut.renew_lease(&jid, local_ep, DEFAULT_LEASE_SECS);
-                                    } else if let Ok(new_ep) =
-                                        sap_mut.claim_lease(&jid, hdr.lease_epoch, DEFAULT_LEASE_SECS)
-                                    {
-                                        hdr.lease_epoch = new_ep;
-                                        finalizer.update_epoch(&jid, new_ep);
-                                        if let Ok(mut g) = cursors_bg.lock() {
-                                            if let Some(c) = g.remove(&jid) {
-                                                g.insert(jid, c.with_updated_lease_epoch(new_ep));
-                                                let _ = store_bg.save(&g);
+                            // Proactive lease renewal strictly when we own the active epoch AND job is still active
+                            // (PendingFinalize never needs renewLease because batchFinalize only checks leaseEpoch;
+                            // skipping renewal in PendingFinalize eliminates the 1h50m renewLease side-channel!)
+                            if !matches!(cur, ZecJobCursor::PendingFinalize { .. }) {
+                                if let Some(local_ep) = cur.lease_epoch() {
+                                    if local_ep == hdr.lease_epoch && hdr.lease_expires_at <= sapphire_now + 600 {
+                                        if hdr.lease_expires_at > sapphire_now {
+                                            let _ = sap_mut.renew_lease(&jid, local_ep, DEFAULT_LEASE_SECS);
+                                        } else if let Ok(new_ep) =
+                                            sap_mut.claim_lease(&jid, hdr.lease_epoch, DEFAULT_LEASE_SECS)
+                                        {
+                                            hdr.lease_epoch = new_ep;
+                                            finalizer.update_epoch(&jid, new_ep);
+                                            if let Ok(mut g) = cursors_bg.lock() {
+                                                if let Some(c) = g.remove(&jid) {
+                                                    g.insert(jid, c.with_updated_lease_epoch(new_ep));
+                                                    let _ = store_bg.save(&g);
+                                                }
                                             }
                                         }
                                     }

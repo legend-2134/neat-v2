@@ -57,7 +57,7 @@ describe("dedicated Monero page", () => {
     }
     expect(prodHtml).not.toContain('name="robots"');
     expect(prodHtml).not.toContain("Design preview");
-    expect(prodHtml).toContain("FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR");
+    expect(prodHtml).toContain("4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY");
     expect(prodHtml).toContain("4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k");
   });
 

@@ -351,7 +351,7 @@ export async function fetchAndVerifyXmrEnclaveHealth(params: {
     basicswapReady: Boolean(j.basicswap_ready),
     supportedModes: Array.isArray(j.supported_modes) ? j.supported_modes : ["sol_to_xmr"],
     quantumShieldEnabled: Boolean(j.quantum_shield_enabled),
-    feeBpsTotal: typeof j.fee_bps_total === "number" ? j.fee_bps_total : 30,
+    feeBpsTotal: typeof j.fee_bps_total === "number" ? j.fee_bps_total : 50,
     onChainCommitmentVerified,
   };
 }
@@ -364,7 +364,7 @@ export async function submitSealedXmrSwapJob(params: {
   health: XmrEnclaveHealth;
   mode: XmrSwapDirection;
   preferredBridgeCoin: XmrBridgeCoin;
-  destXmrAddress: string;
+  destXmrAddress?: string;
   destSolanaWallet?: string;
   quantumShielded?: boolean;
   /** Optional user-bound minimum net Monero output in piconero (fixes P1-4!). */
@@ -398,7 +398,7 @@ export async function submitSealedXmrSwapJob(params: {
     job_id: jobIdHex,
     mode: params.mode,
     quantum_shielded_railgun: Boolean(params.quantumShielded),
-    dest_xmr_address: params.destXmrAddress.trim(),
+    dest_xmr_address: params.destXmrAddress?.trim() || null,
     dest_solana_wallet: params.destSolanaWallet?.trim() || null,
     user_recovery_x25519_pub_hex: bytesToHex(recoveryKp.publicKey.x25519PublicKey),
     user_recovery_mlkem768_pub_hex: bytesToHex(recoveryKp.publicKey.mlKem768PublicKey),

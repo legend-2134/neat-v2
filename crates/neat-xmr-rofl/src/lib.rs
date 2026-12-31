@@ -198,8 +198,9 @@ mod tests {
 
         let dep = 10_000_000_000u64;
         let alloc = compute_sol_fee_split(dep).unwrap();
-        assert_eq!(alloc.treasury_lamports, 15_000_000);
-        assert_eq!(alloc.burn_lamports, 15_000_000);
+        let expected_fee = ((dep - SOLANA_BASE_TX_FEE_LAMPORTS) as u128 * 25 / 10_000) as u64;
+        assert_eq!(alloc.treasury_lamports, expected_fee);
+        assert_eq!(alloc.burn_lamports, expected_fee);
         assert_eq!(
             alloc.treasury_lamports + alloc.burn_lamports + alloc.forward_lamports + alloc.tx_fee_lamports,
             dep
@@ -793,7 +794,7 @@ mod tests {
         assert_eq!(finalizer.pending_len(), 1);
         // Push a second item to also test StaleLeaseEpoch per-item reconciliation (Neon C2)
         finalizer.push([0x99u8; 32], 1, XMR_STATUS_ABORTED_TO_ORIGIN, ctx.sapphire_now_unix);
-        assert_eq!(finalizer.maybe_flush(&mut sap, ctx.sapphire_now_unix + 900).unwrap(), 2);
+        assert_eq!(finalizer.maybe_flush(&mut sap, ctx.sapphire_now_unix + crate::sapphire_queue::XMR_FINALIZE_EPOCH_SECS).unwrap(), 2);
         assert_eq!(finalizer.pending_len(), 0);
 
         // Sub-minimum clean deposit (< 0.01 SOL, >= rent floor): AwaitingDeposit -> LeaseClaimed -> clean refund!
@@ -1005,7 +1006,7 @@ mod tests {
         }
         let mut rs = RecSap(Vec::new());
         // At epoch 100 (90_000s), 0xBB (epoch 99) MUST flush even though 0xAA (epoch 100) is ahead of it!
-        assert_eq!(batcher.maybe_flush(&mut rs, 100 * 900).unwrap(), 1);
+        assert_eq!(batcher.maybe_flush(&mut rs, 100 * crate::sapphire_queue::XMR_FINALIZE_EPOCH_SECS).unwrap(), 1);
         assert_eq!(rs.0, vec![([0xBBu8; 32], 2, XMR_STATUS_COMPLETED)]);
         assert_eq!(batcher.pending_len(), 1);
     }

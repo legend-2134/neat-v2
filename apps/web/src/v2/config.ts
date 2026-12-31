@@ -39,7 +39,7 @@ export const DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE = "0x0643D4De15c50cd92FB2DdB0504e76E
 export const DEFAULT_ZEC_ROFL_APP_ID = "rofl1qrcu3e3dvemydjpl5zt9ttc4725tp7adzqe579qq";
 export const DEFAULT_ZEC_ROFL_RELAY_URL = "https://p8080.m374.opf-mainnet-rofl-55.rofl.app";
 /** Verified live immutable Solana SBF 0.50% fee router (`Authority: none`, 0.25% Treasury + 0.25% $Neat auto-burn). */
-export const NEAT_SBF_FEE_ROUTER_PROGRAM = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
+export const NEAT_SBF_FEE_ROUTER_PROGRAM = "4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY";
 export const DEFAULT_LEG1_APP_FEE_BPS = 30;
 /** Public `$Neat` SPL token mint (Tokenkeg, 6 decimals, mint/freeze authority revoked). */
 export const NEAT_TOKEN_MINT = "62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX";

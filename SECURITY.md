@@ -12,7 +12,8 @@ Please include a minimal reproducible PoC, affected commit/contract/enclave, and
 
 | Component | Network | Address / ID | Status |
 | :--- | :--- | :--- | :--- |
-| **Immutable 0.50% SBF Fee Router** | Solana Mainnet | `FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR` | Immutable (`Authority: none`) |
+| **Immutable 0.50% SBF Fee Router (v2)** | Solana Mainnet | `4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY` | OtterSec Verified ✅ · On-Chain `security.txt` · `Authority: none` |
+| **Immutable 0.50% SBF Fee Router (v1 legacy)** | Solana Mainnet | `FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR` | Immutable (`Authority: none`) |
 | **`$Neat` SPL Token** | Solana Mainnet | `62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX` | Mint & Freeze Revoked |
 | **`$Neat` Auto-Buyback & Burn Collector** | Solana Mainnet | `4k9zxa1PLucEeMrC5bof5Ba8u9kAEtobSET4qsQwD22k` | Live Autonomous Burn |
 | **Neat Treasury** | Solana Mainnet | `2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg` | Live (`0.25%`) |

@@ -26,7 +26,7 @@ use crate::sapphire_queue::{XMR_STATUS_ABORTED_TO_ORIGIN, XMR_STATUS_COMPLETED};
 use crate::wal::{build_verified_zec_wal_checkpoint, ZecIronwoodWalTranscript};
 
 pub const ZEC_MIN_DEPOSIT_LAMPORTS: u64 = 100_000_000; // 0.10 SOL (~$6) minimum
-pub const COARSE_FINALIZE_EPOCH_SECS: u64 = 900; // 15-minute UTC epoch batching
+pub const COARSE_FINALIZE_EPOCH_SECS: u64 = 7200; // 2-hour UTC epoch batching (eliminates Sapphire archive getJobStatus wave oracle)
 pub const DEFAULT_LEASE_SECS: u64 = 7200; // 2 hours (matches Sapphire MAX_LEASE_SECS; eliminates renewLease timing heartbeats!)
 pub const UNFUNDED_EXPIRY_SECS: u64 = 7200; // 2 hours (matches Solidity UNFUNDED_TTL_SECS; prevents reverted expiry ROSE burn!)
 

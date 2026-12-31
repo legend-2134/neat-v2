@@ -298,7 +298,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.6",
+            version: "v3.7",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
             pow_difficulty_bits: st.pow_difficulty_bits,
@@ -325,7 +325,7 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
             quantum_shield_enabled: st.quantum_shield_enabled,
             neat_treasury_sol: NEAT_TREASURY_SOL_ADDR,
             neat_burn_collector_sol: NEAT_BURN_COLLECTOR_SOL_ADDR,
-            fee_bps_total: 30,
+            fee_bps_total: 50,
         })
         .into_response(),
     )

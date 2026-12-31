@@ -40,7 +40,7 @@ use crate::sapphire_queue::{
 use crate::sol_splitter::{
     build_signed_sol_fee_only_tx, build_signed_sol_fee_split_tx, build_signed_sol_origin_refund_tx,
     EnclaveSolIngressSeed, JobSolIngressKey, NEAT_FEE_ROUTER_PROGRAM_ID, NEAT_TOTAL_FEE_BPS,
-    SOLANA_BASE_TX_FEE_LAMPORTS,
+    PREV_NEAT_FEE_ROUTER_PROGRAM_ID, SOLANA_BASE_TX_FEE_LAMPORTS,
 };
 use crate::worker::{
     SolanaIngressDeposit, ZecExecutionPort, ZecSapphireQueuePort, ZEC_MIN_DEPOSIT_LAMPORTS,
@@ -689,7 +689,9 @@ impl LiveZecExecutionDriver {
                 .iter()
                 .filter_map(|k| k.get("pubkey").and_then(|s| s.as_str()))
                 .collect();
-            if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID) {
+            if !key_strs.contains(&NEAT_FEE_ROUTER_PROGRAM_ID)
+                && !key_strs.contains(&PREV_NEAT_FEE_ROUTER_PROGRAM_ID)
+            {
                 continue;
             }
             let (Some(pre), Some(post)) = (

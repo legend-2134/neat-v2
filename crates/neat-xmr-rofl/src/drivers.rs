@@ -36,8 +36,9 @@ use crate::sol_splitter::{
 };
 use crate::wal::{ChainLockObservation, PreLockWalTranscript};
 use crate::worker::{
-    BasicSwapExecutionDriver, JobStepCursor, MoneroChainTip, OriginScreenVerdict,
-    SapphireQueueDriver, SolDepositInfo, SolanaExecutionDriver, TrackedMoneroOutput,
+    BasicSwapExecutionDriver, JobStepCursor, LiveModeBStepResult, ModeBLiveExitState,
+    MoneroChainTip, OriginScreenVerdict, SapphireQueueDriver, SolDepositInfo,
+    SolanaExecutionDriver, TrackedMoneroOutput,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -1698,7 +1699,7 @@ impl LiveBasicSwapDriver {
     /// Zero-PII diagnostic snapshot of BasicSwap readiness (`xmr_synced`, `ltc_synced`, `btc_synced`,
     /// live auto-accepting Monero offer count, and overall `ready` flag).
     pub fn probe_ready_diag(&self) -> (bool, String) {
-        let agent = http_agent(12);
+        let agent = http_agent(25);
         let Ok(w_resp) = agent
             .get(&format!("{}/json/wallets", self.basicswap_url))
             .call()
@@ -2607,6 +2608,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                 / rate_atomic;
             let amount_xmr_str = format_atomic_to_decimal(amount_xmr_piconero, 12);
 
+            // For Mode B (`SolXmrSol`), allocate a fresh enclave Monero subaddress so BasicSwap redeems
+            // purchased XMR strictly into the enclave's KMS-derived Monero wallet before churn & exit.
+            if rec.dest_xmr_address.trim().is_empty() {
+                rec.dest_xmr_address = self.derive_enclave_job_subaddress(job_id)?;
+            }
             // Persist `bid_pending_offer_id` BEFORE POST /json/bids/new so crash/timeout reconciles cleanly (P0-2!)
             rec.bid_pending_offer_id = offer_id.clone();
             rec.bid_placed_unix = self.sapphire_now_unix;
@@ -3069,6 +3075,373 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
         _dest_xmr_address: &str,
     ) -> Result<MoneroTxHygieneInput, &'static str> {
         Err("mode_b_residual_signer_not_yet_wired")
+    }
+
+    fn supports_live_mode_b_exit(&self) -> bool {
+        true
+    }
+
+    fn advance_live_mode_b_exit(
+        &mut self,
+        job_id: &[u8; 32],
+        st: &mut ModeBLiveExitState,
+        now_unix: u64,
+    ) -> Result<LiveModeBStepResult, &'static str> {
+        let agent = http_agent(25);
+
+        // Phase 1: Wait for redeemed XMR to unlock (10 Monero blocks), then execute 1 real on-chain
+        // Monero subaddress self-churn with CSPRNG non-round retention (`0.5%..2.0%`, floor `0.002 XMR`).
+        if st.churn_txid.is_empty() {
+            let w_val: Value = agent
+                .get(&format!("{}/json/wallets/xmr", self.basicswap_url))
+                .call()
+                .map_err(|_| "mode_b_xmr_wallet_err")?
+                .into_json()
+                .map_err(|_| "mode_b_xmr_wallet_json_err")?;
+            let max_lock_s = w_val
+                .get("max_lock_amount")
+                .or_else(|| w_val.get("balance"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("0");
+            let spendable_xmr = parse_decimal_to_atomic(max_lock_s, 12).unwrap_or(0);
+            let min_needed = st.redeemed_xmr_piconero.saturating_sub(1_000_000_000);
+            if spendable_xmr < min_needed || spendable_xmr < 6_000_000_000 {
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            // CSPRNG non-round retention breaks 12-decimal ingress<->egress correlation
+            let mut rnd = [0u8; 16];
+            OsRng.fill_bytes(&mut rnd);
+            let r1 = u64::from_le_bytes(rnd[0..8].try_into().unwrap());
+            let r2 = u64::from_le_bytes(rnd[8..16].try_into().unwrap());
+            let ret_lo = (st.redeemed_xmr_piconero / 200).max(2_000_000_000); // >= 0.5% or 0.002 XMR
+            let ret_hi = (st.redeemed_xmr_piconero / 50).max(ret_lo.saturating_add(1_000_000_000)); // ~2.0%
+            let ret_span = ret_hi.saturating_sub(ret_lo).max(1);
+            let retention = ret_lo + ((r1 as u128) % ret_span);
+            let churn_send = st.redeemed_xmr_piconero.saturating_sub(retention);
+            if churn_send < 4_000_000_000 {
+                return Err("mode_b_xmr_below_exit_minimum");
+            }
+            if st.churn_subaddr.is_empty() {
+                st.churn_subaddr = self.derive_enclave_job_subaddress(job_id)?;
+            }
+            let send_str = format_atomic_to_decimal(churn_send, 12);
+            let wd_val: Value = agent
+                .post(&format!("{}/json/wallets/xmr/withdraw", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({
+                    "value": send_str,
+                    "address": st.churn_subaddr,
+                    "subfee": true,
+                }))
+                .map_err(|_| "mode_b_xmr_churn_withdraw_err")?
+                .into_json()
+                .map_err(|_| "mode_b_xmr_churn_withdraw_json_err")?;
+            if wd_val.get("error").is_some() {
+                return Err("mode_b_xmr_churn_api_err");
+            }
+            let txid = wd_val
+                .get("txid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("submitted")
+                .to_string();
+            let tip = self.monero_chain_tip().map(|t| t.blockchain_height).unwrap_or(0);
+            st.churn_txid = txid;
+            st.churn_min_height = tip.saturating_add(10);
+            st.exit_not_before_unix = now_unix.saturating_add(300 + (r2 % 601));
+            // Reserve 0.0005 XMR for churn tx fee subtracted by `subfee: true`
+            st.exit_xmr_piconero = churn_send.saturating_sub(500_000_000);
+            return Ok(LiveModeBStepResult::Progressed);
+        }
+
+        // Phase 2: Wait for churned XMR unlock (10 Monero blocks + CSPRNG dwell), then place & monitor
+        // a trustless reverse BasicSwap atomic PTLC (`XMR -> LTC`) against live auto-accept makers.
+        if st.exit_bid_id.is_empty() {
+            let tip = self.monero_chain_tip().map(|t| t.blockchain_height).unwrap_or(0);
+            if now_unix < st.exit_not_before_unix || (st.churn_min_height > 0 && tip < st.churn_min_height) {
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            if !st.exit_bid_pending_offer_id.is_empty() {
+                if let Some(found_bid) = self.reconcile_pending_bid_for_offer(
+                    &st.exit_bid_pending_offer_id,
+                    st.exit_bid_placed_unix,
+                ) {
+                    st.exit_bid_id = found_bid;
+                    st.exit_bid_pending_offer_id.clear();
+                    return Ok(LiveModeBStepResult::Progressed);
+                }
+                st.exit_bid_pending_offer_id.clear();
+                return Ok(LiveModeBStepResult::Progressed);
+            }
+            let w_val: Value = agent
+                .get(&format!("{}/json/wallets/xmr", self.basicswap_url))
+                .call()
+                .map_err(|_| "mode_b_xmr_wallet_err")?
+                .into_json()
+                .map_err(|_| "mode_b_xmr_wallet_json_err")?;
+            let max_lock_s = w_val
+                .get("max_lock_amount")
+                .or_else(|| w_val.get("balance"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("0");
+            let max_lock_xmr = parse_decimal_to_atomic(max_lock_s, 12).unwrap_or(0);
+            if max_lock_xmr < st.exit_xmr_piconero {
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            // Fetch live reverse `Litecoin -> Monero` offers (maker sells LTC, we sell XMR)
+            let offers: Vec<Value> = agent
+                .post(&format!("{}/json/offers", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({
+                    "coin_from": "ltc",
+                    "coin_to": "xmr",
+                    "active": "active",
+                    "limit": 100,
+                    "with_extra_info": true,
+                }))
+                .map_err(|_| "mode_b_reverse_offers_err")?
+                .into_json()
+                .map_err(|_| "mode_b_reverse_offers_json_err")?;
+            let spot_ltc_per_xmr = fetch_spot_bridge_per_xmr_atomic("LTC")?;
+            let expected_xmr_per_ltc = 100_000_000_000_000_000_000u128 / spot_ltc_per_xmr.max(1);
+            let max_rate = expected_xmr_per_ltc.saturating_mul(10_500) / 10_000; // <= +5% slippage
+            let min_rate = expected_xmr_per_ltc.saturating_mul(8_500) / 10_000;
+            let usable_xmr = st.exit_xmr_piconero.saturating_mul(985) / 1000; // 1.5% XMR lock fee slack
+
+            let best = offers
+                .iter()
+                .filter_map(|o| {
+                    if o.get("auto_accept_type").and_then(|n| n.as_u64()) != Some(1) {
+                        return None;
+                    }
+                    if o.get("is_expired").and_then(|b| b.as_bool()).unwrap_or(true)
+                        || o.get("is_revoked").and_then(|b| b.as_bool()).unwrap_or(true)
+                    {
+                        return None;
+                    }
+                    let oid = o.get("offer_id").and_then(|s| s.as_str())?;
+                    let maker = o.get("addr_from").and_then(|s| s.as_str()).unwrap_or("");
+                    if !maker.is_empty()
+                        && (st.failed_exit_makers.iter().any(|m| m == maker)
+                            || is_maker_globally_quarantined(maker))
+                    {
+                        return None;
+                    }
+                    let rate_s = o.get("rate").and_then(|s| s.as_str())?;
+                    let rate_xmr_per_ltc = parse_decimal_to_atomic(rate_s, 12).ok()?;
+                    if rate_xmr_per_ltc == 0 || rate_xmr_per_ltc > max_rate || rate_xmr_per_ltc < min_rate {
+                        return None;
+                    }
+                    let max_ltc = parse_decimal_to_atomic(
+                        o.get("amount_from").and_then(|s| s.as_str()).unwrap_or("0"),
+                        8,
+                    )
+                    .ok()?;
+                    let min_ltc = parse_decimal_to_atomic(
+                        o.get("min_bid_amount").and_then(|s| s.as_str()).unwrap_or("0.01"),
+                        8,
+                    )
+                    .unwrap_or(1_000_000);
+                    let ltc_out = usable_xmr.saturating_mul(100_000_000) / rate_xmr_per_ltc;
+                    if ltc_out < min_ltc || ltc_out > max_ltc {
+                        return None;
+                    }
+                    if o.get("amount_negotiable").and_then(|b| b.as_bool()) == Some(false)
+                        && ltc_out != max_ltc
+                    {
+                        return None;
+                    }
+                    Some((oid.to_string(), maker.to_string(), rate_xmr_per_ltc, ltc_out))
+                })
+                .min_by_key(|&(_, _, rate, _)| rate);
+
+            let Some((oid, maker, _, ltc_out)) = best else {
+                return Ok(LiveModeBStepResult::Waiting);
+            };
+            st.exit_bid_pending_offer_id = oid.clone();
+            st.exit_bid_placed_unix = now_unix;
+            st.exit_maker_addr = maker.clone();
+            let ltc_str = format_atomic_to_decimal(ltc_out, 8);
+            let bid_val: Value = agent
+                .post(&format!("{}/json/bids/new", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({
+                    "offer_id": oid,
+                    "amount_from": ltc_str,
+                    "valid_for_seconds": 1800,
+                }))
+                .map_err(|_| "mode_b_exit_bid_err")?
+                .into_json()
+                .map_err(|_| "mode_b_exit_bid_json_err")?;
+            if bid_val.get("error").is_some() {
+                st.exit_bid_pending_offer_id.clear();
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            let bid_id = bid_val
+                .get("bid_id")
+                .and_then(|s| s.as_str())
+                .ok_or("mode_b_exit_bid_id_missing")?
+                .to_string();
+            st.exit_bid_id = bid_id;
+            st.exit_bid_pending_offer_id.clear();
+            st.exit_ltc_expected_atomic = ltc_out;
+            st.exit_bid_attempts = st.exit_bid_attempts.saturating_add(1);
+            return Ok(LiveModeBStepResult::Progressed);
+        }
+
+        // Phase 2b / 3: Poll reverse `XMR -> LTC` swap until Completed, then quote NEAR 1Click `LTC -> SOL`
+        if st.oneclick_out_ltc_dep.is_empty() {
+            let bv = self.fetch_bid_extra_json(&st.exit_bid_id)?;
+            let state = bv
+                .get("bid_state")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let terminal_failed = matches!(
+                state.as_str(),
+                "failed, refunded"
+                    | "refunded"
+                    | "expired"
+                    | "rejected"
+                    | "abandoned"
+                    | "error"
+                    | "timed-out"
+                    | "failed"
+                    | "cancelled"
+                    | "stalled (debug)"
+            );
+            if terminal_failed {
+                if !st.exit_maker_addr.is_empty() {
+                    record_global_maker_failure(&st.exit_maker_addr);
+                    if !st.failed_exit_makers.iter().any(|m| m == &st.exit_maker_addr) {
+                        st.failed_exit_makers.push(st.exit_maker_addr.clone());
+                    }
+                }
+                st.exit_bid_id.clear();
+                st.exit_maker_addr.clear();
+                return Ok(LiveModeBStepResult::Progressed);
+            }
+            if state != "completed" {
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            // Verify spendable LTC arrived in BasicSwap LTC wallet before quoting 1Click
+            let ltc_w: Value = agent
+                .get(&format!("{}/json/wallets/ltc", self.basicswap_url))
+                .call()
+                .map_err(|_| "mode_b_ltc_wallet_err")?
+                .into_json()
+                .map_err(|_| "mode_b_ltc_wallet_json_err")?;
+            let ltc_bal = parse_decimal_to_atomic(
+                ltc_w.get("balance").and_then(|v| v.as_str()).unwrap_or("0"),
+                8,
+            )
+            .unwrap_or(0);
+            let fee_res = bridge_miner_fee_reserve_atomic("LTC")?;
+            let min_ltc_ready = st.exit_ltc_expected_atomic.saturating_sub(fee_res.saturating_mul(2));
+            if ltc_bal < min_ltc_ready || ltc_bal <= fee_res.saturating_mul(2) {
+                return Ok(LiveModeBStepResult::Waiting);
+            }
+            let send_ltc = st
+                .exit_ltc_expected_atomic
+                .min(ltc_bal)
+                .saturating_sub(fee_res);
+            let ltc_refund_addr = agent
+                .post(&format!("{}/json/wallets/ltc/nextdepositaddr", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({}))
+                .map_err(|_| "mode_b_ltc_refund_addr_err")?
+                .into_json::<Value>()
+                .ok()
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("address").and_then(|a| a.as_str()))
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .ok_or("mode_b_ltc_refund_addr_missing")?;
+            let deadline_iso = format_unix_iso8601(now_unix.saturating_add(3_600));
+            let qv: Value = agent
+                .post(&format!("{NEAR_INTENTS_1CLICK_BASE}/v0/quote"))
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_json(json!({
+                    "dry": false,
+                    "swapType": "FLEX_INPUT",
+                    "slippageTolerance": 200,
+                    "originAsset": near_asset_id_for_bridge("LTC")?,
+                    "depositType": "ORIGIN_CHAIN",
+                    "destinationAsset": SOL_NEAR_ASSET_ID,
+                    "amount": send_ltc.to_string(),
+                    "refundTo": ltc_refund_addr,
+                    "refundType": "ORIGIN_CHAIN",
+                    "recipient": st.dest_solana_wallet,
+                    "recipientType": "DESTINATION_CHAIN",
+                    "deadline": deadline_iso,
+                }))
+                .map_err(|_| "mode_b_1click_quote_err")?
+                .into_json()
+                .map_err(|_| "mode_b_1click_quote_json_err")?;
+            let near_dep = qv
+                .pointer("/quote/depositAddress")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("mode_b_1click_dep_missing")?
+                .to_string();
+            st.oneclick_out_ltc_dep = near_dep;
+            st.oneclick_out_send_atomic = send_ltc;
+            return Ok(LiveModeBStepResult::Progressed);
+        }
+
+        // Phase 3b: Broadcast LTC to 1Click deposit address (split across persisted tick for crash safety!)
+        if st.oneclick_out_txid.is_empty() {
+            let amt_str = format_atomic_to_decimal(st.oneclick_out_send_atomic, 8);
+            let wv: Value = agent
+                .post(&format!("{}/json/wallets/ltc/withdraw", self.basicswap_url))
+                .set("Content-Type", "application/json")
+                .send_json(json!({
+                    "value": amt_str,
+                    "address": st.oneclick_out_ltc_dep,
+                    "subfee": false,
+                }))
+                .map_err(|_| "mode_b_ltc_withdraw_err")?
+                .into_json()
+                .map_err(|_| "mode_b_ltc_withdraw_json_err")?;
+            if wv.get("error").is_some() {
+                return Err("mode_b_ltc_withdraw_api_err");
+            }
+            st.oneclick_out_txid = wv
+                .get("txid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("submitted")
+                .to_string();
+            return Ok(LiveModeBStepResult::Progressed);
+        }
+
+        // Phase 4: Poll NEAR 1Click `LTC -> SOL` settlement until SUCCESS (or reset on REFUNDED)
+        let sv: Value = agent
+            .get(&format!(
+                "{NEAR_INTENTS_1CLICK_BASE}/v0/status?depositAddress={}",
+                st.oneclick_out_ltc_dep
+            ))
+            .call()
+            .map_err(|_| "mode_b_1click_status_err")?
+            .into_json()
+            .map_err(|_| "mode_b_1click_status_json_err")?;
+        let status_str = sv
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if status_str == "SUCCESS" {
+            return Ok(LiveModeBStepResult::Completed);
+        }
+        if status_str == "REFUNDED" || status_str == "FAILED" {
+            st.oneclick_out_ltc_dep.clear();
+            st.oneclick_out_txid.clear();
+            st.oneclick_out_send_atomic = 0;
+            return Ok(LiveModeBStepResult::Progressed);
+        }
+        Ok(LiveModeBStepResult::Waiting)
     }
 }
 

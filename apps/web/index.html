@@ -28,6 +28,10 @@
           <a href="#how">How it works</a>
           <a href="https://github.com/legend-2134/neat-v2" target="_blank" rel="noopener noreferrer">Code</a>
         </nav>
+        <div class="vt down" id="vt" role="group" aria-label="Interface mode">
+          <a href="#top" class="up" data-v="simple" aria-current="page">Simple</a>
+          <a href="#advanced" data-v="advanced">Advanced</a>
+        </div>
         <button class="ca down" id="ca" aria-label="Copy the $Neat token address">
           <b>$Neat</b>
           <span>62j4hT...9mMX</span>
@@ -119,6 +123,7 @@
           </div>
 
           <!-- Multi-wallet split mode (shown automatically when >1 wallet) -->
+          <p class="adv-lbl">Split shares</p>
           <div class="multi-ctl" id="multi-ctl" hidden>
             <div class="seg down" id="split-mode">
               <button type="button" class="up" aria-pressed="true" data-split="random">Random shares</button>
@@ -127,6 +132,7 @@
           </div>
 
           <!-- Timing mode: single-wallet Private Send only (multi-wallet auto-paces 30–40m per wallet) -->
+          <p class="adv-lbl">Timing · dwell policy</p>
           <div class="seg down when" id="when">
             <button type="button" class="up" aria-pressed="true" data-pace="normal">Normal</button>
             <button type="button" aria-pressed="false" data-pace="longer">Longer · Better privacy</button>
@@ -146,7 +152,7 @@
           <p class="burn-note">
             Immutable 0.50% fee · half burns $Neat ·
             <a
-              href="https://solscan.io/account/FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR"
+              href="https://solscan.io/account/4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY"
               target="_blank"
               rel="noopener noreferrer"
               >Verify</a
@@ -154,6 +160,35 @@
           </p>
         </form>
       </main>
+
+      <!-- Advanced: multi-pool privacy router (#advanced). The swap form above is moved into #adv-slot. -->
+      <section class="adv" id="adv" hidden aria-labelledby="adv-h">
+        <div class="adv-top">
+          <p class="adv-eye">Advanced · Multi-pool privacy router</p>
+          <h1 id="adv-h"><span>Route through any</span> <span>privacy pool</span></h1>
+          <p class="adv-sub">
+            Pick a pool, shape the route and inspect every cryptographic receipt. Live pools execute through the
+            same attested flow as Simple.
+          </p>
+        </div>
+        <div class="adv-grid">
+          <aside class="adv-rail" id="adv-rail" aria-label="Privacy pools"></aside>
+          <div class="adv-bench">
+            <div class="adv-title" id="adv-title"></div>
+            <div class="adv-route down" id="adv-route"></div>
+            <div class="adv-cols">
+              <div class="adv-slot" id="adv-slot"><div class="adv-alt" id="adv-alt" hidden></div></div>
+              <div class="adv-side">
+                <div class="adv-card" id="adv-receipt"></div>
+                <details class="adv-drawer" id="adv-recover">
+                  <summary>Recovery &amp; verification</summary>
+                  <div class="adv-recover-body" id="adv-recover-body"></div>
+                </details>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- screen 2: normal send / with Neat -->
@@ -331,7 +366,7 @@
             <summary>What are the exact fees and how does $Neat burn work?</summary>
             <p>
               Every Zcash-routed send enforces a permanent 0.50% fee at the Solana program level
-              (<code>FJnLdB...QewR</code>, upgrade authority permanently burned): 0.25% goes to Treasury and 0.25%
+              (<code>4SwB5a...EzyY</code>, OtterSec verified, embedded security.txt, upgrade authority permanently burned): 0.25% goes to Treasury and 0.25%
               routes straight to the autonomous $Neat buyback-and-burn collector (<code>4k9zxa...D22k</code>).
               Combined with Jupiter + Zcash bridge costs, a $3,000 private send averages ~0.85% all-in.
             </p>

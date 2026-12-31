@@ -135,6 +135,10 @@ struct Cli {
     #[arg(long, env = "SANCTIONED_SOL_ADDRS", default_value = "")]
     sanctioned_sol_addrs: String,
 
+    /// Enable live Monero Mode B (`SOL -> XMR -> SOL` privacy swaps).
+    #[arg(long, env = "MODE_B_ENABLED", default_value_t = true)]
+    mode_b_enabled: bool,
+
     /// Local dev mock mode ONLY (hard-rejected if `/run/rofl-appd.sock` exists).
     #[arg(long)]
     local_dev_mock: bool,
@@ -150,7 +154,8 @@ fn cursor_diag_tag(cur: &JobStepCursor) -> &'static str {
         JobStepCursor::ModeBChurning { .. }
         | JobStepCursor::ModeBExitWalCheckpointed { .. }
         | JobStepCursor::ModeBExitSwapped { .. }
-        | JobStepCursor::ModeBResidualHandled { .. } => "mode_b",
+        | JobStepCursor::ModeBResidualHandled { .. }
+        | JobStepCursor::ModeBLiveExit(_) => "mode_b",
         JobStepCursor::PendingFinalize { .. } => "finalize",
     }
 }
@@ -404,6 +409,7 @@ async fn main() -> ExitCode {
             let mut finalizer = initial_finalizer;
             let mut config_synced = local_mock;
             let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+            let mut consecutive_bs_not_ready: u32 = 0;
 
             loop {
                 hb_for_bg.store(
@@ -421,7 +427,15 @@ async fn main() -> ExitCode {
                     0,
                 );
                 let (ready, diag_s) = probe_bs.probe_ready_diag();
-                bs_ready_for_bg.store(ready, Ordering::Relaxed);
+                if ready {
+                    consecutive_bs_not_ready = 0;
+                    bs_ready_for_bg.store(true, Ordering::Relaxed);
+                } else {
+                    consecutive_bs_not_ready = consecutive_bs_not_ready.saturating_add(1);
+                    if consecutive_bs_not_ready >= 3 || !bs_ready_for_bg.load(Ordering::Relaxed) {
+                        bs_ready_for_bg.store(false, Ordering::Relaxed);
+                    }
+                }
                 if let Ok(mut d) = bs_diag_for_bg.lock() {
                     *d = diag_s;
                 }
@@ -549,13 +563,19 @@ async fn main() -> ExitCode {
                                 // Strict replica-owned lease management (fixes P0-6 standby dead-lease renewal & epoch desync!):
                                 // 1) ONLY renew if WE own the job (`!AwaitingDeposit` AND `cur.lease_epoch() == Some(hdr.lease_epoch)`).
                                 // 2) If our owned job's lease expired (or epoch lagged behind), recover strictly via `claim_lease` after expiry.
-                                if hdr.lease_epoch > 0 && !matches!(cur, JobStepCursor::AwaitingDeposit) {
+                                if hdr.lease_epoch > 0
+                                    && !matches!(
+                                        cur,
+                                        JobStepCursor::AwaitingDeposit
+                                            | JobStepCursor::PendingFinalize { .. }
+                                    )
+                                {
                                     let owned_epoch_matches = cur.lease_epoch() == Some(hdr.lease_epoch);
                                     if hdr.lease_expires_at > sapphire_now {
                                         if owned_epoch_matches
                                             && sapphire_now.saturating_add(600) >= hdr.lease_expires_at
                                         {
-                                            let _ = sapphire_mut.renew_lease(&hdr.job_id, hdr.lease_epoch, 1800);
+                                            let _ = sapphire_mut.renew_lease(&hdr.job_id, hdr.lease_epoch, 7200);
                                         }
                                         // If another epoch owns an unexpired lease, do NOT mutate external state
                                         if !owned_epoch_matches {
@@ -564,7 +584,7 @@ async fn main() -> ExitCode {
                                         }
                                     } else {
                                         if let Ok(new_epoch) =
-                                            sapphire_mut.claim_lease(&hdr.job_id, hdr.lease_epoch, 1800)
+                                            sapphire_mut.claim_lease(&hdr.job_id, hdr.lease_epoch, 7200)
                                         {
                                             cur = cur.with_updated_lease_epoch(new_epoch);
                                             if let Ok(mut m) = cursors_for_bg.lock() {
@@ -653,7 +673,7 @@ async fn main() -> ExitCode {
                                     enclave_sol_seed: sol_seed_for_bg.seed_bytes(),
                                     sapphire_now_unix: sapphire_now,
                                     mode_b_bucket_k: 0,
-                                    lease_duration_secs: 1800,
+                                    lease_duration_secs: 7200,
                                     expected_min_lock_confs: 2,
                                 };
 
@@ -754,7 +774,7 @@ async fn main() -> ExitCode {
         basicswap_diag,
         last_worker_code,
         require_basicswap_ready: !cli.local_dev_mock,
-        mode_b_enabled: false,
+        mode_b_enabled: cli.mode_b_enabled,
         quantum_shield_enabled: false,
     };
 

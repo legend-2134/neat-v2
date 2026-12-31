@@ -1,6 +1,6 @@
 // Neat Live Redesign Application Entry
 // - Auto-decided randomized non-round exit legs (no manual leg override weakening user privacy)
-// - Multi-wallet destination splitting (1 to 20 wallets, Random or Equal shares, >= 30 min apart!)
+// - Multi-wallet destination splitting (1 to 100 wallets, Random or Equal shares, >= 30 min apart!)
 // - 1-click atomic multi-transfer Solana funding from connected Wallet Standard wallet OR manual QR/addresses
 // - Live Zcash Ironwood v4.3 (m374, 0.50% immutable SBF fee) + Shielded ZEC u1 + Monero m372 v3.6.2
 // Pure DOM construction throughout.
@@ -41,8 +41,9 @@ import {
 import { latestBlockhash } from "../solana-rpc";
 import { base58Decode } from "../base58";
 import { initVisualSections, pressGroup } from "./visuals";
+import { initAdvanced, type AdvancedHandle } from "./advanced";
 
-type Mode = "send" | "zec" | "xmr";
+type Mode = "send" | "zec" | "xmr" | "xmr-send";
 type SplitMode = "random" | "equal";
 type PaceMode = "normal" | "longer";
 
@@ -238,6 +239,7 @@ let connectedWallet: { wallet: StdWallet; account: StdAccount; address: string; 
 let quoteTimer: number | null = null;
 let quoteSeq = 0;
 let activePollTimer: number | null = null;
+let adv: AdvancedHandle | null = null;
 
 // Modal dialog
 const dlg = el("dialog", "dlg");
@@ -407,8 +409,16 @@ function updateTimingText() {
   // Reuse the exact 2-button #when toggle, adapting labels cleanly for 1 vs multi-wallet
   const whenBtns = $("#when").querySelectorAll<HTMLButtonElement>("button");
   if (whenBtns.length >= 2) {
-    whenBtns[0].textContent = isMulti ? "No gap" : "Normal";
-    whenBtns[1].textContent = isMulti ? "Staggered · Better privacy" : "Longer · Better privacy";
+    if (adv?.isActive()) {
+      // Advanced: explicit two-line dwell policy labels
+      const labels: [string, string][] = isMulti
+        ? [["No gap", "~1–2h random spread"], ["Staggered", "30–40m random gap"]]
+        : [["Normal", "30–90 min"], ["Longer · Better privacy", "8–24h dwell"]];
+      labels.forEach(([main, sub], i) => whenBtns[i].replaceChildren(el("b", "", main), el("small", "", sub)));
+    } else {
+      whenBtns[0].textContent = isMulti ? "No gap" : "Normal";
+      whenBtns[1].textContent = isMulti ? "Staggered · Better privacy" : "Longer · Better privacy";
+    }
   }
 
   if (mode === "zec") {
@@ -417,6 +427,10 @@ function updateTimingText() {
   }
   if (mode === "xmr") {
     tookTxt.textContent = "Arrives in 35 to 45 minutes · P2P atomic swap";
+    return;
+  }
+  if (mode === "xmr-send") {
+    tookTxt.textContent = "Arrives in 60 to 120 minutes · Monero RingCT churn + P2P PTLC";
     return;
   }
   if (isMulti) {
@@ -550,6 +564,7 @@ async function verifyEnclaves() {
     dot.className = "trust-dot err";
     txt.textContent = "Enclave check retrying on submit";
   }
+  adv?.healthChanged();
 
   fetchAndVerifyXmrEnclaveHealth({
     relayUrl: DEFAULT_XMR_ROFL_RELAY_URL,
@@ -558,15 +573,17 @@ async function verifyEnclaves() {
   })
     .then((h) => {
       xmrHealth = h;
+      adv?.healthChanged();
     })
     .catch(() => {});
 }
 
 function setMode(m: Mode) {
   mode = m;
-  pressGroup($("#mode"), $(`#mode [data-m="${m}"]`));
+  const tabTarget = $(`#mode [data-m="${m === "xmr-send" ? "xmr" : m}"]`);
+  if (tabTarget) pressGroup($("#mode"), tabTarget);
   for (const a of Array.from(document.querySelectorAll<HTMLElement>("nav [data-m]"))) {
-    a.classList.toggle("at", a.dataset.m === m);
+    a.classList.toggle("at", a.dataset.m === (m === "xmr-send" ? "xmr" : m));
   }
 
   const h1Spans = document.querySelectorAll<HTMLElement>("h1 span");
@@ -594,11 +611,20 @@ function setMode(m: Mode) {
     gcImg.src = "/i/zec.svg";
     gcTxt.textContent = "ZEC";
     goBtn.textContent = "Bridge to shielded ZEC";
+  } else if (m === "xmr-send") {
+    h1Spans[0].textContent = "Send SOL privately";
+    h1Spans[1].textContent = "through Monero";
+    heroSub.textContent =
+      "Routes SOL through native Monero RingCT with on-chain subaddress churn & BasicSwap P2P atomic swaps inside Intel TDX. Immutable 0.50% on-chain fee — half buys & burns $Neat.";
+    gl.textContent = "Receiver gets (Estimated)";
+    gcImg.src = "/i/sol.png";
+    gcTxt.textContent = "SOL";
+    goBtn.textContent = "Send privately via Monero";
   } else {
     h1Spans[0].textContent = "Swap SOL into";
     h1Spans[1].textContent = "native Monero";
     heroSub.textContent =
-      "Non-custodial BasicSwap P2P atomic swaps inside attested Intel TDX enclaves — no CEX custody, zero logs, ~35–45 minutes.";
+      "Non-custodial BasicSwap P2P atomic swaps inside attested Intel TDX enclaves — immutable 0.50% on-chain fee, zero logs, ~35–45 minutes.";
     gl.textContent = "You get (Estimated)";
     gcImg.src = "/i/xmr.png";
     gcTxt.textContent = "XMR";
@@ -610,6 +636,7 @@ function setMode(m: Mode) {
   setErr();
   renderDestList();
   scheduleQuote();
+  adv?.modeChanged();
 }
 
 function scheduleQuote() {
@@ -629,7 +656,7 @@ function scheduleQuote() {
   }
 
   const nWallets = mode === "send" ? destAddresses.length : 1;
-  const minSol = mode === "xmr" ? MIN_SOL_XMR : Number((MIN_SOL_PER_ZEC_WALLET * nWallets).toFixed(2));
+  const minSol = mode === "xmr" || mode === "xmr-send" ? MIN_SOL_XMR : Number((MIN_SOL_PER_ZEC_WALLET * nWallets).toFixed(2));
   const tooLow = amt < minSol;
   $("#go").setAttribute("aria-disabled", String(tooLow));
   if (tooLow) {
@@ -638,7 +665,7 @@ function scheduleQuote() {
       nWallets > 1
         ? `Minimum for ${nWallets} wallets is ${minSol} SOL (${MIN_SOL_PER_ZEC_WALLET} SOL each)`
         : `Minimum send is ${minSol} SOL`;
-    $("#fee").textContent = mode === "xmr" ? "0.30% + P2P spread" : "0.50% immutable fee";
+    $("#fee").textContent = mode === "xmr" || mode === "xmr-send" ? "0.50% SBF fee + P2P spread" : "0.50% immutable fee";
     return;
   }
 
@@ -648,16 +675,25 @@ function scheduleQuote() {
 
 async function runLiveQuote(amtSol: number, nWallets: number) {
   const mySeq = ++quoteSeq;
-  if (mode === "xmr") {
+  if (mode === "xmr" || mode === "xmr-send") {
     const grossUsd = amtSol * solUsdPrice;
-    const estFeeUsd = grossUsd * 0.015;
+    const estCostPct = mode === "xmr-send" ? 0.038 : 0.017;
+    const estFeeUsd = grossUsd * estCostPct;
     const netUsd = Math.max(0, grossUsd - estFeeUsd);
-    const estXmr = netUsd / xmrUsdPrice;
     if (mySeq !== quoteSeq) return;
-    $("#get").textContent = estXmr.toFixed(4);
-    $("#net").textContent = `~${fmtUsd(netUsd)} after P2P spread`;
-    $("#fee").textContent = `0.30% fee + P2P (~${fmtUsd(estFeeUsd)})`;
-    $("#rate").textContent = `1 SOL ≈ ${(solUsdPrice / xmrUsdPrice).toFixed(4)} XMR`;
+    if (mode === "xmr-send") {
+      const estSol = amtSol * (1 - estCostPct);
+      $("#get").textContent = estSol.toFixed(4);
+      $("#net").textContent = `~${fmtUsd(netUsd)} via Monero RingCT churn`;
+      $("#fee").textContent = `0.50% SBF fee + P2P (~${fmtUsd(estFeeUsd)})`;
+      $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
+    } else {
+      const estXmr = netUsd / xmrUsdPrice;
+      $("#get").textContent = estXmr.toFixed(4);
+      $("#net").textContent = `~${fmtUsd(netUsd)} after P2P spread`;
+      $("#fee").textContent = `0.50% SBF fee + P2P (~${fmtUsd(estFeeUsd)})`;
+      $("#rate").textContent = `1 SOL ≈ ${(solUsdPrice / xmrUsdPrice).toFixed(4)} XMR`;
+    }
     return;
   }
 
@@ -935,7 +971,7 @@ async function handleSubmit() {
   const amtSol = getAmountSol();
   const cleanDests = destAddresses.map((s) => s.trim());
 
-  if (mode === "send") {
+  if (mode === "send" || mode === "xmr-send") {
     for (let i = 0; i < cleanDests.length; i++) {
       if (!isSolAddr(cleanDests[i])) {
         setErr(
@@ -965,7 +1001,7 @@ async function handleSubmit() {
   goBtn.disabled = true;
 
   try {
-    if (mode === "xmr") {
+    if (mode === "xmr" || mode === "xmr-send") {
       goBtn.textContent = "Sealing PQ envelope & solving PoW...";
       if (!xmrHealth) {
         xmrHealth = await fetchAndVerifyXmrEnclaveHealth({
@@ -973,12 +1009,15 @@ async function handleSubmit() {
           sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
           sapphireXmrJobQueue: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
         });
+        adv?.healthChanged();
       }
+      const isModeB = mode === "xmr-send";
       const sub = await submitSealedXmrSwapJob({
         health: xmrHealth,
-        mode: "sol_to_xmr",
+        mode: isModeB ? "sol_xmr_sol" : "sol_to_xmr",
         preferredBridgeCoin: "LTC",
-        destXmrAddress: cleanDests[0],
+        destXmrAddress: isModeB ? undefined : cleanDests[0],
+        destSolanaWallet: isModeB ? cleanDests[0] : undefined,
       });
       openDepositDialog({
         targets: [
@@ -993,7 +1032,7 @@ async function handleSubmit() {
         ],
         totalSol: amtSol,
         queueAddr: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
-        railLabel: "Monero BasicSwap P2P (TDX)",
+        railLabel: isModeB ? "Monero Mode B Private Send (SOL → XMR → SOL, TDX)" : "Monero BasicSwap P2P (TDX)",
       });
     } else {
       if (!zecHealth) {
@@ -1003,6 +1042,7 @@ async function handleSubmit() {
           sapphireRpcUrl: DEFAULT_SAPPHIRE_RPC_URL,
           sapphireZecJobQueue: DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
         });
+        adv?.healthChanged();
       }
 
       const n = mode === "send" ? cleanDests.length : 1;
@@ -1077,6 +1117,7 @@ for (const b of Array.from(document.querySelectorAll<HTMLElement>("[data-m]"))) 
     e.preventDefault();
     const m = b.dataset.m as Mode;
     if (m === "send" || m === "zec" || m === "xmr") {
+      if (adv?.isActive() && b.closest("nav")) location.hash = "top"; // nav tabs return to Simple
       setMode(m);
       if (b.closest("footer")) scrollTo({ top: 0, behavior: "smooth" });
     }
@@ -1151,5 +1192,14 @@ $("#form").onsubmit = (e) => {
 
 // Boot
 setMode("send");
+adv = initAdvanced({
+  getMode: () => mode,
+  setMode,
+  refresh: renderDestList,
+  getZecHealth: () => zecHealth,
+  getXmrHealth: () => xmrHealth,
+  jobStatus: fetchSapphireJobStatus,
+});
+renderDestList(); // re-apply timing labels now that the Advanced handle exists
 void refreshSpotPrices();
 void verifyEnclaves();

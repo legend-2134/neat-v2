@@ -471,8 +471,9 @@ mod tests {
 
         let mut batcher = CoarseFinalizeBatcher::default();
         batcher.push_with_epoch(jid, 2, XMR_STATUS_COMPLETED, 100);
-        assert!(batcher.ready_batch(100 * 900 + 899).is_empty());
-        assert_eq!(batcher.ready_batch(101 * 900).len(), 1);
+        let ep_secs = crate::worker::COARSE_FINALIZE_EPOCH_SECS;
+        assert!(batcher.ready_batch(100 * ep_secs + ep_secs - 1).is_empty());
+        assert_eq!(batcher.ready_batch(101 * ep_secs).len(), 1);
     }
 
     #[test]

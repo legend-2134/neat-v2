@@ -6,7 +6,9 @@ Canonical: https://www.neat.exchange/.well-known/security.txt
 Policy: https://github.com/legend-2134/neat-v2/blob/feat/v2-one-click/SECURITY.md
 
 # Neat Protocol — Verified Production Addresses (Dec 2026)
-# Immutable Solana SBF Fee Router (Authority: none, 0.25% Treasury + 0.25% $Neat Burn):
+# Immutable Solana SBF Fee Router v2 (OtterSec Verified, On-Chain security.txt, Authority: none, 0.25% Treasury + 0.25% $Neat Burn):
+#   4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY
+# Immutable Solana SBF Fee Router v1 (legacy, Authority: none):
 #   FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR
 # $Neat SPL Token Mint (Mint/Freeze revoked):
 #   62j4hTUNWYJLi3JTVanJuE9KYHJcpd7wrk3oYf5L9mMX

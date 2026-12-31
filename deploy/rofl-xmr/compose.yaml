@@ -4,7 +4,7 @@
 
 services:
   neat-xmr-rofl:
-    image: "ghcr.io/legend-2134/neat-rofl@sha256:adf5da3167ae389749df90f4ba72a4ecbe15f4f94d46a516498c3cfa20c694e3"
+    image: "ghcr.io/legend-2134/neat-rofl@sha256:0af4dcfb9affa7f894dad7f531f6b9cecaf6802e3026477d436ef7aee85244ce"
     platform: linux/amd64
     user: "0:0"
     restart: always
@@ -32,6 +32,7 @@ services:
       - STATE_DIR=/data
       - DATADIRS=/coindata
       - POLL_INTERVAL_SECS=15
+      - MODE_B_ENABLED=true
 
 volumes:
   xmr_state:

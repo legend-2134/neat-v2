@@ -15,7 +15,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Immutable, upgrade-authority-burned (`--final`) Solana SBF 0.50% fee-router program ID.
 /// Enforces `25 bps` Treasury + `25 bps` `$Neat` Auto-Buyback & Burn on-chain at the program level!
-pub const NEAT_FEE_ROUTER_PROGRAM_ID: &str = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
+pub const NEAT_FEE_ROUTER_PROGRAM_ID: &str = "4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY";
+/// Previous immutable v1 SBF fee router (recognized during in-flight recovery checks).
+pub const PREV_NEAT_FEE_ROUTER_PROGRAM_ID: &str = "FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR";
 /// Immutable Neat Solana Treasury address (`25 bps` = `0.25%`).
 pub const NEAT_TREASURY_SOL_ADDR: &str = "2uXh3Urq31whgR8Qx9MNk5X8KbHkghZsJL6MGHBcZkxg";
 /// Immutable `$Neat` SPL automated buy-and-burn collector address (`25 bps` = `0.25%`).
@@ -285,7 +287,7 @@ pub fn build_signed_sol_fee_split_tx_with_sinks(
 }
 
 /// Build a signed legacy Solana transaction invoking the immutable on-chain SBF `neat-fee-router`
-/// (`FJnLdBNxN9L44ZEe2vRzAu2TL6EDB8XAdK5GFBNtQewR`, `Authority: none`), atomically splitting `0.50%`
+/// (`4SwB5aiV3bQb2Pdzq7sUPW7B7nAjYwdbo56LZTXuEzyY`, OtterSec-verified, embedded security.txt, `Authority: none`), atomically splitting `0.50%`
 /// (`25 bps` Treasury + `25 bps` `$Neat` Burn) and forwarding `99.50%` to `forward_dest` (or keeping
 /// `99.50%` on `payer` when `forward_dest` is `None`).
 fn build_fee_router_sbf_tx(

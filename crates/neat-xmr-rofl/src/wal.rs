@@ -286,12 +286,15 @@ pub fn validate_xmr_job_payload(
                 .as_deref()
                 .ok_or("missing_dest_solana_wallet")?;
             validate_sol_dest(sol)?;
-            // Mandatory so Mode B quantized residual XMR is NEVER stranded (Neon H7)
-            let xmr = job
+            // Optional user XMR residual address (live v3.7 Mode B retains non-round XMR buffer in enclave)
+            if let Some(xmr) = job
                 .dest_xmr_address
                 .as_deref()
-                .ok_or("missing_mode_b_residual_xmr_address")?;
-            validate_mainnet_monero_address(xmr)?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_mainnet_monero_address(xmr)?;
+            }
         }
     }
 
