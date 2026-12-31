@@ -3,6 +3,7 @@
 // and at least one output can execute; everything else renders as a link-out or roadmap slot.
 
 import {
+  DEFAULT_SAPPHIRE_JOB_QUEUE,
   DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
   DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
   DEFAULT_XMR_ROFL_RELAY_URL,
@@ -12,7 +13,7 @@ import {
 } from "../v2/config";
 
 /** Same values as `Mode` in redesign/main.ts. */
-export type RouteMode = "send" | "zec" | "xmr" | "xmr-send";
+export type RouteMode = "send" | "zec" | "xmr" | "xmr-send" | "railgun";
 export type PoolStatus = "live" | "beta" | "legacy" | "soon";
 
 export interface PoolOutput {
@@ -169,24 +170,38 @@ export const PRIVACY_POOLS: readonly PrivacyPoolSpec[] = [
     id: "railgun",
     name: "Railgun",
     network: "Arbitrum ZK pool",
-    status: "legacy",
-    badge: "Live · Legacy (burned admin)",
+    status: "live",
+    badge: "Live · Burned Admin",
     anonymity: "Arbitrum shielded pool",
-    crypto: "Groth16",
+    crypto: "Groth16 ZK",
     pqe: false,
-    enclave: null,
-    fee: "Legacy app fees",
-    feeSplit: "",
+    enclave: {
+      id: "m369/m370",
+      relayUrl: "https://p8080.m369.opf-mainnet-rofl-55.rofl.app",
+      jobQueue: DEFAULT_SAPPHIRE_JOB_QUEUE,
+    },
+    fee: "0.30% protocol fee + bridge",
+    feeSplit: "0.15% Treasury + 0.15% $Neat burn · ROFL admin burned",
     summary:
-      "Arbitrum Groth16 shielded pool. The ROFL admin key is permanently burned; legacy Railgun routes live in the legacy app.",
+      "Arbitrum Groth16 shielded pool inside dual attested Intel TDX replicas (m369/m370) with permanently burned ROFL admin — survived Bounty #1 uncracked.",
     facts: [
-      "Groth16 proofs on Arbitrum One",
-      "ROFL admin burned · 0xD632…2eC3",
-      "Runs in the legacy app — not this router",
-      "No new deposits are routed here from Advanced",
+      "Groth16 ZK proofs on Arbitrum One",
+      "ROFL admin permanently burned · 0xD632…2eC3",
+      "Multi-leg randomized exits + 1–8 wallet splits",
+      "Survived live public tracing bounty uncracked",
     ],
-    outputs: [],
-    action: { kind: "link", href: "/legacy.html", label: "Open legacy Railgun routes" },
+    outputs: [
+      {
+        id: "railgun-private-sol",
+        label: "Private SOL",
+        asset: "SOL",
+        icon: "/i/sol.png",
+        mode: "railgun",
+        multiWallet: true,
+        eta: "15–45 min",
+      },
+    ],
+    action: { kind: "route" },
     icon: "",
     monogram: "R",
   },
@@ -269,7 +284,7 @@ export const VERIFIED_CONTRACTS: readonly VerifiedContract[] = [
     address: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
     href: OASIS_ADDRESS(DEFAULT_SAPPHIRE_XMR_JOB_QUEUE),
   },
-  { label: "Railgun ROFL admin · burned", address: RAILGUN_BURNED_ADMIN, href: ARBISCAN_ADDRESS(RAILGUN_BURNED_ADMIN) },
+  { label: "Railgun job queue · Sapphire (burned admin)", address: RAILGUN_BURNED_ADMIN, href: OASIS_ADDRESS(RAILGUN_BURNED_ADMIN) },
 ];
 
 export function getPool(id: string): PrivacyPoolSpec | undefined {

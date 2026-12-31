@@ -33,7 +33,7 @@ describe("privacy pool registry", () => {
     expect(new Set(PRIVACY_POOLS.map((p) => p.id)).size).toBe(6);
     expect(pool("zcash-ironwood").status).toBe("live");
     expect(pool("monero").status).toBe("live");
-    expect(pool("railgun").status).toBe("legacy");
+    expect(pool("railgun").status).toBe("live");
     expect(PRIVACY_POOLS.filter((p) => p.status === "soon").map((p) => p.id)).toEqual([
       "namada",
       "aztec",
@@ -58,11 +58,13 @@ describe("privacy pool registry", () => {
     expect(x.outputs.map((o) => o.mode)).toEqual(["xmr-send", "xmr"]);
     expect(x.enclave).toEqual({ id: "m372", relayUrl: DEFAULT_XMR_ROFL_RELAY_URL, jobQueue: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE });
     const r = pool("railgun");
-    expect(r.action).toMatchObject({ kind: "link", href: "/legacy.html" });
-    expect(isRoutable(r)).toBe(false);
+    expect(r.action.kind).toBe("route");
+    expect(r.outputs.map((o) => o.mode)).toEqual(["railgun"]);
+    expect(isRoutable(r)).toBe(true);
     expect(poolForMode("send").id).toBe("zcash-ironwood");
     expect(poolForMode("zec").id).toBe("zcash-ironwood");
     expect(poolForMode("xmr").id).toBe("monero");
+    expect(poolForMode("railgun").id).toBe("railgun");
   });
 
   it("shortens hex without touching short strings", () => {

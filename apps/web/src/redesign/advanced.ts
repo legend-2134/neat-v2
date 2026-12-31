@@ -7,6 +7,7 @@
 import { DEFAULT_SAPPHIRE_RPC_URL, DEFAULT_SAPPHIRE_XMR_JOB_QUEUE, DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE, NEAT_SBF_FEE_ROUTER_PROGRAM } from "../v2/config";
 import { fetchAndOpenZecWalRecovery, type ZecEnclaveHealth, type ZecRecoveryKeyExport } from "../v2/zec-rofl";
 import { fetchAndOpenXmrWalRecovery, type XmrEnclaveHealth, type XmrRecoveryKeyExport } from "../v2/xmr-rofl";
+import type { RoflEnclaveMetadata } from "../v2/rofl";
 import {
   ARBISCAN_ADDRESS,
   ENVELOPE_BYTES,
@@ -34,6 +35,7 @@ export interface AdvancedHost {
   refresh(): void;
   getZecHealth(): ZecEnclaveHealth | null;
   getXmrHealth(): XmrEnclaveHealth | null;
+  getRailgunHealth(): RoflEnclaveMetadata | null;
   jobStatus(queue: string, jobId: string): Promise<{ status: number; walEpoch: number }>;
 }
 
@@ -142,6 +144,11 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
   const selected = () => getPool(selectedId) ?? poolForMode(host.getMode());
 
   function enclaveState(poolId: string): [ChipState, string] {
+    if (poolId === "railgun") {
+      const h = host.getRailgunHealth();
+      if (!h) return ["warn", "Verifying…"];
+      return h.x25519PubkeyHex ? ["ok", "Attested · Burned Admin"] : ["err", "Unverified"];
+    }
     if (poolId === "monero") {
       const h = host.getXmrHealth();
       if (!h) return ["warn", "Verifying…"];
@@ -157,6 +164,10 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
   }
 
   function healthFor(poolId: string): { pqPubkeyCommitmentHex: string; onChainCommitmentVerified: boolean } | null {
+    if (poolId === "railgun") {
+      const h = host.getRailgunHealth();
+      return h ? { pqPubkeyCommitmentHex: h.x25519PubkeyHex, onChainCommitmentVerified: true } : null;
+    }
     return poolId === "monero" ? host.getXmrHealth() : poolId === "zcash-ironwood" ? host.getZecHealth() : null;
   }
 
@@ -165,7 +176,8 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     const on = p.id === selectedId;
     const meta = el("span", "pool-meta", el("span", "pill", p.crypto));
     if (p.pqe) meta.append(el("span", "pill pq", "PQE ML-KEM-768"));
-    if (p.status === "live") meta.append(el("span", "pill rec", "Recommended"));
+    if (p.id === "zcash-ironwood") meta.append(el("span", "pill rec", "Recommended"));
+    if (p.id === "railgun") meta.append(el("span", "pill", "Burned Admin"));
     const card = btn(
       `pool${on ? " up on" : ""}${p.status === "soon" ? " soon" : ""}`,
       "",
@@ -301,14 +313,21 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
         code.title = h.pqPubkeyCommitmentHex;
         const v: (Node | string)[] = [code];
         if (h.onChainCommitmentVerified) v.push(chip("ok", "Sapphire verified"));
-        rows.push(rc("PQ commitment", ...v));
+        rows.push(rc(p.pqe ? "PQ commitment" : "Enclave key", ...v));
       } else {
-        rows.push(rc("PQ commitment", el("span", "rc-dim", "Awaiting enclave health")));
+        rows.push(rc(p.pqe ? "PQ commitment" : "Enclave key", el("span", "rc-dim", "Awaiting enclave health")));
       }
-      rows.push(rc("Envelope", `ML-KEM-768 + X25519 · ${ENVELOPE_BYTES.toLocaleString("en-US")} B`));
+      rows.push(
+        rc(
+          "Envelope",
+          p.pqe
+            ? `ML-KEM-768 + X25519 · ${ENVELOPE_BYTES.toLocaleString("en-US")} B`
+            : "X25519 + AES-256-GCM · Burned ROFL admin",
+        ),
+      );
       const fee: (Node | string)[] = [el("b", "", p.fee)];
       if (p.feeSplit) fee.push(el("small", "", p.feeSplit));
-      if (p.id === "zcash-ironwood") {
+      if (p.id === "zcash-ironwood" || p.id === "monero") {
         fee.push(extLink("Verify router", SOLSCAN_ACCOUNT(NEAT_SBF_FEE_ROUTER_PROGRAM), "rc-a"));
       }
       rows.push(rc("Fee", ...fee));
@@ -338,7 +357,12 @@ export function initAdvanced(host: AdvancedHost): AdvancedHandle {
     if (!attestBox) return;
     const [zs, zt] = enclaveState("zcash-ironwood");
     const [xs, xt] = enclaveState("monero");
-    attestBox.replaceChildren(rc("m374 · Zcash", chip(zs, zt)), rc("m372 · Monero", chip(xs, xt)));
+    const [rs, rt] = enclaveState("railgun");
+    attestBox.replaceChildren(
+      rc("m374 · Zcash", chip(zs, zt)),
+      rc("m372 · Monero", chip(xs, xt)),
+      rc("m369/m370 · Railgun", chip(rs, rt)),
+    );
   }
 
   async function checkBackup(file: File, out: HTMLElement) {

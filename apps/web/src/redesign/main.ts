@@ -7,6 +7,7 @@
 
 import qrcode from "qrcode-generator";
 import {
+  DEFAULT_SAPPHIRE_JOB_QUEUE,
   DEFAULT_SAPPHIRE_RPC_URL,
   DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
   DEFAULT_SAPPHIRE_ZEC_JOB_QUEUE,
@@ -14,6 +15,12 @@ import {
   DEFAULT_ZEC_ROFL_RELAY_URL,
   NEAT_TOKEN_MINT,
 } from "../v2/config";
+import type { RoflEnclaveMetadata } from "../v2/rofl";
+import {
+  fetchAndVerifyRailgunHealth,
+  quoteRailgunPrivateSend,
+  submitRailgunPrivateSend,
+} from "./railgun-route";
 import {
   fetchAndVerifyZecEnclaveHealth,
   fetchLiveZecHybridQuote,
@@ -43,7 +50,7 @@ import { base58Decode } from "../base58";
 import { initVisualSections, pressGroup } from "./visuals";
 import { initAdvanced, type AdvancedHandle } from "./advanced";
 
-type Mode = "send" | "zec" | "xmr" | "xmr-send";
+type Mode = "send" | "zec" | "xmr" | "xmr-send" | "railgun";
 type SplitMode = "random" | "equal";
 type PaceMode = "normal" | "longer";
 
@@ -234,6 +241,7 @@ let zecUsdPrice = 940.0;
 let xmrUsdPrice = 395.0;
 let zecHealth: ZecEnclaveHealth | null = null;
 let xmrHealth: XmrEnclaveHealth | null = null;
+let railgunHealth: RoflEnclaveMetadata | null = null;
 let connectedWallet: { wallet: StdWallet; account: StdAccount; address: string; name: string; icon?: string } | null =
   null;
 let quoteTimer: number | null = null;
@@ -433,6 +441,13 @@ function updateTimingText() {
     tookTxt.textContent = "Arrives in 60 to 120 minutes · Monero RingCT churn + P2P PTLC";
     return;
   }
+  if (mode === "railgun") {
+    tookTxt.textContent =
+      paceMode === "longer"
+        ? "Arrives in 45 to 90 minutes · Arbitrum Railgun ZK deeper dwell"
+        : "Arrives in 15 to 45 minutes · Arbitrum Railgun ZK (burned admin)";
+    return;
+  }
   if (isMulti) {
     const n = destAddresses.length;
     if (paceMode === "longer") {
@@ -453,10 +468,14 @@ function updateTimingText() {
 
 function renderDestList() {
   const container = $("#dest-list");
-  const isSend = mode === "send";
+  const isSend = mode === "send" || mode === "railgun";
+  const maxWallets = mode === "railgun" ? 8 : MAX_MULTI_WALLETS;
   if (!isSend && destAddresses.length > 1) {
     destAddresses = [destAddresses[0] || ""];
     randomWeights = [randomWeights[0] ?? 1];
+  } else if (destAddresses.length > maxWallets) {
+    destAddresses = destAddresses.slice(0, maxWallets);
+    randomWeights = randomWeights.slice(0, maxWallets);
   }
   const n = destAddresses.length;
   const shares = isSend && n > 1 ? computeWalletSolShares(getAmountSol(), n, splitMode, randomWeights) : [];
@@ -576,6 +595,13 @@ async function verifyEnclaves() {
       adv?.healthChanged();
     })
     .catch(() => {});
+
+  fetchAndVerifyRailgunHealth()
+    .then((h) => {
+      railgunHealth = h;
+      adv?.healthChanged();
+    })
+    .catch(() => {});
 }
 
 function setMode(m: Mode) {
@@ -620,6 +646,15 @@ function setMode(m: Mode) {
     gcImg.src = "/i/sol.png";
     gcTxt.textContent = "SOL";
     goBtn.textContent = "Send privately via Monero";
+  } else if (m === "railgun") {
+    h1Spans[0].textContent = "Send SOL privately";
+    h1Spans[1].textContent = "through Railgun ZK";
+    heroSub.textContent =
+      "Routes SOL through Arbitrum Railgun Groth16 shielded pool inside dual burned-admin Intel TDX enclaves (m369/m370).";
+    gl.textContent = "Receiver gets (Estimated)";
+    gcImg.src = "/i/sol.png";
+    gcTxt.textContent = "SOL";
+    goBtn.textContent = "Send privately via Railgun";
   } else {
     h1Spans[0].textContent = "Swap SOL into";
     h1Spans[1].textContent = "native Monero";
@@ -647,7 +682,7 @@ function scheduleQuote() {
   $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
 
   // Update per-wallet share labels live without recreating inputs
-  if (mode === "send" && destAddresses.length > 1) {
+  if ((mode === "send" || mode === "railgun") && destAddresses.length > 1) {
     const shares = computeWalletSolShares(amt, destAddresses.length, splitMode, randomWeights);
     const badges = document.querySelectorAll<HTMLElement>(".dest-share");
     badges.forEach((b, i) => {
@@ -655,8 +690,13 @@ function scheduleQuote() {
     });
   }
 
-  const nWallets = mode === "send" ? destAddresses.length : 1;
-  const minSol = mode === "xmr" || mode === "xmr-send" ? MIN_SOL_XMR : Number((MIN_SOL_PER_ZEC_WALLET * nWallets).toFixed(2));
+  const nWallets = mode === "send" || mode === "railgun" ? destAddresses.length : 1;
+  const minSol =
+    mode === "xmr" || mode === "xmr-send"
+      ? MIN_SOL_XMR
+      : mode === "railgun"
+        ? Number((0.25 * nWallets).toFixed(2))
+        : Number((MIN_SOL_PER_ZEC_WALLET * nWallets).toFixed(2));
   const tooLow = amt < minSol;
   $("#go").setAttribute("aria-disabled", String(tooLow));
   if (tooLow) {
@@ -693,6 +733,24 @@ async function runLiveQuote(amtSol: number, nWallets: number) {
       $("#net").textContent = `~${fmtUsd(netUsd)} after P2P spread`;
       $("#fee").textContent = `0.50% SBF fee + P2P (~${fmtUsd(estFeeUsd)})`;
       $("#rate").textContent = `1 SOL ≈ ${(solUsdPrice / xmrUsdPrice).toFixed(4)} XMR`;
+    }
+    return;
+  }
+
+  if (mode === "railgun") {
+    try {
+      const rq = await quoteRailgunPrivateSend(amtSol, nWallets);
+      if (mySeq !== quoteSeq) return;
+      $("#get").textContent = rq.estimatedSolOut.toFixed(4);
+      $("#net").textContent = `~${fmtUsd(rq.estimatedSolOut * solUsdPrice)} via ${rq.chainLabel} Railgun ZK`;
+      $("#fee").textContent = `${rq.allInFeePct}% all-in (0.30% protocol + bridge)`;
+      $("#rate").textContent = `1 SOL ≈ ${fmtUsd(solUsdPrice)}`;
+    } catch {
+      if (mySeq !== quoteSeq) return;
+      const fallback = amtSol * 0.99;
+      $("#get").textContent = fallback.toFixed(4);
+      $("#net").textContent = "Estimated · Arbitrum Railgun ZK";
+      $("#fee").textContent = "0.30% protocol + bridge";
     }
     return;
   }
@@ -767,7 +825,7 @@ interface DepositTarget {
   destAddr: string;
   jobId: string;
   delayMins: number;
-  recovery: ZecRecoveryKeyExport | XmrRecoveryKeyExport;
+  recovery: ZecRecoveryKeyExport | XmrRecoveryKeyExport | Record<string, unknown>;
 }
 
 function openDepositDialog(params: {
@@ -971,7 +1029,7 @@ async function handleSubmit() {
   const amtSol = getAmountSol();
   const cleanDests = destAddresses.map((s) => s.trim());
 
-  if (mode === "send" || mode === "xmr-send") {
+  if (mode === "send" || mode === "xmr-send" || mode === "railgun") {
     for (let i = 0; i < cleanDests.length; i++) {
       if (!isSolAddr(cleanDests[i])) {
         setErr(
@@ -1033,6 +1091,37 @@ async function handleSubmit() {
         totalSol: amtSol,
         queueAddr: DEFAULT_SAPPHIRE_XMR_JOB_QUEUE,
         railLabel: isModeB ? "Monero Mode B Private Send (SOL → XMR → SOL, TDX)" : "Monero BasicSwap P2P (TDX)",
+      });
+    } else if (mode === "railgun") {
+      if (!railgunHealth) {
+        goBtn.textContent = "Verifying burned-admin Railgun enclave...";
+        railgunHealth = await fetchAndVerifyRailgunHealth();
+        adv?.healthChanged();
+      }
+      const sub = await submitRailgunPrivateSend({
+        amountSol: amtSol,
+        recipients: cleanDests,
+        splitMode: splitMode === "equal" ? "equal" : "randomized",
+        longerDwell: paceMode === "longer",
+        enclave: railgunHealth,
+        onStage: (msg) => {
+          goBtn.textContent = msg;
+        },
+      });
+      openDepositDialog({
+        targets: [
+          {
+            amountSol: amtSol,
+            depositAddr: sub.depositAddr,
+            destAddr: cleanDests.length > 1 ? `${cleanDests[0]} (+${cleanDests.length - 1} wallets)` : cleanDests[0],
+            jobId: sub.jobId,
+            delayMins: 0,
+            recovery: sub.recovery,
+          },
+        ],
+        totalSol: amtSol,
+        queueAddr: DEFAULT_SAPPHIRE_JOB_QUEUE,
+        railLabel: "Railgun Arbitrum ZK (Burned Admin TDX)",
       });
     } else {
       if (!zecHealth) {
@@ -1125,7 +1214,8 @@ for (const b of Array.from(document.querySelectorAll<HTMLElement>("[data-m]"))) 
 }
 
 $("#add-wallet").onclick = () => {
-  if (mode !== "send" || destAddresses.length >= MAX_MULTI_WALLETS) return;
+  const maxW = mode === "railgun" ? 8 : MAX_MULTI_WALLETS;
+  if ((mode !== "send" && mode !== "railgun") || destAddresses.length >= maxW) return;
   destAddresses.push("");
   randomWeights.push(0.65 + csprngFloat01() * 0.7);
   renderDestList();
@@ -1135,7 +1225,8 @@ $("#add-wallet").onclick = () => {
 };
 
 $("#paste-list").onclick = async () => {
-  if (mode !== "send") return;
+  if (mode !== "send" && mode !== "railgun") return;
+  const maxW = mode === "railgun" ? 8 : MAX_MULTI_WALLETS;
   try {
     const raw = await navigator.clipboard.readText();
     const parsed = raw
@@ -1147,7 +1238,7 @@ $("#paste-list").onclick = async () => {
       return;
     }
     const existing = destAddresses.map((s) => s.trim()).filter(Boolean);
-    const merged = [...existing, ...parsed].slice(0, MAX_MULTI_WALLETS);
+    const merged = [...existing, ...parsed].slice(0, maxW);
     destAddresses = merged;
     randomWeights = merged.map((_, i) => randomWeights[i] ?? 0.65 + csprngFloat01() * 0.7);
     setErr();
@@ -1198,6 +1289,7 @@ adv = initAdvanced({
   refresh: renderDestList,
   getZecHealth: () => zecHealth,
   getXmrHealth: () => xmrHealth,
+  getRailgunHealth: () => railgunHealth,
   jobStatus: fetchSapphireJobStatus,
 });
 renderDestList(); // re-apply timing labels now that the Advanced handle exists
