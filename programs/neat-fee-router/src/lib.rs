@@ -22,6 +22,24 @@ mod entry {
 
 pinocchio::nostd_panic_handler!();
 
+/// Embedded Solana `security.txt` v1 metadata (parsed natively by Solscan & Solana Explorer).
+#[cfg(target_os = "solana")]
+#[no_mangle]
+#[used]
+#[link_section = ".rodata"]
+pub static SECURITY_TXT: &[u8] = concat!(
+    "=======BEGIN SECURITY.TXT V1=======\0",
+    "name\0Neat Protocol Fee Router\0",
+    "project_url\0https://www.neat.exchange\0",
+    "contacts\0link:https://github.com/legend-2134/neat-v2/security/advisories/new,twitter:https://x.com/NEATSTRAT\0",
+    "policy\0https://www.neat.exchange/.well-known/security.txt\0",
+    "preferred_languages\0en\0",
+    "source_code\0https://github.com/legend-2134/neat-v2\0",
+    "expiry\02027-12-31\0",
+    "=======END SECURITY.TXT V1=======\0",
+)
+.as_bytes();
+
 /// Instruction tag: `[0x01, amount_le: u64]` (9 bytes total).
 pub const IX_SPLIT_AND_ROUTE: u8 = 1;
 /// Minimum deposit accepted (`0.01 SOL`).
