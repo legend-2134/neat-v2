@@ -50,8 +50,31 @@ pub const MAX_PENDING_QUEUE_CAPACITY: u64 = 500;
 pub const MAX_JOB_ENVELOPE_BYTES: usize = 5_350;
 /// Maximum allowed supervisor heartbeat staleness before failing readiness (closes P1-11).
 pub const WORKER_HEARTBEAT_STALE_SECS: u64 = 120;
-const SEEN_JOB_ID_TTL_SECS: u64 = 900;
-const SEEN_JOB_ID_MAX_ENTRIES: usize = 4_096;
+const SEEN_JOB_ID_TTL_SECS: u64 = 3_600;
+const SEEN_JOB_ID_MAX_ENTRIES: usize = 8_192;
+const STATUS_CACHE_TTL_SECS: u64 = 10;
+const STATUS_CACHE_MAX_ENTRIES: usize = 4_096;
+
+static CACHED_PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn update_cached_pending_count(count: u64) {
+    CACHED_PENDING_COUNT.store(count, Ordering::Relaxed);
+}
+
+/// Adaptive Hashcash PoW difficulty scaling up as pending queue fills (mirrors m374 — fixes XMR-P1-1!).
+pub fn effective_pow_difficulty_bits(base_bits: u32) -> u32 {
+    let pending = CACHED_PENDING_COUNT.load(Ordering::Relaxed);
+    let bump = (pending / 100).min(6) as u32;
+    base_bits.saturating_add(bump).min(28)
+}
+
+#[derive(Clone, Copy)]
+struct CachedStatusEntry {
+    status: &'static str,
+    stage: &'static str,
+    wal_epoch: u64,
+    fetched_at: Instant,
+}
 
 /// ZeroizeOnDrop wrapper for the enclave's Solana ingress KMS seed (never `Clone` raw seed bytes).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -253,8 +276,6 @@ struct XmrJobStatusResp {
     status: &'static str,
     stage: &'static str,
     wal_epoch: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    diag: Option<String>,
 }
 
 static JOB_LAST_DIAG: std::sync::OnceLock<Mutex<HashMap<[u8; 32], String>>> =
@@ -272,6 +293,7 @@ pub fn record_job_diag(job_id: [u8; 32], code: String) {
     }
 }
 
+#[allow(dead_code)]
 fn lookup_job_diag(job_id: &[u8; 32]) -> Option<String> {
     JOB_LAST_DIAG
         .get()
@@ -322,10 +344,10 @@ async fn health(State(st): State<XmrRelayState>) -> Response {
     with_cors(
         Json(XmrHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v3.9.0",
+            version: "v3.10.0",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
-            pow_difficulty_bits: st.pow_difficulty_bits,
+            pow_difficulty_bits: effective_pow_difficulty_bits(st.pow_difficulty_bits),
             neat_x25519_pubkey: format!(
                 "0x{}",
                 hex::encode(st.pq_keypair.public_key.x25519_public_key)
@@ -380,6 +402,23 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
         }
     };
 
+    static STATUS_CACHE: std::sync::OnceLock<Mutex<HashMap<[u8; 32], CachedStatusEntry>>> =
+        std::sync::OnceLock::new();
+    let cache_lock = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache_lock.lock() {
+        if let Some(hit) = g.get(&id_raw) {
+            if hit.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS {
+                return Json(XmrJobStatusResp {
+                    job_id: format!("0x{}", hex::encode(id_raw)),
+                    status: hit.status,
+                    stage: hit.stage,
+                    wal_epoch: hit.wal_epoch,
+                })
+                .into_response();
+            }
+        }
+    }
+
     let local_stage = st
         .job_cursors
         .lock()
@@ -411,20 +450,31 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
                 XMR_STATUS_PENDING => local_stage.unwrap_or("awaiting_deposit"),
                 _ => "not_found",
             };
-            let bs_d = st
-                .basicswap_diag
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let job_d = lookup_job_diag(&id_raw).unwrap_or_default();
-            let combined_diag = format!("{job_d}|bs={bs_d}");
+            // Strictly zero unauthenticated `diag`/`bs=` internals exposed (fixes XMR-P1-1!)
+            if !matches!(status_str, "not_found" | "unknown") {
+                if let Ok(mut g) = cache_lock.lock() {
+                    if g.len() >= STATUS_CACHE_MAX_ENTRIES {
+                        g.retain(|_, v| v.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS);
+                        if g.len() >= STATUS_CACHE_MAX_ENTRIES {
+                            g.clear();
+                        }
+                    }
+                    g.insert(
+                        id_raw,
+                        CachedStatusEntry {
+                            status: status_str,
+                            stage,
+                            wal_epoch: info.latest_transcript_epoch,
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                }
+            }
             return Json(XmrJobStatusResp {
                 job_id: format!("0x{}", hex::encode(id_raw)),
                 status: status_str,
                 stage,
                 wal_epoch: info.latest_transcript_epoch,
-                diag: Some(combined_diag),
             })
             .into_response();
         }
@@ -444,7 +494,6 @@ async fn get_job_status_inner(st: XmrRelayState, job_id_str: String) -> Response
             "not_found"
         }),
         wal_epoch: 0,
-        diag: lookup_job_diag(&id_raw),
     })
     .into_response()
 }
@@ -536,32 +585,18 @@ async fn submit_job_inner(
         }
     };
 
-    // Verify stateless Hashcash PoW BEFORE consuming rate-limiter tokens so unauthenticated invalid-PoW
-    // floods cannot globally DoS users behind Oasis's single-IP TLS proxy (fixes HIGH-2!)
+    // Verify adaptive Hashcash PoW BEFORE decrypt/rate-limiting (mirrors m374 — fixes XMR-P1-1!)
+    let req_pow_bits = effective_pow_difficulty_bits(st.pow_difficulty_bits);
     let pow_nonce = headers
         .get(XMR_POW_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    if !verify_xmr_pow(&id_raw, &ct, pow_nonce, st.pow_difficulty_bits) {
+    if !verify_xmr_pow(&id_raw, &ct, pow_nonce, req_pow_bits) {
         return (
             StatusCode::FORBIDDEN,
             Json(ErrResp {
                 error: "invalid_pow",
-            }),
-        )
-            .into_response();
-    }
-
-    let allowed = match st.rate_limiter.lock() {
-        Ok(mut rl) => rl.allow(client_key),
-        Err(poisoned) => poisoned.into_inner().allow(client_key),
-    };
-    if !allowed {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ErrResp {
-                error: "rate_limited",
             }),
         )
             .into_response();
@@ -599,6 +634,19 @@ async fn submit_job_inner(
             StatusCode::BAD_REQUEST,
             Json(ErrResp {
                 error: "invalid_job_policy",
+            }),
+        )
+            .into_response();
+    }
+    let allowed = match st.rate_limiter.lock() {
+        Ok(mut rl) => rl.allow(client_key),
+        Err(poisoned) => poisoned.into_inner().allow(client_key),
+    };
+    if !allowed {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrResp {
+                error: "rate_limited",
             }),
         )
             .into_response();

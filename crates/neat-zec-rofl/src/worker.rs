@@ -78,6 +78,9 @@ pub struct ExitLegExecState {
     pub helius_pending_sig: String,
     #[serde(default)]
     pub helius_pending_since_unix: u64,
+    /// Attempt counter so congestion retry (`ClearPendingSig`) immediately escalates to 3-ix priority fees (fixes ZEC-P0-3!).
+    #[serde(default)]
+    pub helius_attempt_count: u8,
     pub completed: bool,
 }
 
@@ -488,6 +491,7 @@ pub trait ZecExecutionPort {
         helius_shield_not_before_unix: u64,
         helius_pending_sig: &str,
         helius_pending_since_unix: u64,
+        helius_attempt_count: u8,
     ) -> Result<ExitLegSettleOutcome, &'static str>;
 
     /// Securely deletes per-job Zcash wallet directory after completion.
@@ -657,12 +661,37 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
             if ctx.now_unix < ingress_not_before_unix {
                 return Ok(ZecStepOutcome::WaitingForIngressJitter);
             }
-            let (fee_split_sig, rail, oneclick_in_deposit) = exec.execute_sol_ingress_to_ironwood(
+            let (fee_split_sig, rail, oneclick_in_deposit) = match exec.execute_sol_ingress_to_ironwood(
                 &job_id,
                 deposit_lamports,
                 &per_job_u1_addr,
                 job.min_zec_out_zats,
-            )?;
+            ) {
+                Ok(v) => v,
+                Err("slippage_floor_exceeded")
+                    if job.quote_expires_unix > 0 && ctx.now_unix > job.quote_expires_unix =>
+                {
+                    // Sustained slippage failure past quote expiry: refund SOL cleanly instead of wedging (ZEC-P2-4!)
+                    if !origin_solana_addr.is_empty()
+                        && exec
+                            .refund_solana_to_origin(&job_id, &origin_solana_addr, deposit_lamports)
+                            .is_ok()
+                    {
+                        finalizer.push(
+                            job_id,
+                            lease_epoch,
+                            XMR_STATUS_ABORTED_TO_ORIGIN,
+                            ctx.now_unix,
+                        );
+                        return Ok(ZecStepOutcome::ReadyToFinalize {
+                            lease_epoch,
+                            final_status: XMR_STATUS_ABORTED_TO_ORIGIN,
+                        });
+                    }
+                    return Err("slippage_floor_exceeded");
+                }
+                Err(e) => return Err(e),
+            };
             Ok(ZecStepOutcome::Progressed {
                 next_cursor: ZecJobCursor::IngressDispatched {
                     lease_epoch,
@@ -780,6 +809,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                             helius_shield_not_before_unix: 0,
                             helius_pending_sig: String::new(),
                             helius_pending_since_unix: 0,
+                            helius_attempt_count: 0,
                             completed: false,
                         });
                     }
@@ -815,6 +845,12 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
             let mut progressed = false;
 
             let incomplete_count = legs.iter().filter(|l| !l.completed).count();
+            let any_leg_refunded = legs.iter().any(|l| l.refunded_once);
+            let total_incomplete_zats: u64 = legs
+                .iter()
+                .filter(|l| !l.completed)
+                .map(|l| l.amount_zats)
+                .fold(0u64, |acc, x| acc.saturating_add(x));
 
             // Process legs strictly in order so Ironwood change notes never collide between legs
             for leg in &mut legs {
@@ -828,24 +864,28 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                 //         (NEVER reuse `per_job_u1_addr` — closes P0-1 1Click recipient==refundTo leak!)
                 //         then request 1Click Direct Native SOL egress quote.
                 if leg.oneclick_out_t1.is_empty() {
-                    // If this leg was refunded by 1Click, wait until the refund note ACTUALLY confirms
-                    // (`spendable >= refund_min_zats + reserve`) BEFORE re-quoting or clamping!
-                    // Only clamp to `spendable - reserve` on the final incomplete leg once the refund has
-                    // arrived so we NEVER prematurely shrink the leg and strand refunded ZEC (closes Claude P1!).
-                    if leg.refunded_once {
+                    // Multi-leg refund safety (ZEC-P1-6): require spendable to cover ALL incomplete legs
+                    // minus refund fee slack so leg[0] never steals leg[1..N]'s ZEC before its refund confirms!
+                    // Also allow clamping the final leg whenever ANY prior leg experienced a refund.
+                    if leg.refunded_once || (any_leg_refunded && incomplete_count == 1) {
                         let (_, spendable, _) = exec.sync_per_job_ironwood_balance(&job_id)?;
                         let reserve = crate::planner::ZEC_ZIP317_TEX_RESERVE_ZATS_PER_LEG;
-                        let min_expected = leg
-                            .refund_min_zats
-                            .max(crate::planner::ZEC_MIN_EXIT_LEG_ZATS)
-                            .saturating_add(reserve);
-                        if spendable < min_expected {
-                            // Refund note hasn't confirmed into spendable balance yet — wait cleanly!
-                            break;
+                        if leg.refunded_once {
+                            let min_expected = if incomplete_count > 1 {
+                                total_incomplete_zats
+                                    .saturating_sub(100_000)
+                                    .saturating_add((incomplete_count as u64).saturating_mul(reserve))
+                            } else {
+                                leg.refund_min_zats.saturating_add(reserve)
+                            };
+                            if spendable < min_expected {
+                                // Refund note hasn't confirmed into spendable balance yet — wait cleanly!
+                                break;
+                            }
                         }
                         if incomplete_count == 1 {
                             let max_sendable = spendable.saturating_sub(reserve);
-                            if max_sendable < leg.amount_zats {
+                            if max_sendable > 0 && max_sendable < leg.amount_zats {
                                 leg.amount_zats = max_sendable;
                             }
                         }
@@ -934,6 +974,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     leg.helius_shield_not_before_unix,
                     &leg.helius_pending_sig,
                     leg.helius_pending_since_unix,
+                    leg.helius_attempt_count,
                 ) {
                     Ok(ExitLegSettleOutcome::Settled { lamports, sig }) => {
                         leg.omni_zec_received_zats = lamports;
@@ -958,19 +999,17 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                     Ok(ExitLegSettleOutcome::ClearPendingSig) => {
                         leg.helius_pending_sig.clear();
                         leg.helius_pending_since_unix = 0;
+                        // Escalate next retry immediately to 3-ix ComputeBudget + live p75 priority fee (fixes ZEC-P0-3!)
+                        leg.helius_attempt_count = leg.helius_attempt_count.saturating_add(1);
                         progressed = true;
                         break;
                     }
                     Ok(ExitLegSettleOutcome::Pending) => {}
                     Err("oneclick_egress_refunded") => {
                         // 1Click refunded ZEC back to our diversified `refund_u1_addr` inside the same
-                        // per-job Ironwood wallet: record `refund_min_zats` (original leg minus up to
-                        // 100k zat refund fee tolerance) so Step 1 waits for the refund note to confirm
-                        // BEFORE re-quoting!
-                        leg.refund_min_zats = leg
-                            .amount_zats
-                            .saturating_sub(100_000)
-                            .max(crate::planner::ZEC_MIN_EXIT_LEG_ZATS);
+                        // per-job Ironwood wallet: record `refund_min_zats` without forcing ZEC_MIN_EXIT_LEG_ZATS
+                        // so small refunded legs never deadlock (fixes ZEC-P1-6!).
+                        leg.refund_min_zats = leg.amount_zats.saturating_sub(100_000).max(50_000);
                         leg.refund_u1_addr.clear();
                         leg.oneclick_out_t1.clear();
                         leg.oneclick_out_tex1.clear();
@@ -979,6 +1018,7 @@ pub fn advance_zec_job_step<Q: ZecSapphireQueuePort, E: ZecExecutionPort>(
                         leg.helius_shield_not_before_unix = 0;
                         leg.helius_pending_sig.clear();
                         leg.helius_pending_since_unix = 0;
+                        leg.helius_attempt_count = 0;
                         leg.refunded_once = true;
                         progressed = true;
                         break;

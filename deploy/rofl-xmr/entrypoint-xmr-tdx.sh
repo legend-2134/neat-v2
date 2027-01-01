@@ -192,9 +192,14 @@ if "litecoin" in cc:
     ltc_ok = probe_electrum_dicts([
         ("litecoin.stackwallet.com", 20063),
         ("electrum.ltc.xurious.com", 50002),
+        ("electrum-ltc.bysh.me", 50002),
+        ("backup.electrum-ltc.org", 443),
     ])
     if not ltc_ok:
-        ltc_ok = [{"host": "litecoin.stackwallet.com", "port": 20063, "ssl": True}]
+        ltc_ok = [
+            {"host": "litecoin.stackwallet.com", "port": 20063, "ssl": True},
+            {"host": "electrum.ltc.xurious.com", "port": 50002, "ssl": True},
+        ]
     cc["litecoin"]["electrum_clearnet_servers"] = ltc_ok
     cc["litecoin"].pop("electrum_server", None)
 
@@ -202,6 +207,7 @@ if "bitcoin" in cc:
     btc_ok = probe_electrum_dicts([
         ("bitcoin.stackwallet.com", 50002),
         ("electrum.blockstream.info", 50002),
+        ("electrum.emzy.de", 50002),
     ])
     if not btc_ok:
         btc_ok = [{"host": "electrum.blockstream.info", "port": 50002, "ssl": True}]
@@ -213,20 +219,28 @@ with open(tmp_cfg, "w") as f:
     f.flush()
     os.fsync(f.fileno())
 os.replace(tmp_cfg, cfg_path)
-
-# Ensure every previously handed-out BTC/LTC deposit address is included in funded scans immediately on boot
-db_path = os.path.join(sys.argv[1], "db.sqlite")
-if os.path.exists(db_path):
-    try:
-        import sqlite3
-        con = sqlite3.connect(db_path, timeout=5)
-        con.execute("UPDATE wallet_addresses SET is_funded = 1 WHERE ever_used = 1 AND coin_type IN (1, 3)")
-        con.commit()
-        con.close()
-    except Exception:
-        pass
 PY
 chown swap_user:swap_user "$DATADIR/basicswap.json" 2>/dev/null || true
+
+# Run boot SQLite refresh strictly as `swap_user` (NEVER root — fixes XMR-P1-3 -wal ownership trap!)
+# and scope `is_funded = 1` strictly to funded or recent 64 addresses (fixes XMR-P1-4 O(N) Electrum ban!).
+if [ -f "$DATADIR/db.sqlite" ]; then
+  gosu swap_user /opt/venv/bin/python - "$DATADIR/db.sqlite" <<'PY' || true
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1], timeout=5)
+con.execute("""
+  UPDATE wallet_addresses SET is_funded = 1
+  WHERE coin_type IN (1, 3) AND ever_used = 1 AND (
+    cached_balance > 0
+    OR rowid > COALESCE((SELECT MAX(rowid) - 64 FROM wallet_addresses WHERE coin_type IN (1, 3)), 0)
+  )
+""")
+con.commit()
+con.close()
+PY
+fi
+# Reclaim any old persistent bs_stdout.log from 4 GiB TDX disk (fixes XMR-P1-3 ENOSPC!)
+rm -f "$DATADIR/bs_stdout.log" 2>/dev/null || true
 
 # Supervised dual-process lifecycle (fixes P2-8 swallowed exit code & ordered drain):
 BS_PID=""
@@ -251,7 +265,9 @@ shutdown_gracefully() {
 trap shutdown_gracefully SIGTERM SIGINT
 
 rm -f "$DATADIR/.pids" 2>/dev/null || true
-gosu swap_user basicswap-run -datadir="$DATADIR" >"$DATADIR/bs_stdout.log" 2>&1 &
+# Route BasicSwap stdout/stderr to ephemeral /dev/null (BasicSwap already maintains its own rotated log)
+# so logs can NEVER exhaust the 4 GiB persistent TDX volume (fixes XMR-P1-3!).
+gosu swap_user basicswap-run -datadir="$DATADIR" >/dev/null 2>&1 &
 BS_PID=$!
 
 /app/neat-xmr-rofl "$@" &

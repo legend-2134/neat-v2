@@ -249,8 +249,10 @@ let destAddresses: string[] = [""];
 let randomWeights: number[] = [0.65 + csprngFloat01() * 0.7];
 
 let solUsdPrice = 60.0;
-let zecUsdPrice = 940.0;
-let xmrUsdPrice = 395.0;
+let zecUsdPrice = 1020.0;
+let ltcUsdPrice = 40.0;
+let xmrUsdPrice = 400.0;
+let liveXmrPriceLoaded = false;
 let zecHealth: ZecEnclaveHealth | null = null;
 let xmrHealth: XmrEnclaveHealth | null = null;
 let railgunHealth: RoflEnclaveMetadata | null = null;
@@ -260,9 +262,19 @@ let connectedWallet: { wallet: StdWallet; account: StdAccount; address: string; 
 let quoteTimer: number | null = null;
 let quoteSeq = 0;
 let activePollTimer: number | null = null;
+let activePollGeneration = 0;
 let depositDialogActive = false;
 let depositBackupDownloaded = false;
 let adv: AdvancedHandle | null = null;
+
+function csprngShuffle<T>(arr: T[]): T[] {
+  const out = arr.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(csprngFloat01() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
 
 // Guard against accidental tab close before saving PQ recovery backup
 window.addEventListener("beforeunload", (e) => {
@@ -293,6 +305,19 @@ subscribeSolanaWallet((ws) => {
 // Modal dialog
 const dlg = el("dialog", "dlg");
 document.body.append(dlg);
+function confirmCloseDepositDialog(): boolean {
+  if (!depositDialogActive || depositBackupDownloaded) return true;
+  return window.confirm(
+    "You haven't downloaded your Post-Quantum Recovery Backup yet. Closing destroys your in-browser recovery keys. Close anyway?",
+  );
+}
+dlg.addEventListener("cancel", (e) => {
+  // Prevent Escape key from silently destroying PQ recovery keys (fixes WEB-P1-3!)
+  if (depositDialogActive && !depositBackupDownloaded) {
+    e.preventDefault();
+    if (confirmCloseDepositDialog()) dlg.close();
+  }
+});
 dlg.onclick = (e) => {
   // Never destroy active deposit recovery keys on an accidental backdrop click (fixes P1!)
   if (e.target === dlg && !depositDialogActive) dlg.close();
@@ -300,14 +325,21 @@ dlg.onclick = (e) => {
 dlg.onclose = () => {
   depositDialogActive = false;
   depositBackupDownloaded = false;
+  activePollGeneration++;
   if (activePollTimer !== null) {
-    clearInterval(activePollTimer);
+    clearTimeout(activePollTimer);
     activePollTimer = null;
   }
 };
 
 function showDialog(title: string, ...body: (Node | string)[]) {
-  const closeBtn = mkBtn("sq up x", () => dlg.close(), iconMask("plus"));
+  const closeBtn = mkBtn(
+    "sq up x",
+    () => {
+      if (confirmCloseDepositDialog()) dlg.close();
+    },
+    iconMask("plus"),
+  );
   closeBtn.setAttribute("aria-label", "Close");
   const h = el("h2", "", title);
   h.id = "dt";
@@ -468,10 +500,11 @@ function formatDurationRange(minMins: number, maxMins: number): string {
 
 function updateTimingText() {
   const tookTxt = $("#took-txt");
-  const isMulti = mode === "send" && destAddresses.length > 1;
-  $("#add-row").hidden = mode !== "send";
+  const supportsMulti = mode === "send" || mode === "railgun";
+  const isMulti = supportsMulti && destAddresses.length > 1;
+  $("#add-row").hidden = !supportsMulti;
   $("#multi-ctl").hidden = !isMulti;
-  $("#when").hidden = mode !== "send" && mode !== "helius-unlink";
+  $("#when").hidden = mode !== "send" && mode !== "helius-unlink" && mode !== "railgun";
 
   // Reuse the exact 2-button #when toggle, adapting labels cleanly for 1 vs multi-wallet
   const whenBtns = $("#when").querySelectorAll<HTMLButtonElement>("button");
@@ -615,22 +648,53 @@ function renderDestList() {
   updateTimingText();
 }
 
-// Refresh live spot price (Jupiter SOL -> USDC)
+// Refresh live spot prices (Jupiter SOL->USDC, 1Click tokens SOL/ZEC/LTC, and BasicSwap live XMR->LTC orderbook!)
 async function refreshSpotPrices() {
+  await Promise.allSettled([
+    (async () => {
+      const r = await fetch(
+        `https://lite-api.jup.ag/swap/v1/quote?inputMint=${WSOL_MINT}&outputMint=${USDC_SOL_MINT}&amount=1000000000&slippageBps=50`,
+        { signal: AbortSignal.timeout(10_000) },
+      );
+      if (r.ok) {
+        const j = (await r.json()) as { outAmount?: string };
+        const px = Number(j.outAmount || "0") / 1e6;
+        if (px > 1 && px < 10_000) solUsdPrice = px;
+      }
+    })(),
+    (async () => {
+      const r = await fetch("https://1click.chaindefuser.com/v0/tokens", {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (r.ok) {
+        const toks = (await r.json()) as Array<{ symbol?: string; price?: number }>;
+        for (const t of toks) {
+          const sym = (t.symbol || "").toUpperCase();
+          const p = Number(t.price || 0);
+          if (!Number.isFinite(p) || p <= 0) continue;
+          if (sym === "ZEC" && p > 10 && p < 100_000) {
+            zecUsdPrice = p;
+          } else if (sym === "LTC" && p > 5 && p < 10_000) {
+            ltcUsdPrice = p;
+          } else if (sym === "SOL" && p > 1 && p < 10_000 && solUsdPrice === 60.0) {
+            solUsdPrice = p;
+          }
+        }
+      }
+    })(),
+  ]);
   try {
-    const r = await fetch(
-      `https://lite-api.jup.ag/swap/v1/quote?inputMint=${WSOL_MINT}&outputMint=${USDC_SOL_MINT}&amount=1000000000&slippageBps=50`,
-      { signal: AbortSignal.timeout(10_000) },
-    );
-    if (r.ok) {
-      const j = (await r.json()) as { outAmount?: string };
-      const px = Number(j.outAmount || "0") / 1e6;
-      if (px > 1 && px < 10_000) {
-        solUsdPrice = px;
-        visuals.updateSpotPrices(solUsdPrice, xmrUsdPrice);
+    const obRes = await fetch("/api/xmr-orderbook", { signal: AbortSignal.timeout(8_000) });
+    if (obRes.ok) {
+      const ob = (await obRes.json()) as { pairs?: Record<string, Array<{ rate?: number }>> };
+      const bestRate = Number(ob.pairs?.["XMR->LTC"]?.[0]?.rate || 0);
+      if (Number.isFinite(bestRate) && bestRate > 0.1 && bestRate < 1000 && ltcUsdPrice > 5) {
+        xmrUsdPrice = bestRate * ltcUsdPrice;
+        liveXmrPriceLoaded = true;
       }
     }
   } catch {}
+  visuals.updateSpotPrices(solUsdPrice, xmrUsdPrice);
   scheduleQuote();
 }
 
@@ -874,8 +938,10 @@ async function runLiveQuote(amtSol: number, nWallets: number) {
     const totalOut = q.estimatedOutput * nWallets;
     $("#get").textContent = totalOut.toFixed(4);
     const feePct = (q.estimatedCostBps / 100).toFixed(2);
+    if (q.shieldedZats > 0) {
+      zecUsdPrice = (perWalletSol * solUsdPrice * 0.995) / (q.shieldedZats / 1e8);
+    }
     if (mode === "zec") {
-      if (q.estimatedOutput > 0) zecUsdPrice = (perWalletSol * solUsdPrice * 0.995) / q.estimatedOutput;
       $("#net").textContent = `~${fmtUsd(totalOut * zecUsdPrice)} shielded ZEC`;
       $("#fee").textContent = `${feePct}% all-in (incl. 0.50% SBF fee)`;
       $("#rate").textContent = `1 ZEC ≈ ${fmtUsd(zecUsdPrice)}`;
@@ -906,12 +972,38 @@ async function fetchSolBalance(addr: string): Promise<number> {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [addr] }),
     cache: "no-store",
     credentials: "omit",
+    signal: AbortSignal.timeout(10_000),
   });
-  const j = (await r.json()) as { result?: { value?: number } };
-  return j.result?.value ?? 0;
+  if (!r.ok) throw new Error(`Solana RPC HTTP ${r.status}`);
+  const j = (await r.json()) as { result?: { value?: number }; error?: unknown };
+  if (j.error || typeof j.result?.value !== "number") throw new Error("Solana balance RPC error");
+  return j.result.value;
 }
 
-async function fetchSapphireJobStatus(queueAddr: string, jobIdHex: string): Promise<{ status: number; walEpoch: number }> {
+async function fetchSolAddressHasAnyTx(addr: string): Promise<boolean> {
+  const r = await fetch(SOL_RPC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "getSignaturesForAddress",
+      params: [addr, { limit: 1, commitment: "confirmed" }],
+    }),
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!r.ok) throw new Error(`Solana RPC HTTP ${r.status}`);
+  const j = (await r.json()) as { result?: unknown[]; error?: unknown };
+  if (j.error || !Array.isArray(j.result)) throw new Error("Solana tx history RPC error");
+  return j.result.length > 0;
+}
+
+async function fetchSapphireJobStatus(
+  queueAddr: string,
+  jobIdHex: string,
+): Promise<{ status: number; leaseEpoch: number; walEpoch: number }> {
   const cleanId = jobIdHex.replace(/^0x/i, "").padStart(64, "0");
   const r = await fetch(DEFAULT_SAPPHIRE_RPC_URL, {
     method: "POST",
@@ -924,14 +1016,18 @@ async function fetchSapphireJobStatus(queueAddr: string, jobIdHex: string): Prom
     }),
     cache: "no-store",
     credentials: "omit",
+    signal: AbortSignal.timeout(10_000),
   });
-  const j = (await r.json()) as { result?: string };
+  if (!r.ok) throw new Error(`Sapphire RPC HTTP ${r.status}`);
+  const j = (await r.json()) as { result?: string; error?: unknown };
+  if (j.error) throw new Error("Sapphire job status RPC error");
   const hex = (j.result || "").replace(/^0x/i, "");
   // Support both 2-word NeatJobQueue (Railgun) and 7-word NeatXmrJobQueue (ZEC/XMR) ABI returns (fixes P2!)
-  if (hex.length < 64 * 2) return { status: 0, walEpoch: 0 };
+  if (hex.length < 64 * 2) return { status: 0, leaseEpoch: 0, walEpoch: 0 };
   const status = Number(BigInt(`0x${hex.slice(0, 64)}`));
+  const leaseEpoch = hex.length >= 64 * 3 ? Number(BigInt(`0x${hex.slice(64 * 2, 64 * 3)}`)) : 0;
   const walEpoch = hex.length >= 64 * 6 ? Number(BigInt(`0x${hex.slice(64 * 5, 64 * 6)}`)) : 0;
-  return { status, walEpoch };
+  return { status, leaseEpoch, walEpoch };
 }
 
 interface DepositTarget {
@@ -965,6 +1061,24 @@ function openDepositDialog(params: {
   const statusBox = el("div", "status-box down", statusText, statusDetail);
 
   const actions = el("div", "dlg-actions");
+
+  // Place PQ recovery backup export FIRST so users save recovery keys before funding (fixes WEB-P1-3!)
+  const backupBtn = mkBtn(
+    "btn up wide",
+    () => {
+      const payload = isMulti
+        ? { version: 1, bundleCount: params.targets.length, createdAtIso: new Date().toISOString(), jobs: params.targets.map((t) => t.recovery) }
+        : first.recovery;
+      downloadJson(`neat-pq-recovery-${first.jobId.slice(2, 10)}.json`, payload);
+      depositBackupDownloaded = true;
+      backupBtn.textContent = "Recovery backup downloaded";
+    },
+    isMulti
+      ? `1. Download Bundled PQ Recovery Backup (${params.targets.length} jobs)`
+      : "1. Download Post-Quantum Recovery Backup (.json)",
+  );
+  actions.append(backupBtn);
+
   if (connectedWallet) {
     const txChunks = Math.ceil(params.targets.length / MAX_TRANSFERS_PER_SOL_TX);
     const paidTargetIndices = new Set<number>();
@@ -975,27 +1089,39 @@ function openDepositDialog(params: {
       if (paidTargetIndices.size > 0) return `Retry remaining ${rem}/${params.targets.length} wallets`;
       return isMulti
         ? txChunks > 1
-          ? `Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL in ${txChunks} txs)`
-          : `Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL) in 1 tx`
-        : `Pay ${first.amountSol} SOL with ${connectedWallet!.name}`;
+          ? `2. Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL in ${txChunks} txs)`
+          : `2. Pay all ${params.targets.length} wallets (${params.totalSol.toFixed(4)} SOL) in 1 tx`
+        : `2. Pay ${first.amountSol} SOL with ${connectedWallet!.name}`;
     };
     const payBtn = mkBtn(
       "btn up go wide",
       async () => {
-        if (!connectedWallet) {
+        const activeWallet = connectedWallet;
+        if (!activeWallet) {
           statusDetail.textContent = "Wallet disconnected — reconnect your Solana wallet first.";
           return;
         }
         payBtn.disabled = true;
         try {
-          // Determine ONLY unpaid targets (prevents multi-tx retry double-spend P0!)
+          // Fail-closed pre-flight check across BOTH Solana & Sapphire so retrying after an enclave
+          // sweep can NEVER double-spend SOL into an already-used one-time ingress address (fixes WEB-P0-1!)
+          payBtn.textContent = "Verifying unpaid addresses on-chain...";
           const unpaid: { idx: number; toBase58: string; lamports: bigint }[] = [];
           for (let i = 0; i < params.targets.length; i++) {
             if (paidTargetIndices.has(i)) continue;
             const lamports = BigInt(Math.round(params.targets[i].amountSol * 1e9));
-            // Also skip targets already funded on-chain
-            const curBal = await fetchSolBalance(params.targets[i].depositAddr).catch(() => 0);
-            if (BigInt(curBal) >= (lamports * 95n) / 100n) {
+            const [curBal, hasAnyTx, sap] = await Promise.all([
+              fetchSolBalance(params.targets[i].depositAddr),
+              fetchSolAddressHasAnyTx(params.targets[i].depositAddr),
+              fetchSapphireJobStatus(params.queueAddr, params.targets[i].jobId),
+            ]);
+            if (
+              BigInt(curBal) >= (lamports * 95n) / 100n ||
+              hasAnyTx ||
+              sap.leaseEpoch > 0 ||
+              sap.walEpoch > 0 ||
+              sap.status >= 2
+            ) {
               paidTargetIndices.add(i);
               continue;
             }
@@ -1003,37 +1129,40 @@ function openDepositDialog(params: {
           }
           if (unpaid.length === 0) {
             payBtn.textContent = "All wallets already funded";
+            statusDetail.textContent = "Every deposit address already has on-chain activity — refusing duplicate send.";
             return;
           }
-          const remainingChunks = Math.ceil(unpaid.length / MAX_TRANSFERS_PER_SOL_TX);
+          // Fisher-Yates shuffle funding transfer order so Solana tx order never leaks delay/share order (WEB-P1-1!)
+          const shuffledUnpaid = csprngShuffle(unpaid);
+          const remainingChunks = Math.ceil(shuffledUnpaid.length / MAX_TRANSFERS_PER_SOL_TX);
           const neededLamports =
-            unpaid.reduce((acc, t) => acc + t.lamports, 0n) +
+            shuffledUnpaid.reduce((acc, t) => acc + t.lamports, 0n) +
             BigInt(remainingChunks) * 15_000n +
             890_880n;
           payBtn.textContent = "Checking wallet SOL balance...";
-          const payerBal = await fetchSolanaBalanceLamports(connectedWallet.address);
+          const payerBal = await fetchSolanaBalanceLamports(activeWallet.address);
           if (payerBal < neededLamports) {
             throw new Error(
               `Insufficient SOL balance (${(Number(payerBal) / 1e9).toFixed(4)} SOL) — need at least ${(Number(neededLamports) / 1e9).toFixed(4)} SOL including Solana fees & rent floor.`,
             );
           }
 
-          for (let start = 0; start < unpaid.length; start += MAX_TRANSFERS_PER_SOL_TX) {
-            const chunk = unpaid.slice(start, start + MAX_TRANSFERS_PER_SOL_TX);
+          for (let start = 0; start < shuffledUnpaid.length; start += MAX_TRANSFERS_PER_SOL_TX) {
+            const chunk = shuffledUnpaid.slice(start, start + MAX_TRANSFERS_PER_SOL_TX);
             const cIdx = Math.floor(start / MAX_TRANSFERS_PER_SOL_TX) + 1;
             payBtn.textContent =
               remainingChunks > 1
-                ? `Approve tx ${cIdx}/${remainingChunks} in ${connectedWallet.name}...`
-                : `Approve in ${connectedWallet.name}...`;
+                ? `Approve tx ${cIdx}/${remainingChunks} in ${activeWallet.name}...`
+                : `Approve in ${activeWallet.name}...`;
             const blockhash = await latestBlockhash(SOL_RPC_URL);
             const unsigned = buildUnsignedMultiSolTransferTx(
-              connectedWallet.address,
+              activeWallet.address,
               chunk.map((c) => ({ toBase58: c.toBase58, lamports: c.lamports })),
               blockhash,
             );
             const sigBytes = await signAndSend(
-              connectedWallet.wallet,
-              connectedWallet.account,
+              activeWallet.wallet,
+              activeWallet.account,
               unsigned,
               "solana:mainnet",
               SOL_RPC_URL,
@@ -1055,22 +1184,6 @@ function openDepositDialog(params: {
     );
     actions.append(payBtn);
   }
-
-  const backupBtn = mkBtn(
-    "btn up wide",
-    () => {
-      const payload = isMulti
-        ? { version: 1, bundleCount: params.targets.length, createdAtIso: new Date().toISOString(), jobs: params.targets.map((t) => t.recovery) }
-        : first.recovery;
-      downloadJson(`neat-pq-recovery-${first.jobId.slice(2, 10)}.json`, payload);
-      depositBackupDownloaded = true;
-      backupBtn.textContent = "Recovery backup downloaded";
-    },
-    isMulti
-      ? `Download Bundled PQ Recovery Backup (${params.targets.length} jobs)`
-      : "Download Post-Quantum Recovery Backup (.json)",
-  );
-  actions.append(backupBtn);
 
   const line = (k: string, v: string) => el("div", "", el("span", "", k), el("b", "", v));
 
@@ -1101,7 +1214,7 @@ function openDepositDialog(params: {
       el(
         "div",
         "dlg-note",
-        "Ed25519 enclave attestation verified. Save your recovery backup before closing — once your deposit confirms, you can close this tab safely.",
+        "Ed25519 enclave attestation verified. Fund within 60 minutes from a self-custody wallet (avoid slow exchange withdrawals — expired/aborted refunds return to the sender). Save your recovery backup before closing.",
       ),
     );
   } else {
@@ -1112,7 +1225,7 @@ function openDepositDialog(params: {
         cBtn.textContent = "Copied";
         setTimeout(() => (cBtn.textContent = "Copy"), 1400);
       }, "Copy");
-      const pace = i === 0 ? "Window 1 (30–90m)" : `+${t.delayMins}m staggered`;
+      const pace = t.delayMins <= 0 ? "Window 1 (30–90m)" : `+${t.delayMins}m staggered`;
       listWrap.append(
         el(
           "div",
@@ -1140,35 +1253,65 @@ function openDepositDialog(params: {
       el(
         "div",
         "dlg-note",
-        "All Ed25519 enclave attestations verified. Download your bundled recovery backup before closing — everything settles automatically on-chain.",
+        "All Ed25519 enclave attestations verified. Fund within 60 minutes (1-click funding batches transfers from your wallet; for maximum unlinkability, fund separately). Download your bundled recovery backup before closing.",
       ),
     );
   }
 
-  // Live on-chain polling across 1..N jobs
-  activePollTimer = window.setInterval(async () => {
+  // Guarded chained setTimeout poller (prevents overlapping RPC storms on N=100 & handles STATUS_ABORTED_TO_ORIGIN!)
+  const myPollGen = ++activePollGeneration;
+  const knownStates = new Map<string, { funded: boolean; wal: boolean; done: boolean; aborted: boolean }>();
+  const pollOnce = async () => {
+    if (myPollGen !== activePollGeneration || !depositDialogActive) return;
     try {
+      const unresolved = params.targets.filter((t) => {
+        const s = knownStates.get(t.jobId);
+        return !s || (!s.done && !s.aborted);
+      });
+      const sample = unresolved.length > 12 ? csprngShuffle(unresolved).slice(0, 12) : csprngShuffle(unresolved);
+      for (const t of sample) {
+        if (myPollGen !== activePollGeneration || !depositDialogActive) return;
+        try {
+          const [inBal, sap] = await Promise.all([
+            fetchSolBalance(t.depositAddr),
+            fetchSapphireJobStatus(params.queueAddr, t.jobId),
+          ]);
+          const aborted = sap.status === 3;
+          const done = sap.status === 2;
+          const wal = sap.walEpoch > 0 || done;
+          const funded = inBal >= Math.round(t.amountSol * 1e9 * 0.95) || sap.leaseEpoch > 0 || wal || aborted;
+          knownStates.set(t.jobId, { funded, wal, done, aborted });
+        } catch {}
+      }
       let fundedCount = 0;
       let walCount = 0;
       let doneCount = 0;
+      let abortedCount = 0;
       for (const t of params.targets) {
-        const [inBal, sap] = await Promise.all([
-          fetchSolBalance(t.depositAddr),
-          fetchSapphireJobStatus(params.queueAddr, t.jobId),
-        ]);
-        if (inBal >= Math.round(t.amountSol * 1e9 * 0.95) || sap.walEpoch > 0 || sap.status === 2) fundedCount++;
-        if (sap.walEpoch > 0 || sap.status === 2) walCount++;
-        if (sap.status === 2) doneCount++;
+        const s = knownStates.get(t.jobId);
+        if (!s) continue;
+        if (s.funded) fundedCount++;
+        if (s.wal) walCount++;
+        if (s.done) doneCount++;
+        if (s.aborted) abortedCount++;
       }
-      if (doneCount === params.targets.length) {
-        statusText.textContent = "All transfers completed & finalized on Oasis Sapphire";
-        statusDetail.textContent = "Every staggered exit landed cleanly with zero link to your source wallet.";
-        if (activePollTimer !== null) clearInterval(activePollTimer);
+      if (doneCount + abortedCount === params.targets.length) {
+        if (abortedCount > 0) {
+          statusText.textContent = isMulti
+            ? `Settled: ${doneCount} completed, ${abortedCount} refunded to sender (${params.railLabel})`
+            : `Transfer refunded to sender wallet (${params.railLabel})`;
+          statusDetail.textContent =
+            "A quote expired or tripped slippage/compliance checks and was refunded to the originating Solana address.";
+        } else {
+          statusText.textContent = "All transfers completed & finalized on Oasis Sapphire";
+          statusDetail.textContent = `Settled cleanly via ${params.railLabel}.`;
+        }
+        return;
       } else if (walCount > 0) {
         statusText.textContent = isMulti
-          ? `Shielded in Zcash Ironwood (${walCount}/${params.targets.length} WAL verified, ${doneCount} completed)`
-          : "Shielded in Zcash Ironwood · Recovery WAL verified";
-        statusDetail.textContent = "Dwelling inside the shared Zcash pool before staggered direct Native SOL exits.";
+          ? `Shielded in ${params.railLabel} (${walCount}/${params.targets.length} WAL verified, ${doneCount} completed)`
+          : `Shielded via ${params.railLabel} · Recovery WAL verified`;
+        statusDetail.textContent = "Dwelling inside the shielded pool before unlinked exit settlement.";
       } else if (fundedCount > 0) {
         statusText.textContent = isMulti
           ? `Deposits confirmed (${fundedCount}/${params.targets.length}) — enclave checkpointing...`
@@ -1176,7 +1319,12 @@ function openDepositDialog(params: {
         statusDetail.textContent = "Writing post-quantum WAL backup to Oasis Sapphire before routing.";
       }
     } catch {}
-  }, 15_000);
+    if (myPollGen === activePollGeneration && depositDialogActive) {
+      const jitterMs = 14_000 + Math.floor(csprngFloat01() * 5_000);
+      activePollTimer = window.setTimeout(() => void pollOnce(), jitterMs);
+    }
+  };
+  activePollTimer = window.setTimeout(() => void pollOnce(), 12_000);
 }
 
 // Form submission — REAL live cryptographic sealing, PoW, & Ed25519 attestation check!
@@ -1230,13 +1378,19 @@ async function handleSubmit() {
         adv?.healthChanged();
       }
       const isModeB = mode === "xmr-send";
+      if (!liveXmrPriceLoaded) {
+        goBtn.textContent = "Fetching live XMR orderbook price...";
+        await refreshSpotPrices();
+      }
+      if (!liveXmrPriceLoaded || xmrUsdPrice <= 10 || solUsdPrice <= 1) {
+        setErr("Could not fetch live Monero orderbook pricing — refusing to submit without slippage protection. Please retry.");
+        return;
+      }
       const nowUnix = Math.floor(Date.now() / 1000);
-      // Bind real slippage floor (~93% of estimated XMR output) & 1h quote expiry into sealed payload (fixes P0!)
+      // Bind real live-orderbook slippage floor for BOTH Mode A (~92%) and Mode B (~88%) (fixes WEB-P0-2!)
       const estNetUsd = amtSol * solUsdPrice * 0.985;
-      const minXmrOutPiconero =
-        !isModeB && xmrUsdPrice > 10
-          ? BigInt(Math.max(1, Math.floor((estNetUsd / xmrUsdPrice) * 0.93 * 1e12)))
-          : 0n;
+      const slipFactor = isModeB ? 0.88 : 0.92;
+      const minXmrOutPiconero = BigInt(Math.max(1, Math.floor((estNetUsd / xmrUsdPrice) * slipFactor * 1e12)));
       const sub = await submitSealedXmrSwapJob({
         health: xmrHealth,
         mode: isModeB ? "sol_xmr_sol" : "sol_to_xmr",
@@ -1262,7 +1416,8 @@ async function handleSubmit() {
         railLabel: isModeB ? "Monero Mode B Private Send (SOL → XMR → SOL, TDX)" : "Monero BasicSwap P2P (TDX)",
       });
     } else if (mode === "helius-shield") {
-      if (!connectedWallet) {
+      const snapWallet = connectedWallet;
+      if (!snapWallet) {
         goBtn.disabled = false;
         goBtn.textContent = origLabel;
         openWalletDialog();
@@ -1272,9 +1427,13 @@ async function handleSubmit() {
       const grossLamports = BigInt(Math.round(amtSol * 1e9));
       goBtn.textContent = "Checking wallet balance & 2-RPC Helius registry...";
       const [payerBal, reg] = await Promise.all([
-        fetchSolanaBalanceLamports(connectedWallet.address),
+        fetchSolanaBalanceLamports(snapWallet.address),
         lookupHeliusUserRecord(cleanDests[0]),
       ]);
+      if (!connectedWallet || connectedWallet.address !== snapWallet.address) {
+        setErr("Connected wallet changed during preflight — please review and submit again.");
+        return;
+      }
       if (payerBal < grossLamports + HELIUS_PAYER_FEE_RENT_BUFFER_LAMPORTS) {
         setErr(
           `Insufficient SOL balance — leave at least 0.001 SOL above ${amtSol} SOL for Solana network fees & rent-exempt floor.`,
@@ -1290,7 +1449,7 @@ async function handleSubmit() {
       goBtn.textContent = "Building atomic SBF + Helius shield tx...";
       const bh = await fetchSolanaLatestBlockhash();
       const { tx, split } = buildAtomicNeatHeliusShieldTx({
-        payer: new PublicKey(connectedWallet.address),
+        payer: new PublicKey(snapWallet.address),
         recipientPubkey: new PublicKey(cleanDests[0]),
         ownerHash: reg.record.ownerHash,
         grossLamports,
@@ -1299,8 +1458,8 @@ async function handleSubmit() {
       goBtn.textContent = "Approve in wallet...";
       const rawBytes = tx.serialize({ requireAllSignatures: false, verifySignatures: false });
       const sigBytes = await signAndSend(
-        connectedWallet.wallet,
-        connectedWallet.account,
+        snapWallet.wallet,
+        snapWallet.account,
         new Uint8Array(rawBytes),
         "solana:mainnet",
         SOL_RPC_URL,
@@ -1382,20 +1541,24 @@ async function handleSubmit() {
 
       const n = mode === "send" ? cleanDests.length : 1;
       const shares = computeWalletSolShares(amtSol, n, splitMode, randomWeights);
-      // Fetch fresh live ZEC hybrid quote BEFORE sealing so every job binds real slippage floors
-      // & 1h expiry into the PQ-sealed payload (fixes P0 zero-slippage on ZEC + Helius Unlink!).
+      // Quote at per-wallet average share size so fixed 25,000 zat 1Click bridge fee is priced accurately
+      // and NEVER rely on hardcoded stale zecUsdPrice (fixes WEB-P0-2!).
       goBtn.textContent = "Fetching live Zcash Ironwood quote...";
+      const avgShareSol = amtSol / Math.max(1, n);
       const liveZecRefQuote = await fetchLiveZecHybridQuote({
-        amountSol: amtSol,
+        amountSol: avgShareSol,
         mode: mode === "zec" ? "sol_to_zec" : "sol_zec_sol",
-      }).catch(() => null);
+      });
+      if (liveZecRefQuote.shieldedZats > 0) {
+        zecUsdPrice = (avgShareSol * solUsdPrice * 0.995) / (liveZecRefQuote.shieldedZats / 1e8);
+      }
       const quoteExpiresUnix = Math.floor(Date.now() / 1000) + 3600;
-      const targets: DepositTarget[] = [];
       const [gapLo, gapHi] = MULTI_GAP_SECS;
       let cumulativeDelaySecs = 0;
 
-      for (let i = 0; i < n; i++) {
-        goBtn.textContent = n > 1 ? `Sealing wallet ${i + 1}/${n} (PQ + PoW)...` : "Sealing PQ envelope & solving PoW...";
+      // Build submission plan then CSPRNG-shuffle order so Sapphire submitJob order never leaks
+      // monotonic delay or share ordering (fixes WEB-P1-1!).
+      const planItems = Array.from({ length: n }, (_, i) => {
         let delaySecs = 0;
         if (mode === "send" || mode === "helius-unlink") {
           if (n > 1) {
@@ -1411,37 +1574,46 @@ async function handleSubmit() {
             delaySecs = paceMode === "longer" ? 28_800 + Math.floor(csprngFloat01() * 54_000) : 0;
           }
         }
+        return { dest: cleanDests[i], shareSol: shares[i], delaySecs };
+      });
+      const shuffledPlan = n > 1 ? csprngShuffle(planItems) : planItems;
+      const targets: DepositTarget[] = [];
 
-        const shareRatio = amtSol > 0 ? shares[i] / amtSol : 1;
-        const minZecOutZats =
-          mode === "zec" && liveZecRefQuote && liveZecRefQuote.estimatedOutput > 0
-            ? BigInt(Math.max(1, Math.floor(liveZecRefQuote.estimatedOutput * shareRatio * 0.94 * 1e8)))
-            : mode !== "zec" && solUsdPrice > 1 && zecUsdPrice > 10
-              ? BigInt(Math.max(1, Math.floor(((shares[i] * solUsdPrice) / zecUsdPrice) * 0.92 * 1e8)))
-              : 0n;
+      for (let i = 0; i < shuffledPlan.length; i++) {
+        const item = shuffledPlan[i];
+        goBtn.textContent = n > 1 ? `Sealing wallet ${i + 1}/${n} (PQ + PoW)...` : "Sealing PQ envelope & solving PoW...";
+        if (i > 0 && n > 1) {
+          // Small CSPRNG inter-submit jitter breaks tight same-block Nexus submit clustering
+          await new Promise((r) => setTimeout(r, 250 + Math.floor(csprngFloat01() * 600)));
+        }
+        // Compute exact per-share expected shielded zats accounting for fixed 25,000 zat 1Click inbound fee
+        const grossAvgInZats = liveZecRefQuote.shieldedZats + 25_000;
+        const shareScale = avgShareSol > 0 ? item.shareSol / avgShareSol : 1;
+        const estShareShieldedZats = Math.max(0, Math.floor(grossAvgInZats * shareScale) - 25_000);
+        const minZecOutZats = BigInt(Math.max(1, Math.floor(estShareShieldedZats * 0.92)));
         const minSolOutLamports =
-          mode !== "zec" && liveZecRefQuote && liveZecRefQuote.estimatedOutput > 0
-            ? BigInt(Math.max(1, Math.floor(liveZecRefQuote.estimatedOutput * shareRatio * 0.92 * 1e9)))
+          mode !== "zec" && liveZecRefQuote.estimatedOutput > 0
+            ? BigInt(Math.max(1, Math.floor(liveZecRefQuote.estimatedOutput * shareScale * 0.92 * 1e9)))
             : 0n;
 
         // For helius-unlink, ZERO browser RPC lookup of PDA(dest_sol) — m374 verifies regy3WAe... via 2-RPC quorum inside TDX!
         const sub = await submitSealedZecSwapJob({
           health: zecHealth,
           mode: mode === "zec" ? "sol_to_zec" : "sol_zec_sol",
-          destSolAddress: mode === "send" || mode === "helius-unlink" ? cleanDests[i] : undefined,
-          destZecU1Address: mode === "zec" ? cleanDests[0] : undefined,
+          destSolAddress: mode === "send" || mode === "helius-unlink" ? item.dest : undefined,
+          destZecU1Address: mode === "zec" ? item.dest : undefined,
           exitToHeliusRing: mode === "helius-unlink",
-          minDwellDelaySecs: delaySecs,
+          minDwellDelaySecs: item.delaySecs,
           minZecOutZats,
           minSolOutLamports,
           quoteExpiresUnix,
         });
         targets.push({
-          amountSol: shares[i],
+          amountSol: item.shareSol,
           depositAddr: sub.jobSolIngressAddr,
-          destAddr: cleanDests[i],
+          destAddr: item.dest,
           jobId: sub.jobId,
-          delayMins: Math.round(delaySecs / 60),
+          delayMins: Math.round(item.delaySecs / 60),
           recovery: sub.recovery,
         });
       }

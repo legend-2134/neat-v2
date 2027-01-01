@@ -42,23 +42,25 @@ FROM --platform=linux/amd64 ghcr.io/legend-2134/neat-rofl@sha256:c8e2d9db79851df
 
 USER root
 WORKDIR /app
-# Patch BasicSwap 0.19.7 Electrum full-scan & rescan bugs so newly allocated nextdepositaddr
-# addresses are ALWAYS scanned on every Electrum refresh (never invisible behind funded_only=True!)
+# Patch BasicSwap 0.19.7 Electrum periodic full-scan (every 3rd cycle instead of 6th — avoids O(N) Fulcrum ban!)
+# and assert the upstream rescan cursor.execute typo patch succeeds cleanly (fixes XMR-P1-4 & P2-3!).
 RUN /opt/venv/bin/python - <<'PY'
 btc_p = "/opt/venv/lib/python3.13/site-packages/basicswap/interface/btc/btc.py"
 with open(btc_p, "r") as f:
     s = f.read()
 old = "do_full_scan = scan_counter % 6 == 0"
 assert old in s, "expected do_full_scan line in btc.py"
-s = s.replace(old, "do_full_scan = True", 1)
+s = s.replace(old, "do_full_scan = scan_counter % 3 == 0", 1)
 with open(btc_p, "w") as f:
     f.write(s)
 
 bs_p = "/opt/venv/lib/python3.13/site-packages/basicswap/basicswap.py"
 with open(bs_p, "r") as f:
     s2 = f.read()
+old2 = 'self.execute(\n                    cursor,\n                    "DELETE FROM wallet_watch_only WHERE coin_type = ?",'
+assert old2 in s2, "expected self.execute typo in basicswap.py"
 s2 = s2.replace(
-    'self.execute(\n                    cursor,\n                    "DELETE FROM wallet_watch_only WHERE coin_type = ?",',
+    old2,
     'cursor.execute(\n                    "DELETE FROM wallet_watch_only WHERE coin_type = ?",',
     1,
 )

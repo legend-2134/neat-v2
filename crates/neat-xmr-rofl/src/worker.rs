@@ -116,6 +116,18 @@ pub struct ModeBLiveExitState {
     pub oneclick_out_send_atomic: u128,
     #[serde(default)]
     pub oneclick_out_txid: String,
+    /// Persisted once-per-job LTC refund address for Mode B 1Click egress (fixes XMR-P0-3 / P1-4!).
+    #[serde(default)]
+    pub oneclick_refund_ltc_addr: String,
+    /// Deadline unix timestamp for current 1Click egress quote (handles INCOMPLETE_DEPOSIT expiry!).
+    #[serde(default)]
+    pub oneclick_quote_expires_unix: u64,
+    /// Block height when entry XMR was redeemed (enforces 10-block unlock before Phase 1 checks spendable XMR!).
+    #[serde(default)]
+    pub redeemed_block_height: u64,
+    /// Set true after 1Click REFUNDED/FAILED so Phase 3 waits for on-chain LTC refund arrival before re-quoting!
+    #[serde(default)]
+    pub awaiting_1click_refund: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -713,6 +725,57 @@ impl CoarseFinalizeBatcher {
         self.queue.len()
     }
 
+    /// Pops at most 1 shuffled chunk of `<= 8` ready jobs whose `lease_epoch` matches `header_epochs`
+    /// in RAM (dropping stale finalized IDs with zero extra RPC calls — mirrors m374 v4.8.0!).
+    pub fn pop_ready_chunk(
+        &mut self,
+        sapphire_now_unix: u64,
+        header_epochs: &std::collections::HashMap<[u8; 32], u64>,
+    ) -> Vec<([u8; 32], u64, u8, u64)> {
+        let current_epoch = sapphire_now_unix / XMR_FINALIZE_EPOCH_SECS;
+        let mut ready = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.queue.len());
+        while let Some(item) = self.queue.pop_front() {
+            if item.3 < current_epoch {
+                match header_epochs.get(&item.0).copied() {
+                    Some(onchain_ep) if onchain_ep > 0 => {
+                        self.seen.remove(&item.0);
+                        ready.push((item.0, onchain_ep, item.2, item.3));
+                    }
+                    None => {
+                        // Already finalized / absent from pending headers — drop cleanly!
+                        self.seen.remove(&item.0);
+                    }
+                    _ => remaining.push_back(item),
+                }
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        // Fisher-Yates shuffle ready items before taking at most 1 chunk of 8
+        for i in (1..ready.len()).rev() {
+            let j = random_u64_inclusive(0, i as u64) as usize;
+            ready.swap(i, j);
+        }
+        let overflow = if ready.len() > XMR_BATCH_FINALIZE_MAX_ITEMS {
+            ready.split_off(XMR_BATCH_FINALIZE_MAX_ITEMS)
+        } else {
+            Vec::new()
+        };
+        for item in overflow {
+            self.seen.insert(item.0);
+            remaining.push_back(item);
+        }
+        self.queue = remaining;
+        ready
+    }
+
+    pub fn requeue_items(&mut self, items: Vec<([u8; 32], u64, u8, u64)>) {
+        for (id, ep, st, ce) in items {
+            self.push_with_epoch(id, ep, st, ce);
+        }
+    }
+
     pub fn maybe_flush<S: SapphireQueueDriver>(
         &mut self,
         sapphire: &mut S,
@@ -986,7 +1049,6 @@ pub fn advance_xmr_job_step<
                 job.quantum_shielded_railgun,
                 prelim.forward_lamports,
             )?;
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
             let bh = solana.latest_blockhash()?;
             let (split_tx, _) = build_signed_sol_fee_split_tx(
                 &ingress_key,
@@ -1105,7 +1167,6 @@ pub fn advance_xmr_job_step<
                 &user_recovery_pk,
                 &wal,
             )?;
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
             sapphire.checkpoint_transcript(&job_id, lease_epoch, &wal_state_hash, &pq_wal_ct)?;
             Ok(JobStepOutcome::Progressed {
                 next_cursor: JobStepCursor::WalCheckpointed {
@@ -1148,7 +1209,6 @@ pub fn advance_xmr_job_step<
             if normalize_txid_hex(&broadcast_txid) != lock_a_txid_hex {
                 return Err("lock_a_txid_mismatch_with_wal");
             }
-            sapphire.renew_lease(&job_id, lease_epoch, ctx.lease_duration_secs)?;
             // Only release the per-coin concurrency lock once Chain A Lock has >= 1 confirmation (fixes P1-8!)
             if basicswap.is_lock_a_confirmed_on_chain(&bid_id) {
                 basicswap.mark_lock_a_confirmed(&job_id);
@@ -1318,6 +1378,10 @@ pub fn advance_xmr_job_step<
                                 oneclick_out_ltc_dep: String::new(),
                                 oneclick_out_send_atomic: 0,
                                 oneclick_out_txid: String::new(),
+                                oneclick_refund_ltc_addr: String::new(),
+                                oneclick_quote_expires_unix: 0,
+                                redeemed_block_height: redeemed.block_height,
+                                awaiting_1click_refund: false,
                             }),
                         });
                     }

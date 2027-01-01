@@ -239,6 +239,7 @@ mod tests {
             _helius_shield_not_before_unix: u64,
             _helius_pending_sig: &str,
             _helius_pending_since_unix: u64,
+            _helius_attempt_count: u8,
         ) -> Result<ExitLegSettleOutcome, &'static str> {
             self.settled_legs += 1;
             Ok(ExitLegSettleOutcome::Settled {
@@ -391,6 +392,7 @@ mod tests {
                 helius_shield_not_before_unix: 0,
                 helius_pending_sig: String::new(),
                 helius_pending_since_unix: 0,
+                helius_attempt_count: 0,
                 completed: false,
             }],
         };
@@ -658,15 +660,16 @@ mod tests {
         assert_eq!(tx[tx.len() - 78], HELIUS_IX_TAG_DEPOSIT);
         assert_eq!(tx[tx.len() - 1], 0); // memo = None
 
-        // 2b. v4.6.0 Organic 1-instruction Helius deposit tx + human-rounded SOL quantization (non-zero rent-exempt postBal)
+        // 2b. v4.8.0 Organic 1-instruction Helius deposit tx + bounded 0.001 SOL quantization (< 0.0019 SOL residual!)
         let q1 = compute_quantized_helius_deposit_lamports(95_820_579, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
-        assert_eq!(q1, 90_000_000); // 0.09 SOL clean round deposit, leaving 0.005815579 SOL (>= rent-exempt!)
+        assert_eq!(q1, 94_000_000); // 0.094 SOL clean round deposit, leaving 0.001815579 SOL (>= rent-exempt!)
         assert!(95_820_579 - q1 - SOLANA_BASE_TX_FEE_LAMPORTS >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS);
+        assert!(95_820_579 - q1 - SOLANA_BASE_TX_FEE_LAMPORTS < 2_000_000);
         let q2 = compute_quantized_helius_deposit_lamports(50_500_000, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
-        assert_eq!(q2, 40_000_000); // steps down to preserve rent-exempt remainder!
+        assert_eq!(q2, 49_000_000); // bounded residual < 0.0019 SOL (fixes ZEC-P1-4 21% small-leg abandonment!)
         assert!(50_500_000 - q2 - SOLANA_BASE_TX_FEE_LAMPORTS >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS);
         let q3 = compute_quantized_helius_deposit_lamports(1_547_312_000, SOLANA_BASE_TX_FEE_LAMPORTS).unwrap();
-        assert_eq!(q3, 1_540_000_000);
+        assert_eq!(q3, 1_546_000_000);
         let (org_tx, org_net, org_sig) = build_signed_helius_sol_deposit_tx_exact(
             &exit_key,
             &bh,
@@ -679,7 +682,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(org_net, 90_000_000);
+        assert_eq!(org_net, 94_000_000);
         assert!(!org_sig.is_empty());
         assert!(org_tx.len() < tx.len()); // strictly smaller than 3-ix ComputeBudget tx
         assert_eq!(org_tx[org_tx.len() - 78], HELIUS_IX_TAG_DEPOSIT);

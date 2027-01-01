@@ -70,6 +70,9 @@ impl IpTokenBucket {
         let now = Instant::now();
         if self.buckets.len() > 8192 {
             self.buckets.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 600);
+            if self.buckets.len() > 8192 {
+                self.buckets.clear();
+            }
         }
         let entry = self.buckets.entry(key).or_insert((self.burst, now));
         let dt = now.duration_since(entry.1).as_secs_f64();
@@ -202,7 +205,7 @@ async fn health(State(st): State<ZecRelayState>) -> Response {
     with_cors(
         Json(ZecHealthResp {
             status: if worker_ok { "ok" } else { "degraded" },
-            version: "v4.7.0-ironwood-helius",
+            version: "v4.8.0-ironwood-helius",
             pool: "zcash-ironwood-nu8",
             envelope_version: PQ_HYBRID_ENVELOPE_VERSION,
             pq_kem: "ML-KEM-768+X25519+AES-256-GCM",
@@ -261,16 +264,6 @@ async fn submit_job(
     if verify_pow_header(&id_raw, &ct_bytes, pow_hdr, req_pow_bits).is_err() {
         return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "invalid_pow" })).into_response());
     }
-    // Post-PoW per-IP token bucket + bounded submit concurrency (mitigates queue-fill & pool starvation)
-    static SUBMIT_RL: std::sync::OnceLock<Mutex<IpTokenBucket>> = std::sync::OnceLock::new();
-    let allowed = SUBMIT_RL
-        .get_or_init(|| Mutex::new(IpTokenBucket::new(20.0, 0.5)))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allow(addr.ip());
-    if !allowed {
-        return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "rate_limited" })).into_response());
-    }
     static SUBMIT_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     let Ok(_submit_permit) = SUBMIT_SEM
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
@@ -290,6 +283,16 @@ async fn submit_job(
     };
     if validate_zec_job_payload(&id_raw, &job).is_err() {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "invalid_job_policy" })).into_response());
+    }
+    // Proxy-safe submit rate guard placed AFTER PQ decrypt + policy validation (kills single-proxy-IP DoS ZEC-P1-1!)
+    static SUBMIT_RL: std::sync::OnceLock<Mutex<IpTokenBucket>> = std::sync::OnceLock::new();
+    let allowed = SUBMIT_RL
+        .get_or_init(|| Mutex::new(IpTokenBucket::new(120.0, 5.0)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(addr.ip());
+    if !allowed {
+        return with_cors((StatusCode::TOO_MANY_REQUESTS, Json(ErrResp { error: "rate_limited" })).into_response());
     }
     if job.mode == crate::planner::ZecRouteMode::SolZecSol && !st.mode_b_enabled {
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "mode_b_disabled" })).into_response());
@@ -313,6 +316,9 @@ async fn submit_job(
         }
         if seen.len() >= SEEN_JOB_ID_MAX_ENTRIES {
             seen.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(SEEN_JOB_ID_TTL_SECS));
+            if seen.len() >= SEEN_JOB_ID_MAX_ENTRIES {
+                seen.clear();
+            }
         }
     }
 
@@ -414,11 +420,10 @@ async fn get_job_status(
         return with_cors((StatusCode::BAD_REQUEST, Json(ErrResp { error: "invalid_job_id" })).into_response());
     };
 
-    // Per-IP rate limiting + 10s bounded status cache + 16-permit concurrency semaphore
-    // (closes whitehat Finding #2: GET /v1/zec/jobs/:job_id Tokio blocking-pool & RPC amplification!).
+    // Proxy-safe status rate guard (behind ROFL terminate-tls single proxy IP!) + 10s cache + 16-permit sem (fixes ZEC-P1-1!)
     static STATUS_RL: std::sync::OnceLock<Mutex<IpTokenBucket>> = std::sync::OnceLock::new();
     let allowed = STATUS_RL
-        .get_or_init(|| Mutex::new(IpTokenBucket::new(30.0, 2.0)))
+        .get_or_init(|| Mutex::new(IpTokenBucket::new(300.0, 60.0)))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .allow(addr.ip());
@@ -473,22 +478,24 @@ async fn get_job_status(
                     XMR_STATUS_ABORTED_TO_ORIGIN => ("aborted", "aborted"),
                     _ => ("unknown", "unknown"),
                 };
-                if let Ok(mut g) = cache_lock.lock() {
-                    if g.len() >= STATUS_CACHE_MAX_ENTRIES {
-                        g.retain(|_, v| v.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS);
+                if status != "unknown" {
+                    if let Ok(mut g) = cache_lock.lock() {
                         if g.len() >= STATUS_CACHE_MAX_ENTRIES {
-                            g.clear();
+                            g.retain(|_, v| v.fetched_at.elapsed().as_secs() < STATUS_CACHE_TTL_SECS);
+                            if g.len() >= STATUS_CACHE_MAX_ENTRIES {
+                                g.clear();
+                            }
                         }
+                        g.insert(
+                            id_raw,
+                            CachedStatusEntry {
+                                status,
+                                stage,
+                                wal_epoch: info.latest_transcript_epoch,
+                                fetched_at: Instant::now(),
+                            },
+                        );
                     }
-                    g.insert(
-                        id_raw,
-                        CachedStatusEntry {
-                            status,
-                            stage,
-                            wal_epoch: info.latest_transcript_epoch,
-                            fetched_at: Instant::now(),
-                        },
-                    );
                 }
                 return with_cors(
                     Json(ZecJobStatusResp {

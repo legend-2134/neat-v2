@@ -123,6 +123,7 @@ export interface ZecLiveQuote {
   mode: ZecRouteMode;
   inputSol: number;
   estimatedOutput: number; // ZEC for sol_to_zec, SOL for sol_zec_sol
+  shieldedZats: number; // Live shielded ZEC zats entering Ironwood (post-SBF & 1Click inbound fee)
   outputSymbol: "ZEC" | "SOL";
   estimatedCostBps: number;
   estimatedMinutes: number;
@@ -236,6 +237,12 @@ export async function fetchAndVerifyZecEnclaveHealth(params: {
   if (computedCommitment !== (h.pq_pubkey_commitment || "").toLowerCase()) {
     throw new Error("SECURITY ALERT: ZEC enclave PQ commitment self-check mismatch");
   }
+  if (
+    h.sapphire_job_queue &&
+    h.sapphire_job_queue.trim().toLowerCase() !== params.sapphireZecJobQueue.trim().toLowerCase()
+  ) {
+    throw new Error("SECURITY ALERT: ZEC enclave reported unexpected Sapphire job queue address");
+  }
 
   const rpcs = Array.from(new Set([params.sapphireRpcUrl, ...SAPPHIRE_BACKUP_RPCS])).slice(0, 2);
   const commitments = await Promise.all(
@@ -296,6 +303,7 @@ export async function fetchLiveZecHybridQuote(params: {
       mode: "sol_to_zec",
       inputSol: params.amountSol,
       estimatedOutput: outZec,
+      shieldedZats,
       outputSymbol: "ZEC",
       estimatedCostBps: Math.max(50, costBps),
       estimatedMinutes: 3,
@@ -318,6 +326,7 @@ export async function fetchLiveZecHybridQuote(params: {
     mode: "sol_zec_sol",
     inputSol: params.amountSol,
     estimatedOutput: totalOutSol,
+    shieldedZats,
     outputSymbol: "SOL",
     estimatedCostBps: totalCostBps,
     estimatedMinutes: splits === 1 ? 15 : 25 + splits * 6,
@@ -435,30 +444,48 @@ export async function submitSealedZecSwapJob(params: {
     throw new Error("SECURITY ALERT: Enclave Ed25519 ingress address attestation signature INVALID!");
   }
 
-  // Verify the submitted job is actually PENDING (status == 1) on Oasis Sapphire before showing deposit address
+  // Fail-closed: verify the submitted job is actually PENDING (status == 1) on Oasis Sapphire across RPC failover
   const cleanId = jobIdHex.replace(/^0x/i, "").padStart(64, "0");
-  const statusCall = await fetcher(DEFAULT_SAPPHIRE_RPC_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "eth_call",
-      params: [{ to: params.health.sapphireJobQueue, data: `0x2081f4c8${cleanId}` }, "latest"],
-    }),
-    cache: "no-store",
-    credentials: "omit",
-    signal: AbortSignal.timeout(15_000),
-  }).catch(() => null);
-  if (statusCall && statusCall.ok) {
-    const sj = (await statusCall.json()) as { result?: string };
-    const hex = (sj.result || "").replace(/^0x/i, "");
-    if (hex.length >= 64) {
+  const statusRpcs = Array.from(new Set([DEFAULT_SAPPHIRE_RPC_URL, ...SAPPHIRE_BACKUP_RPCS]));
+  let confirmedPending = false;
+  let lastSeenStatus: number | null = null;
+  for (const rpcUrl of statusRpcs) {
+    try {
+      const statusCall = await fetcher(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_call",
+          params: [{ to: params.health.sapphireJobQueue, data: `0x2081f4c8${cleanId}` }, "latest"],
+        }),
+        cache: "no-store",
+        credentials: "omit",
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!statusCall.ok) continue;
+      const sj = (await statusCall.json()) as { result?: string; error?: unknown };
+      if (sj.error) continue;
+      const hex = (sj.result || "").replace(/^0x/i, "");
+      if (hex.length < 64) continue;
       const stNum = Number(BigInt(`0x${hex.slice(0, 64)}`));
-      if (stNum !== 1) {
-        throw new Error(`SECURITY ALERT: Submitted ZEC job is not PENDING on Oasis Sapphire (status=${stNum}).`);
+      lastSeenStatus = stNum;
+      if (stNum === 1) {
+        confirmedPending = true;
+        break;
       }
+      if (stNum !== 0) {
+        throw new Error(`SECURITY ALERT: Submitted ZEC job has unexpected Oasis Sapphire status=${stNum}.`);
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("SECURITY ALERT:")) throw e;
     }
+  }
+  if (!confirmedPending) {
+    throw new Error(
+      `SECURITY ALERT: Could not confirm submitted ZEC job is PENDING on Oasis Sapphire (lastStatus=${lastSeenStatus ?? "rpc_unavailable"}) — refusing to show deposit address.`,
+    );
   }
 
   return {
@@ -517,8 +544,14 @@ export async function fetchAndOpenZecWalRecovery(params: {
   const resolvedEpoch = Number(BigInt(`0x${rawHex.slice(64, 128)}`));
   const onChainHash = `0x${rawHex.slice(128, 192)}`.toLowerCase();
   const bytesOff = Number(BigInt(`0x${rawHex.slice(192, 256)}`)) * 2;
+  if (!Number.isSafeInteger(bytesOff) || bytesOff < 256 || bytesOff + 64 > rawHex.length) {
+    throw new Error("Malformed Sapphire recovery transcript ABI offset");
+  }
   const bytesLen = Number(BigInt(`0x${rawHex.slice(bytesOff, bytesOff + 64)}`));
   if (bytesLen === 0) return { status, resolvedEpoch, transcript: null };
+  if (!Number.isSafeInteger(bytesLen) || bytesLen > 16_384 || bytesOff + 64 + bytesLen * 2 > rawHex.length) {
+    throw new Error("Malformed Sapphire recovery transcript length");
+  }
 
   const ctBytes = hexToBytes(rawHex.slice(bytesOff + 64, bytesOff + 64 + bytesLen * 2));
   const plain = openHybridPqBytes(

@@ -443,10 +443,10 @@ pub fn compute_helius_deposit_total_fee(cu_limit: u32, cu_price_micro_lamports: 
         .ok_or("helius_fee_overflow")
 }
 
-/// Computes a human-rounded Helius deposit amount (0.01 SOL step for >= 0.05 SOL; 0.005 SOL step
-/// for 0.02..0.05 SOL) leaving a realistic rent-exempt non-zero post-balance (`>= 0.00089088 SOL`)
-/// on the exit EOA — killing BOTH the 9-decimal dust-free sweep fingerprint (`0.095813079 SOL`)
-/// AND the `postBal == 0` virgin-EOA drain fingerprint!
+/// Computes a clean human-rounded Helius deposit amount (`0.001 SOL` step) leaving a bounded
+/// rent-exempt non-zero post-balance (`0.00089088 .. 0.00189 SOL`, max < 0.0019 SOL residual)
+/// on the exit EOA — killing the 9-decimal dust-free sweep and `postBal == 0` fingerprints
+/// without abandoning up to 21% of small legs (fixes ZEC-P1-4!).
 pub fn compute_quantized_helius_deposit_lamports(
     available_lamports: u64,
     total_fee: u64,
@@ -454,13 +454,10 @@ pub fn compute_quantized_helius_deposit_lamports(
     if available_lamports < total_fee.saturating_add(100_000) {
         return Err("helius_deposit_too_small");
     }
-    let step: u64 = if available_lamports >= 50_000_000 {
-        10_000_000 // 0.01 SOL clean human denomination (max residual ~0.0109 SOL)
-    } else if available_lamports >= 20_000_000 {
-        5_000_000 // 0.005 SOL clean human denomination
-    } else {
+    let step: u64 = 1_000_000; // 0.001 SOL clean denomination (max residual < 0.0019 SOL)
+    if available_lamports < 10_000_000 {
         return Ok(available_lamports - total_fee);
-    };
+    }
     let max_with_rent = available_lamports
         .saturating_sub(total_fee)
         .saturating_sub(SOLANA_RENT_EXEMPT_MIN_LAMPORTS);

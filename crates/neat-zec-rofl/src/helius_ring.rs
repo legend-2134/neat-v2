@@ -39,7 +39,7 @@ pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSe
                 "encoding": "base64",
                 "commitment": "finalized",
                 "filters": [{"dataSize": HELIUS_USER_RECORD_SIZE}],
-                "dataSlice": {"offset": 1, "length": 32}
+                "dataSlice": {"offset": 0, "length": 33}
             }
         ]
     });
@@ -57,7 +57,7 @@ pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSe
         data: (String, String),
     }
 
-    const MAX_GPA_BODY_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB hard cap (kills unbounded into_json OOM!)
+    const MAX_GPA_BODY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (supports ~220k+ registered users safely; fixes ZEC-P2-1!)
 
     // Prefer endpoints that allow getProgramAccounts (e.g. api.mainnet-beta.solana.com) by trying all URLs
     for url in rpc_urls.iter().rev() {
@@ -92,9 +92,9 @@ pub fn fetch_bulk_helius_registered_owners(rpc_urls: &[String]) -> Result<HashSe
             let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&item.account.data.0) else {
                 continue;
             };
-            if raw.len() == 32 {
+            if raw.len() == 33 && raw[0] == 1 {
                 let mut pk = [0u8; 32];
-                pk.copy_from_slice(&raw);
+                pk.copy_from_slice(&raw[1..33]);
                 owners.insert(pk);
             }
         }

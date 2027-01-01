@@ -279,6 +279,9 @@ impl HybridPqKeypair {
                 },
             )
             .map_err(|_| "pq_aead_decrypt_failed")?;
+        if ctx == PqEnvelopeContext::Job && padded.len() != CONSTANT_PADDED_JOB_PLAINTEXT_BYTES {
+            return Err("pq_job_non_constant_padding");
+        }
         unpad_constant_plaintext(&padded)
     }
 }

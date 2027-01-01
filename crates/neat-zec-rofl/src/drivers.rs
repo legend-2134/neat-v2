@@ -572,13 +572,13 @@ impl LiveSapphireZecDriver {
 impl ZecSapphireQueuePort for LiveSapphireZecDriver {
     fn claim_lease(&mut self, job_id: &[u8; 32], expected_epoch: u64, duration_secs: u64) -> Result<u64, &'static str> {
         let cd = encode_claim_lease(job_id, expected_epoch, duration_secs, &self.replica_id);
-        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 750_000)?;
         Ok(expected_epoch + 1)
     }
 
     fn renew_lease(&mut self, job_id: &[u8; 32], active_epoch: u64, duration_secs: u64) -> Result<(), &'static str> {
         let cd = encode_renew_lease(job_id, active_epoch, duration_secs, &self.replica_id);
-        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 600_000)?;
+        self.appd.submit_sapphire_tx(&self.contract_hex, &cd, 750_000)?;
         Ok(())
     }
 
@@ -652,7 +652,11 @@ impl LiveZecExecutionDriver {
         decode_sol_pubkey_32(bh_str)
     }
 
-    fn send_and_confirm_sol_tx_classified(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
+    fn send_and_confirm_sol_tx_classified(
+        &self,
+        raw_tx: &[u8],
+        expected_program_ix_idx: u64,
+    ) -> Result<String, &'static str> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw_tx);
         let agent = http_agent(15);
         let body = json!({
@@ -663,7 +667,7 @@ impl LiveZecExecutionDriver {
         });
 
         let mut sent_sig: Option<String> = None;
-        let mut helius_ix2_rejects = 0usize;
+        let mut helius_ix_rejects = 0usize;
         let mut transient_rpc_errs = 0usize;
         for url in &self.solana_rpc_urls {
             let Ok(resp) = agent
@@ -679,16 +683,14 @@ impl LiveZecExecutionDriver {
                 continue;
             };
             if let Some(err_obj) = v.get("error") {
-                // ONLY classify as a deterministic Helius program rejection when simulation specifically
-                // returns `InstructionError` on Ix 2 (the Helius SPP instruction itself!).
-                // NEVER treat transient `BlockhashNotFound`, `AccountNotFound`, `AlreadyProcessed`,
-                // `AccountInUse`, or `-32005` as a permanent Helius rejection (fixes Round-2 P0-2!).
-                let is_helius_ix2 = err_obj
+                // Classify as deterministic Helius program rejection when simulation specifically
+                // returns `InstructionError` on `expected_program_ix_idx` (0 for 1-ix organic, 2 for 3-ix!).
+                let is_target_ix = err_obj
                     .pointer("/data/err/InstructionError/0")
                     .and_then(|idx| idx.as_u64())
-                    == Some(2);
-                if is_helius_ix2 {
-                    helius_ix2_rejects += 1;
+                    == Some(expected_program_ix_idx);
+                if is_target_ix {
+                    helius_ix_rejects += 1;
                 } else {
                     transient_rpc_errs += 1;
                 }
@@ -701,8 +703,7 @@ impl LiveZecExecutionDriver {
         }
 
         let Some(sig) = sent_sig else {
-            // Require ALL configured RPCs to agree that Ix 2 (Helius SPP) deterministically failed!
-            return Err(if helius_ix2_rejects > 0 && transient_rpc_errs == 0 {
+            return Err(if helius_ix_rejects > 0 && transient_rpc_errs == 0 {
                 "sol_tx_helius_ix_rejected"
             } else {
                 "sol_tx_transient_retry"
@@ -818,7 +819,81 @@ impl LiveZecExecutionDriver {
     }
 
     fn send_and_confirm_sol_tx(&self, raw_tx: &[u8]) -> Result<String, &'static str> {
-        self.send_and_confirm_sol_tx_classified(raw_tx)
+        self.send_and_confirm_sol_tx_classified(raw_tx, 2)
+    }
+
+    /// Resolves sub-minimum (`[0.0009, 0.099999 SOL]`) deposits past 2h unfunded TTL:
+    /// - If `bal >= ZEC_MIN_DEPOSIT_LAMPORTS`, returns `Ok(false)` (real deposit — do NOT expire!).
+    /// - If `bal < rent_min + base_fee`, returns `Ok(true)` (unspendable dust — expire immediately!).
+    /// - Otherwise finds the largest depositor (without `>= 0.10 SOL` filter), refunds `bal - 5000` SOL
+    ///   back to them, and returns `Ok(true)` so the queue slot expires cleanly (fixes ZEC-P0-1 DoS!).
+    pub fn refund_sub_min_deposit_if_needed(&self, job_id: &[u8; 32]) -> Result<bool, &'static str> {
+        let key = self.ingress_sol_seed.derive_job_key(job_id)?;
+        let addr = key.address_base58();
+        let bal = self.get_sol_balance(&addr)?;
+        if bal >= ZEC_MIN_DEPOSIT_LAMPORTS {
+            return Ok(false);
+        }
+        if bal < SOLANA_RENT_EXEMPT_MIN_LAMPORTS.saturating_add(SOLANA_BASE_TX_FEE_LAMPORTS) {
+            return Ok(true);
+        }
+        let mut per_sender: HashMap<String, u64> = HashMap::new();
+        let sigs = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getSignaturesForAddress",
+            json!([addr, {"limit": 20, "commitment": "finalized"}]),
+            12,
+        )?;
+        if let Some(arr) = sigs.as_array() {
+            let mut record_ix = |ix: &Value| {
+                if ix.get("program").and_then(|s| s.as_str()) == Some("system")
+                    && ix.pointer("/parsed/type").and_then(|s| s.as_str()) == Some("transfer")
+                    && ix.pointer("/parsed/info/destination").and_then(|s| s.as_str()) == Some(addr.as_str())
+                {
+                    if let (Some(src), Some(amt)) = (
+                        ix.pointer("/parsed/info/source").and_then(|s| s.as_str()),
+                        ix.pointer("/parsed/info/lamports").and_then(|v| v.as_u64()),
+                    ) {
+                        if amt > 0 {
+                            *per_sender.entry(src.to_string()).or_insert(0) += amt;
+                        }
+                    }
+                }
+            };
+            for item in arr {
+                if !item.get("err").is_none_or(Value::is_null) {
+                    continue;
+                }
+                let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else { continue };
+                if let Ok(tx) = json_rpc_post(
+                    &self.solana_rpc_urls,
+                    "getTransaction",
+                    json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}]),
+                    12,
+                ) {
+                    if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
+                        for ix in ixs {
+                            record_ix(ix);
+                        }
+                    }
+                    if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
+                        for grp in inners {
+                            if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
+                                for ix in ixs {
+                                    record_ix(ix);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((origin_addr, _)) = per_sender.into_iter().max_by_key(|(_, amt)| *amt) {
+            let bh = self.latest_sol_blockhash()?;
+            let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, bal, &origin_addr)?;
+            let _ = self.send_and_confirm_sol_tx(&raw)?;
+        }
+        Ok(true)
     }
 
     fn get_spl_balance_zats(&self, owner: &[u8; 32], mint: &[u8; 32]) -> Result<u64, &'static str> {
@@ -840,8 +915,10 @@ impl LiveZecExecutionDriver {
     /// the full `0.25%` Treasury + `0.25%` Burn fee for `deposit_lamports` on `ingress_addr`
     /// (closes Claude P0-1 spoof bypass AND Codex RPC-error ambiguity!).
     fn has_confirmed_full_sbf_fee(&self, ingress_addr: &str, deposit_lamports: u64) -> Result<bool, &'static str> {
-        let min_treasury = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
-        let min_burn = ((deposit_lamports as u128 * 25) / 10_000u128) as i64;
+        // Match `build_signed_sol_fee_split_tx` which passes `deposit_lamports - 5_000` to neat-fee-router (fixes ZEC-P2-3!)
+        let fee_base = deposit_lamports.saturating_sub(SOLANA_BASE_TX_FEE_LAMPORTS);
+        let min_treasury = ((fee_base as u128 * 25) / 10_000u128) as i64;
+        let min_burn = ((fee_base as u128 * 25) / 10_000u128) as i64;
         let mut total_treasury: i64 = 0;
         let mut total_burn: i64 = 0;
         let mut before_sig: Option<String> = None;
@@ -1105,22 +1182,23 @@ impl LiveZecExecutionDriver {
 }
 
 fn extract_json_block(stdout: &str) -> Option<Value> {
-    // Finds the first valid JSON object or array in zingolib-cli stdout.
+    // Stream-parse JSON objects/arrays from zingolib-cli stdout (survives trailing quit/status JSON; fixes ZEC-P2-2!).
+    let mut first_valid: Option<Value> = None;
     for (idx, ch) in stdout.char_indices() {
         if ch == '{' || ch == '[' {
             let slice = &stdout[idx..];
-            if let Ok(v) = serde_json::from_str::<Value>(slice) {
-                return Some(v);
-            }
-            // Also try line-bounded trimmed JSON object
-            if let Some(end) = slice.rfind(if ch == '{' { '}' } else { ']' }) {
-                if let Ok(v) = serde_json::from_str::<Value>(&slice[..=end]) {
+            let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+            if let Some(Ok(v)) = stream.next() {
+                if v.get("txids").is_some() {
                     return Some(v);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(v);
                 }
             }
         }
     }
-    None
+    first_valid
 }
 
 /// Parses BOTH `zingolib-cli value_transfers` Display text blocks (`{ txid: ... status: ... recipient_address: ... }`)
@@ -1340,16 +1418,56 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         }))
     }
 
-    fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, lamports: u64) -> Result<String, &'static str> {
+    fn refund_solana_to_origin(&mut self, job_id: &[u8; 32], origin: &str, _lamports: u64) -> Result<String, &'static str> {
         let key: JobSolIngressKey = self.ingress_sol_seed.derive_job_key(job_id)?;
-        // Drain full live balance so 1-lamport dust can NEVER cause InsufficientFundsForRent (fixes P0-3!).
-        let live_bal = self.get_sol_balance(&key.address_base58()).unwrap_or(lamports);
-        let drain_amt = live_bal.max(lamports);
-        if drain_amt <= SOLANA_BASE_TX_FEE_LAMPORTS {
+        let ingress_addr = key.address_base58();
+        let ingress_sk = key.signing_key();
+        let ingress_pk = key.pubkey_bytes;
+
+        // 1. Recover any 1Click-refunded Omni-ZEC SPL sitting in ingress ATA (fixes ZEC-P0-2!).
+        //    Try Jupiter `Omni-ZEC SPL -> SOL` first; fall back to direct SPL transfer to `origin`,
+        //    then close the empty ATA to reclaim rent back to `ingress_addr`.
+        if let Ok(mint_pk) = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT) {
+            let spl_zats = self.get_spl_balance_zats(&ingress_pk, &mint_pk).unwrap_or(0);
+            if spl_zats > 0 {
+                let swapped = self
+                    .jupiter_quote(OMNI_ZEC_SOL_MINT, WSOL_MINT, spl_zats, 250)
+                    .and_then(|q| self.jupiter_execute_swap(&q, &ingress_sk))
+                    .is_ok();
+                if !swapped {
+                    if let Ok(origin_pk) = decode_sol_pubkey_32(origin) {
+                        if let Ok(bh_spl) = self.latest_sol_blockhash() {
+                            if let Ok(xfer_tx) = build_spl_create_ata_and_transfer_checked_tx(
+                                &ingress_sk,
+                                &origin_pk,
+                                &mint_pk,
+                                spl_zats,
+                                8,
+                                &bh_spl,
+                            ) {
+                                let _ = self.send_and_confirm_sol_tx(&xfer_tx);
+                            }
+                        }
+                    }
+                }
+                if self.get_spl_balance_zats(&ingress_pk, &mint_pk).unwrap_or(1) == 0 {
+                    if let Ok(bh_cl) = self.latest_sol_blockhash() {
+                        if let Ok(close_tx) = build_spl_close_ata_tx(&ingress_sk, &mint_pk, &ingress_pk, &bh_cl) {
+                            let _ = self.send_and_confirm_sol_tx(&close_tx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fail-closed on live SOL balance and drain EXACT `live_bal` (NEVER `.max(deposit_lamports)`,
+        //    which caused 100% InsufficientFunds stranding on every 1Click refund — fixes ZEC-P0-2!).
+        let live_bal = self.get_sol_balance(&ingress_addr)?;
+        if live_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
             return Err("refund_balance_below_tx_fee");
         }
         let bh = self.latest_sol_blockhash()?;
-        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, drain_amt, origin)?;
+        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, live_bal, origin)?;
         self.send_and_confirm_sol_tx(&raw)
     }
 
@@ -1464,6 +1582,20 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let cur_sol_bal = self.get_sol_balance(&ingress_addr)?;
         let mint_pk_pre = decode_sol_pubkey_32(OMNI_ZEC_SOL_MINT)?;
         let existing_zats_pre = self.get_spl_balance_zats(&ingress_pk, &mint_pk_pre).unwrap_or(0);
+        // Crash/timeout recovery (fixes ZEC-P1-5!): if SBF fee was paid AND ingress SOL + Omni-ZEC were
+        // already sent to 1Click before `WalletCheckpointed -> IngressDispatched` persisted, check if
+        // ZEC already landed inside this job's Ironwood wallet and advance cleanly instead of wedging!
+        if fee_already_paid && cur_sol_bal < ZEC_MIN_DEPOSIT_LAMPORTS && existing_zats_pre < 100_000 {
+            if let Ok((confirmed_zats, _, _)) = self.sync_per_job_ironwood_balance(job_id) {
+                if confirmed_zats > 0 {
+                    return Ok((
+                        "recovered_in_ironwood".to_string(),
+                        ZecIngressRail::HybridJupiterOmni,
+                        "recovered_in_ironwood".to_string(),
+                    ));
+                }
+            }
+        }
         // Check post-Jupiter Omni-ZEC balance BEFORE computing swap_budget so crash-recovery ALWAYS
         // enters HybridJupiterOmni instead of falling through to DirectOneClickRfq (fixes P0-2!).
         let force_hybrid_recovery =
@@ -1616,6 +1748,9 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
     }
 
     fn check_oneclick_ingress_complete(&mut self, deposit_addr: &str) -> Result<bool, &'static str> {
+        if deposit_addr == "recovered_in_ironwood" {
+            return Ok(true);
+        }
         let url = format!(
             "{}/v0/status?depositAddress={}",
             self.oneclick_api_base.trim_end_matches('/'),
@@ -1783,6 +1918,10 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
             Err(_) => return Err("zingo_marker_read_err"),
         }
 
+        // Sync BEFORE creating the 60m cooldown marker so a transient lightwalletd sync error
+        // NEVER locks the leg for 60 minutes without ever spawning `quicksend` (fixes ZEC-P2-2!).
+        let _ = self.run_zingo_cmd(&wdir, true, &["balance"], None)?;
+
         // Persist fsynced marker AND fsync parent dir fail-closed BEFORE spawning `zingolib-cli quicksend`!
         fs::create_dir_all(&wdir).map_err(|_| "zingo_marker_dir_err")?;
         let mut mf = fs::File::create(&marker_path).map_err(|_| "zingo_marker_create_err")?;
@@ -1793,9 +1932,6 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         let df = fs::File::open(&wdir).map_err(|_| "zingo_marker_dir_open_err")?;
         df.sync_all().map_err(|_| "zingo_marker_dir_fsync_err")?;
 
-        // Sync separately first, then broadcast `--nosync` ONCE on a single server so timeout/retry
-        // can NEVER double-spend an exit leg across fallback servers (closes Claude P0-5!).
-        let _ = self.run_zingo_cmd(&wdir, true, &["balance"], None)?;
         let script = if is_final_drain {
             format!("send_all_shielded_funds {tex1_addr}\nconfirm\nquit\n")
         } else {
@@ -1834,6 +1970,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
         helius_shield_not_before_unix: u64,
         helius_pending_sig: &str,
         helius_pending_since_unix: u64,
+        helius_attempt_count: u8,
     ) -> Result<ExitLegSettleOutcome, &'static str> {
         // 0. If a previous Helius deposit tx timed out confirming, poll IT first instead of minting a
         //    competing 2nd tx while its blockhash is still live (fixes P1-1 congestion race!).
@@ -1934,7 +2071,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                                 dest_sol_addr,
                                 true,
                             )?;
-                            let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx)?;
+                            let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx, 0)?;
                             return Ok(ExitLegSettleOutcome::Settled {
                                 lamports: fb_net,
                                 sig: fb_sig,
@@ -1945,29 +2082,38 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                 }
 
                 // 3. Re-derive canonical BN254 `owner_hash` strictly INSIDE TDX via 2-RPC Solana quorum.
-                //    Primary attempt uses an EXACT 1-instruction organic Helius Deposit tx (`fee = 5,000` lamports,
-                //    ZERO static ComputeBudget fingerprint) + human-rounded SOL denomination + non-zero postBal!
+                //    Attempt 0 uses an EXACT 1-instruction organic Helius Deposit tx (`Ix 0 = ring1GaL`,
+                //    `fee = 5,000` lamports); Attempt >= 1 (after congestion timeout `ClearPendingSig`)
+                //    escalates straight to 3-ix randomized ComputeBudget + live p75 priority fee (`Ix 2`)!
                 let verified_reg = fetch_verified_helius_owner_hash_quorum(&self.solana_rpc_urls, dest_sol_addr)?;
-                let quantized_amt = compute_quantized_helius_deposit_lamports(bal, SOLANA_BASE_TX_FEE_LAMPORTS)?;
-                let bh = self.latest_sol_blockhash()?;
-                let (raw_tx, net_shielded, expected_sig) = build_signed_helius_sol_deposit_tx_exact(
-                    &exit_key,
-                    &bh,
-                    bal,
-                    quantized_amt,
-                    dest_sol_addr,
-                    &verified_reg.owner_hash,
-                    false, // 1-instruction organic Helius SDK shape!
-                    0,
-                    0,
-                )?;
+                let use_prio_first = helius_attempt_count >= 1;
+                let primary_res = if !use_prio_first {
+                    let quantized_amt = compute_quantized_helius_deposit_lamports(bal, SOLANA_BASE_TX_FEE_LAMPORTS)?;
+                    let bh = self.latest_sol_blockhash()?;
+                    let (raw_tx, net_shielded, expected_sig) = build_signed_helius_sol_deposit_tx_exact(
+                        &exit_key,
+                        &bh,
+                        bal,
+                        quantized_amt,
+                        dest_sol_addr,
+                        &verified_reg.owner_hash,
+                        false, // 1-instruction organic Helius SDK shape (Ix 0 = ring1GaL)!
+                        0,
+                        0,
+                    )?;
+                    self.send_and_confirm_sol_tx_classified(&raw_tx, 0)
+                        .map(|sig| (net_shielded, sig))
+                        .map_err(|e| (e, expected_sig, net_shielded))
+                } else {
+                    Err(("sol_tx_escalate_priority", String::new(), 0))
+                };
 
-                match self.send_and_confirm_sol_tx_classified(&raw_tx) {
-                    Ok(sig) => Ok(ExitLegSettleOutcome::Settled {
+                match primary_res {
+                    Ok((net_shielded, sig)) => Ok(ExitLegSettleOutcome::Settled {
                         lamports: net_shielded,
                         sig,
                     }),
-                    Err("sol_tx_confirm_timeout") => {
+                    Err(("sol_tx_confirm_timeout", expected_sig, _)) => {
                         let sent_now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs())
@@ -1977,11 +2123,11 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                             since_unix: sent_now,
                         })
                     }
-                    Err("sol_tx_transient_retry") => Ok(ExitLegSettleOutcome::Pending),
-                    Err("sol_tx_helius_ix_rejected" | "sol_tx_failed_onchain") => {
+                    Err(("sol_tx_transient_retry", _, _)) => Ok(ExitLegSettleOutcome::Pending),
+                    Err(("sol_tx_escalate_priority" | "sol_tx_helius_ix_rejected" | "sol_tx_failed_onchain", _, net_shielded)) => {
                         if let Some(confirmed_sig) = self.find_confirmed_exit_sweep_sig(&exit_addr, dest_sol_addr) {
                             return Ok(ExitLegSettleOutcome::Settled {
-                                lamports: net_shielded,
+                                lamports: net_shielded.max(lamports_out),
                                 sig: confirmed_sig,
                             });
                         }
@@ -1989,8 +2135,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                         if fresh_bal <= SOLANA_BASE_TX_FEE_LAMPORTS {
                             return Err("helius_exit_balance_depleted");
                         }
-                        // Retry ONCE with randomized ComputeBudget (115k..=165k CU) + live priority fee
-                        // before ever considering plaintext fallback (kills static 100k CU fingerprint!).
+                        // Escalate with randomized ComputeBudget (115k..=165k CU) + live p75 priority fee (Ix 2 = ring1GaL!)
                         let cu_price = self.fetch_helius_priority_fee_micro_lamports();
                         let retry_cu: u32 = 115_000 + ((OsRng.next_u32() % 51) * 1_000);
                         let retry_fee = compute_helius_deposit_total_fee(retry_cu, cu_price)?;
@@ -2008,7 +2153,7 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                                 retry_cu,
                                 cu_price,
                             )?;
-                            match self.send_and_confirm_sol_tx_classified(&retry_tx) {
+                            match self.send_and_confirm_sol_tx_classified(&retry_tx, 2) {
                                 Ok(sig) => {
                                     return Ok(ExitLegSettleOutcome::Settled {
                                         lamports: retry_net,
@@ -2044,13 +2189,13 @@ impl ZecExecutionPort for LiveZecExecutionDriver {
                             dest_sol_addr,
                             dest_bal >= SOLANA_RENT_EXEMPT_MIN_LAMPORTS,
                         )?;
-                        let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx)?;
+                        let fb_sig = self.send_and_confirm_sol_tx_classified(&fb_tx, 0)?;
                         Ok(ExitLegSettleOutcome::Settled {
                             lamports: fb_net,
                             sig: fb_sig,
                         })
                     }
-                    Err(e) => Err(e),
+                    Err((e, _, _)) => Err(e),
                 }
             }
             Some("REFUNDED") | Some("FAILED") => Err("oneclick_egress_refunded"),

@@ -972,6 +972,12 @@ mod tests {
             reverse_refund_pending_dep: String::new(),
             reverse_refund_txid: String::new(),
             reverse_refund_completed: false,
+            reserved_xmr_atomic: 0,
+            reserved_exit_ltc_atomic: 0,
+            xmr_op_in_flight: false,
+            mode_b_pending_offer_id: String::new(),
+            mode_b_pending_placed_unix: 0,
+            mode_b_churn_subaddr: String::new(),
         };
         ledger.upsert([0x44u8; 32], rec.clone()).unwrap();
         assert!(ledger.has_unlocked_bid_on_coin("LTC", &[0x99u8; 32]));

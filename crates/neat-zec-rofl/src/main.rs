@@ -241,6 +241,8 @@ async fn main() -> ExitCode {
             let mut config_synced = local_mock;
             let mut payload_cache: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
             let mut expire_attempt_unix: HashMap<[u8; 32], u64> = HashMap::new();
+            let mut expire_jitter_secs: HashMap<[u8; 32], u64> = HashMap::new();
+            let mut renew_lead_secs: HashMap<[u8; 32], u64> = HashMap::new();
             let mut pre_lease_not_before: HashMap<[u8; 32], u64> = HashMap::new();
             let mut next_finalize_slot_unix: u64 = 0;
 
@@ -258,12 +260,17 @@ async fn main() -> ExitCode {
 
                     if let Ok(mut headers) = sap_arc.fetch_all_pending_headers() {
                         let active_ids: HashSet<[u8; 32]> = headers.iter().map(|h| h.job_id).collect();
+                        let header_epochs: HashMap<[u8; 32], u64> =
+                            headers.iter().map(|h| (h.job_id, h.lease_epoch)).collect();
                         payload_cache.retain(|id, _| active_ids.contains(id));
                         expire_attempt_unix.retain(|id, _| active_ids.contains(id));
+                        expire_jitter_secs.retain(|id, _| active_ids.contains(id));
+                        renew_lead_secs.retain(|id, _| active_ids.contains(id));
                         pre_lease_not_before.retain(|id, _| active_ids.contains(id));
                         neat_zec_rofl::http::update_cached_pending_count(headers.len() as u64);
 
-                        // Prune confirmed terminal jobs
+                        // Prune confirmed terminal jobs locally (do NOT emit immediate standalone
+                        // `pruneCompletedTranscript` gl=1.5M on Nexus — fixes ZEC-P1-3 abort tagging!)
                         let stale_ids: Vec<[u8; 32]> = cursors_bg
                             .lock()
                             .map(|g| g.keys().copied().filter(|id| !active_ids.contains(id)).collect())
@@ -274,9 +281,6 @@ async fn main() -> ExitCode {
                                     if let Ok(mut g) = cursors_bg.lock() {
                                         g.remove(&id);
                                         let _ = store_bg.save(&g);
-                                    }
-                                    if info.status == XMR_STATUS_ABORTED_TO_ORIGIN && info.latest_transcript_epoch == 0 {
-                                        let _ = sap_arc.prune_completed_transcript(&id, 0);
                                     }
                                 }
                             }
@@ -312,31 +316,40 @@ async fn main() -> ExitCode {
                                 .and_then(|g| g.get(&jid).cloned())
                                 .unwrap_or(ZecJobCursor::AwaitingDeposit);
 
-                            // Expire unfunded never-leased jobs strictly past 2h Solidity UNFUNDED_TTL_SECS
-                            // ONLY AFTER confirming ingress SOL balance is below refund floor (fixes P0-3!).
-                            if matches!(cur, ZecJobCursor::AwaitingDeposit)
-                                && hdr.lease_epoch == 0
-                                && sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS)
-                            {
-                                let bal = exec_bg.get_sol_balance_for_job(&jid).unwrap_or(u64::MAX);
-                                if bal < 1_000_000 {
+                            // Expire unfunded or sub-minimum never-leased jobs past 2h Solidity UNFUNDED_TTL_SECS
+                            // + CSPRNG jitter (0..3600s). Refunds any sub-minimum deposit (`[rent+fee, 0.10 SOL)`)
+                            // back to its depositor first before expiring — closes ZEC-P0-1 0.50 SOL queue-lock DoS!
+                            if matches!(cur, ZecJobCursor::AwaitingDeposit) && hdr.lease_epoch == 0 {
+                                let ej = *expire_jitter_secs.entry(jid).or_insert_with(|| {
+                                    neat_zec_rofl::worker::sample_csprng_jitter_secs(0, 3_600)
+                                });
+                                if sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS).saturating_add(ej) {
                                     let last_try = expire_attempt_unix.get(&jid).copied().unwrap_or(0);
                                     if sapphire_now >= last_try.saturating_add(600) {
-                                        expire_attempt_unix.insert(jid, sapphire_now);
-                                        let _ = sap_arc.expire_unfunded_job(&jid);
+                                        if let Ok(true) = exec_bg.refund_sub_min_deposit_if_needed(&jid) {
+                                            expire_attempt_unix.insert(jid, sapphire_now);
+                                            let _ = sap_arc.expire_unfunded_job(&jid);
+                                            continue;
+                                        }
                                     }
-                                    continue;
                                 }
                             }
 
-                            // Proactive lease renewal strictly when we own the active epoch AND job is still active
-                            // (PendingFinalize never needs renewLease because batchFinalize only checks leaseEpoch;
-                            // skipping renewal in PendingFinalize eliminates the 1h50m renewLease side-channel!)
+                            // Proactive lease renewal with CSPRNG jitter (600..2400s before expiry) so Helius
+                            // 1-3h jobs never emit deterministic T+6600s renewLease beacons (fixes ZEC-P1-3!).
                             if !matches!(cur, ZecJobCursor::PendingFinalize { .. }) {
                                 if let Some(local_ep) = cur.lease_epoch() {
-                                    if local_ep == hdr.lease_epoch && hdr.lease_expires_at <= sapphire_now + 600 {
+                                    let lead = *renew_lead_secs.entry(jid).or_insert_with(|| {
+                                        neat_zec_rofl::worker::sample_csprng_jitter_secs(600, 2_400)
+                                    });
+                                    if local_ep == hdr.lease_epoch && hdr.lease_expires_at <= sapphire_now.saturating_add(lead) {
                                         if hdr.lease_expires_at > sapphire_now {
-                                            let _ = sap_mut.renew_lease(&jid, local_ep, DEFAULT_LEASE_SECS);
+                                            if sap_mut.renew_lease(&jid, local_ep, DEFAULT_LEASE_SECS).is_ok() {
+                                                renew_lead_secs.insert(
+                                                    jid,
+                                                    neat_zec_rofl::worker::sample_csprng_jitter_secs(600, 2_400),
+                                                );
+                                            }
                                         } else if let Ok(new_ep) =
                                             sap_mut.claim_lease(&jid, hdr.lease_epoch, DEFAULT_LEASE_SECS)
                                         {
@@ -372,16 +385,25 @@ async fn main() -> ExitCode {
 
                             match cur_latest {
                                 ZecJobCursor::AwaitingDeposit => {
-                                    // Stage-1 CSPRNG pre-lease jitter (20..90s): decouples Nexus `submitJob`
-                                    // order/timing from `claimLease` order/timing without touching any funds!
-                                    let lease_nb = *pre_lease_not_before.entry(jid).or_insert_with(|| {
-                                        sapphire_now.saturating_add(
+                                    // Stage-1 CSPRNG pre-lease jitter (20..90s) anchored to FIRST SOLANA DEPOSIT
+                                    // observation (not submitJob arrival!) so slow wallet approvals NEVER collapse
+                                    // Stage-1 jitter to 0s (fixes ZEC-P1-3!).
+                                    let lease_nb = if let Some(&nb) = pre_lease_not_before.get(&jid) {
+                                        nb
+                                    } else {
+                                        let bal = exec_bg.get_sol_balance_for_job(&jid).unwrap_or(0);
+                                        if bal < neat_zec_rofl::worker::ZEC_MIN_DEPOSIT_LAMPORTS {
+                                            continue;
+                                        }
+                                        let nb = sapphire_now.saturating_add(
                                             neat_zec_rofl::worker::sample_csprng_jitter_secs(
                                                 neat_zec_rofl::worker::PRE_LEASE_JITTER_MIN_SECS,
                                                 neat_zec_rofl::worker::PRE_LEASE_JITTER_MAX_SECS,
                                             ),
-                                        )
-                                    });
+                                        );
+                                        pre_lease_not_before.insert(jid, nb);
+                                        nb
+                                    };
                                     if sapphire_now < lease_nb {
                                         continue;
                                     }
@@ -619,7 +641,7 @@ async fn main() -> ExitCode {
                                                 None
                                             }
                                             Ok(ZecStepOutcome::ReadyToFinalize { lease_epoch, final_status }) => {
-                                                let completed_epoch = sapphire_now / COARSE_FINALIZE_EPOCH_SECS;
+                                                let completed_epoch = thread_now / COARSE_FINALIZE_EPOCH_SECS;
                                                 if let Ok(mut g) = cursors_c.lock() {
                                                     g.insert(
                                                         jid,
@@ -665,25 +687,27 @@ async fn main() -> ExitCode {
                             );
                         }
                         if sapphire_now >= next_finalize_slot_unix {
+                            // Resolve (status, lease_epoch) strictly from `header_epochs` already in RAM
+                            // (eliminates the M pre-finalize `getJobStatus` RPC count oracle — fixes ZEC-P1-2!).
                             let batch = finalizer.ready_batch(sapphire_now);
                             let mut valid_items = Vec::with_capacity(batch.len());
                             let mut stale_drop = Vec::new();
                             for (jid, le, st) in batch {
-                                match sap_arc.get_job_status_info(&jid) {
-                                    Ok(info) if info.status == 1 && info.lease_epoch == le => {
+                                match header_epochs.get(&jid).copied() {
+                                    Some(onchain_le) if onchain_le == le => {
                                         valid_items.push((jid, le, st));
                                     }
-                                    Ok(info) if info.status == 1 && info.lease_epoch > 0 && info.lease_epoch != le => {
-                                        finalizer.update_epoch(&jid, info.lease_epoch);
+                                    Some(onchain_le) if onchain_le > 0 => {
+                                        finalizer.update_epoch(&jid, onchain_le);
                                         if let Ok(mut g) = cursors_bg.lock() {
                                             if let Some(c) = g.remove(&jid) {
-                                                g.insert(jid, c.with_updated_lease_epoch(info.lease_epoch));
+                                                g.insert(jid, c.with_updated_lease_epoch(onchain_le));
                                                 let _ = store_bg.save(&g);
                                             }
                                         }
-                                        valid_items.push((jid, info.lease_epoch, st));
+                                        valid_items.push((jid, onchain_le, st));
                                     }
-                                    Ok(info) if info.status != 1 => {
+                                    None => {
                                         stale_drop.push(jid);
                                     }
                                     _ => {}
@@ -720,8 +744,8 @@ async fn main() -> ExitCode {
         });
     }
 
-    // Background oblivious Helius UserRegistry snapshot refresher (bulk getProgramAccounts every 120s,
-    // ~420 KB RAM) — kills P1-4 RPC amplification & P1-5 submit-time RPC timing oracle!
+    // Background oblivious Helius UserRegistry snapshot refresher (bulk getProgramAccounts every 120s)
+    // Rejects degraded partial snapshots (>50% sudden shrink vs prior snapshot — fixes ZEC-P2-1!).
     let helius_registry_snapshot = neat_zec_rofl::helius_ring::new_helius_registry_snapshot();
     {
         let snap_bg = Arc::clone(&helius_registry_snapshot);
@@ -729,7 +753,10 @@ async fn main() -> ExitCode {
         std::thread::spawn(move || loop {
             if let Ok(owners) = neat_zec_rofl::helius_ring::fetch_bulk_helius_registered_owners(&urls_bg) {
                 if let Ok(mut w) = snap_bg.write() {
-                    *w = Some(owners);
+                    let prev_len = w.as_ref().map(|s| s.len()).unwrap_or(0);
+                    if prev_len == 0 || owners.len().saturating_mul(2) >= prev_len {
+                        *w = Some(owners);
+                    }
                 }
             }
             std::thread::sleep(Duration::from_secs(120));
