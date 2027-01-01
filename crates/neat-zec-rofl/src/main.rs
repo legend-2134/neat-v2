@@ -326,8 +326,9 @@ async fn main() -> ExitCode {
                                 if sapphire_now >= hdr.created_at.saturating_add(UNFUNDED_EXPIRY_SECS).saturating_add(ej) {
                                     let last_try = expire_attempt_unix.get(&jid).copied().unwrap_or(0);
                                     if sapphire_now >= last_try.saturating_add(600) {
+                                        // Record attempt timestamp unconditionally so RPC errors back off 600s (C-1!)
+                                        expire_attempt_unix.insert(jid, sapphire_now);
                                         if let Ok(true) = exec_bg.refund_sub_min_deposit_if_needed(&jid) {
-                                            expire_attempt_unix.insert(jid, sapphire_now);
                                             let _ = sap_arc.expire_unfunded_job(&jid);
                                             continue;
                                         }
@@ -745,21 +746,24 @@ async fn main() -> ExitCode {
     }
 
     // Background oblivious Helius UserRegistry snapshot refresher (bulk getProgramAccounts every 120s)
-    // Rejects degraded partial snapshots (>50% sudden shrink vs prior snapshot — fixes ZEC-P2-1!).
+    // Rejects empty cold-start snapshots and >50% shrink vs rolling high-watermark (fixes ZEC-P2-1 / M-3!).
     let helius_registry_snapshot = neat_zec_rofl::helius_ring::new_helius_registry_snapshot();
     {
         let snap_bg = Arc::clone(&helius_registry_snapshot);
         let urls_bg = sol_urls.clone();
-        std::thread::spawn(move || loop {
-            if let Ok(owners) = neat_zec_rofl::helius_ring::fetch_bulk_helius_registered_owners(&urls_bg) {
-                if let Ok(mut w) = snap_bg.write() {
-                    let prev_len = w.as_ref().map(|s| s.len()).unwrap_or(0);
-                    if prev_len == 0 || owners.len().saturating_mul(2) >= prev_len {
-                        *w = Some(owners);
+        std::thread::spawn(move || {
+            let mut high_water: usize = 0;
+            loop {
+                if let Ok(owners) = neat_zec_rofl::helius_ring::fetch_bulk_helius_registered_owners(&urls_bg) {
+                    if !owners.is_empty() && (high_water == 0 || owners.len().saturating_mul(2) >= high_water) {
+                        high_water = high_water.max(owners.len());
+                        if let Ok(mut w) = snap_bg.write() {
+                            *w = Some(owners);
+                        }
                     }
                 }
+                std::thread::sleep(Duration::from_secs(120));
             }
-            std::thread::sleep(Duration::from_secs(120));
         });
     }
 

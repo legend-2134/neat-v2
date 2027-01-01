@@ -6,3 +6,5 @@ import NeatV2.StateMachine
 import NeatV2.MultiSplit
 import NeatV2.AnyAmount
 import NeatV2.ZecIronwoodV4
+import NeatV2.HeliusCustomRing
+import NeatV2.XmrBridgeV310

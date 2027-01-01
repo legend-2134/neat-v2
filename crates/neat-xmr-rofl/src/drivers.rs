@@ -3911,6 +3911,11 @@ impl BasicSwapExecutionDriver for LiveBasicSwapDriver {
                     st.exit_ltc_expected_atomic = ref_bal;
                     st.awaiting_1click_refund = false;
                     st.oneclick_refund_ltc_addr.clear();
+                    // Re-reserve refunded exit LTC immediately so sibling jobs cannot steal it (fixes H-2!)
+                    if let Some(mut rec) = self.ledger.get(job_id) {
+                        rec.reserved_exit_ltc_atomic = ref_bal;
+                        let _ = self.ledger.upsert(*job_id, rec);
+                    }
                 } else {
                     st.awaiting_1click_refund = false;
                 }

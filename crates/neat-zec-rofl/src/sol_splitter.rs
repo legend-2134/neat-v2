@@ -451,7 +451,10 @@ pub fn compute_quantized_helius_deposit_lamports(
     available_lamports: u64,
     total_fee: u64,
 ) -> Result<u64, &'static str> {
-    if available_lamports < total_fee.saturating_add(100_000) {
+    let min_req = total_fee
+        .checked_add(100_000)
+        .ok_or("helius_fee_overflow")?;
+    if available_lamports < min_req {
         return Err("helius_deposit_too_small");
     }
     let step: u64 = 1_000_000; // 0.001 SOL clean denomination (max residual < 0.0019 SOL)

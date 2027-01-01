@@ -830,7 +830,17 @@ impl LiveZecExecutionDriver {
     pub fn refund_sub_min_deposit_if_needed(&self, job_id: &[u8; 32]) -> Result<bool, &'static str> {
         let key = self.ingress_sol_seed.derive_job_key(job_id)?;
         let addr = key.address_base58();
-        let bal = self.get_sol_balance(&addr)?;
+        // Query finalized balance to match finalized signature/tx scan (fixes red-team C-1!)
+        let bal_val = json_rpc_post(
+            &self.solana_rpc_urls,
+            "getBalance",
+            json!([addr, {"commitment": "finalized"}]),
+            12,
+        )?;
+        let bal = bal_val
+            .pointer("/value")
+            .and_then(|v| v.as_u64())
+            .ok_or("submin_finalized_balance_parse_err")?;
         if bal >= ZEC_MIN_DEPOSIT_LAMPORTS {
             return Ok(false);
         }
@@ -841,7 +851,7 @@ impl LiveZecExecutionDriver {
         let sigs = json_rpc_post(
             &self.solana_rpc_urls,
             "getSignaturesForAddress",
-            json!([addr, {"limit": 20, "commitment": "finalized"}]),
+            json!([addr, {"limit": 50, "commitment": "finalized"}]),
             12,
         )?;
         if let Some(arr) = sigs.as_array() {
@@ -865,34 +875,37 @@ impl LiveZecExecutionDriver {
                     continue;
                 }
                 let Some(sig) = item.get("signature").and_then(|s| s.as_str()) else { continue };
-                if let Ok(tx) = json_rpc_post(
+                // Fail closed on RPC error instead of skipping and stranding funds (fixes red-team C-1!)
+                let tx = json_rpc_post(
                     &self.solana_rpc_urls,
                     "getTransaction",
                     json!([sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}]),
                     12,
-                ) {
-                    if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
-                        for ix in ixs {
-                            record_ix(ix);
-                        }
+                )?;
+                if let Some(ixs) = tx.pointer("/transaction/message/instructions").and_then(|v| v.as_array()) {
+                    for ix in ixs {
+                        record_ix(ix);
                     }
-                    if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
-                        for grp in inners {
-                            if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
-                                for ix in ixs {
-                                    record_ix(ix);
-                                }
+                }
+                if let Some(inners) = tx.pointer("/meta/innerInstructions").and_then(|v| v.as_array()) {
+                    for grp in inners {
+                        if let Some(ixs) = grp.get("instructions").and_then(|v| v.as_array()) {
+                            for ix in ixs {
+                                record_ix(ix);
                             }
                         }
                     }
                 }
             }
         }
-        if let Some((origin_addr, _)) = per_sender.into_iter().max_by_key(|(_, amt)| *amt) {
-            let bh = self.latest_sol_blockhash()?;
-            let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, bal, &origin_addr)?;
-            let _ = self.send_and_confirm_sol_tx(&raw)?;
-        }
+        // Fail closed if no depositor origin resolved — NEVER expire with live >= rent+fee balance!
+        let (origin_addr, _) = per_sender
+            .into_iter()
+            .max_by_key(|(_, amt)| *amt)
+            .ok_or("submin_origin_not_found")?;
+        let bh = self.latest_sol_blockhash()?;
+        let (raw, _) = build_signed_sol_origin_refund_tx(&key, &bh, bal, &origin_addr)?;
+        let _ = self.send_and_confirm_sol_tx_classified(&raw, 0)?;
         Ok(true)
     }
 
